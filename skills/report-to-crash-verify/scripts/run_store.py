@@ -49,6 +49,14 @@ environ=None) -> dict``
     related context.  Explicit IDs never fall back to latest.
 ``status_run(...) -> dict`` and ``run_summary(context) -> dict``
     Read-only run information/progress derived from the stored state.
+``workspace_lock(workspace_root)``
+    Serialize a read/modify/write of one workspace root.
+``read_managed_json(path, *, missing_code=None, missing_message=None)``
+    Read one managed regular JSON file without following a symlink.  A
+    missing optional file returns ``None``; malformed or unsafe files raise
+    the registered state-conflict/missing-material error.
+``finding_status(record) -> str``
+    Return the aggregate stage status label for one state finding record.
 """
 
 from __future__ import annotations
@@ -426,6 +434,17 @@ def _read_regular_json(path, *, missing_code=None, missing_message=None):
         _conflict('managed JSON file is invalid')
 
 
+def read_managed_json(path, *, missing_code=None, missing_message=None):
+    """Read a managed regular JSON file; ``None`` means an optional file is absent.
+
+    Symlinks, directories and malformed JSON are state conflicts (or the
+    caller-selected missing-material error), never followed or reported with
+    raw input.  This helper performs no writes.
+    """
+    return _read_regular_json(
+        path, missing_code=missing_code, missing_message=missing_message)
+
+
 def _safe_runs_root(workspace_root):
     candidate = Path(workspace_root) / 'runs'
     try:
@@ -552,6 +571,11 @@ def _workspace_lock(workspace_root):
             fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
+
+
+def workspace_lock(workspace_root):
+    """Return the context manager that serializes workspace updates."""
+    return _workspace_lock(workspace_root)
 
 
 def _save_yaml(path, value):
@@ -888,6 +912,11 @@ def _finding_status(finding):
     if 'COMPLETED' in statuses:
         return 'RUNNING'
     return 'PENDING'
+
+
+def finding_status(finding):
+    """Return the aggregate stage status label for one state finding record."""
+    return _finding_status(finding)
 
 
 def _counts(state_doc):

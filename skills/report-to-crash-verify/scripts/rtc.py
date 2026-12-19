@@ -29,6 +29,13 @@ Task 2 registers ``init`` (create a project-scoped run and advance its latest
 pointer) and ``status`` (read-only run information/progress).  Their storage,
 configuration and path rules live in ``run_store``; later tasks add their own
 subparsers and handlers in the same place.
+
+Task 3 registers ``import``, ``list`` and ``show``.  Import normalization,
+immutable input/diagnostic/finding artifacts, exact mapping validation and
+read-only queries live in ``cli_intake``.  Mapping formats (flat/nested JSON
+pointer requests and decoded Unicode ``[start,end)`` text ranges), size
+limits, artifact references and the full public API are documented in that
+module's docstring.
 """
 
 from __future__ import annotations
@@ -189,6 +196,34 @@ def _status_handler(args):
     return response(data, run_id=data['run_id'])
 
 
+def _import_handler(args):
+    from cli_intake import import_report
+
+    data = import_report(
+        project=args.project, output=args.output, run_id=args.run,
+        report_format=args.format_name, file_path=args.file_path,
+        use_stdin=args.use_stdin, mapping=args.mapping)
+    return response(data, run_id=data['run_id'])
+
+
+def _list_handler(args):
+    from cli_intake import list_findings
+
+    data = list_findings(
+        project=args.project, output=args.output, run_id=args.run,
+        limit=args.limit, offset=args.offset)
+    return response(data, run_id=data['run_id'])
+
+
+def _show_handler(args):
+    from cli_intake import show_finding
+
+    data = show_finding(
+        args.finding_id, project=args.project, output=args.output,
+        run_id=args.run)
+    return response(data, run_id=data['run_id'])
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -212,7 +247,66 @@ def build_parser() -> RtcArgumentParser:
         'status', help='show run information and progress without changing state')
     add_common_arguments(status_parser)
     status_parser.set_defaults(handler=_status_handler)
-    # Task 3+: commands.add_parser('import') ... .set_defaults(handler=...)
+
+    import_parser = commands.add_parser(
+        'import',
+        help='import a report and persist normalized findings',
+        description=(
+            'Import one report from --file or --stdin. Formats: sarif, json, '
+            'markdown, text (natural is an alias for text). SARIF is parsed '
+            'directly. JSON needs --mapping with pointer requests; markdown '
+            'and text need --mapping with decoded Unicode character ranges '
+            '[start,end). --mapping accepts inline JSON, @FILE or a plain '
+            'file path. See cli_intake.py for the exact mapping fields, '
+            '1 MiB limits and artifact layout.'))
+    add_common_arguments(import_parser)
+    import_parser.add_argument(
+        '--format', dest='format_name', metavar='FORMAT', required=True,
+        choices=('sarif', 'json', 'markdown', 'text', 'natural'),
+        help='report format; natural is an alias of text')
+    source = import_parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        '--file', dest='file_path', metavar='PATH',
+        help='read the report from one existing file')
+    source.add_argument(
+        '--stdin', dest='use_stdin', action='store_true',
+        help='read bounded strict UTF-8 report bytes from standard input')
+    import_parser.add_argument(
+        '--mapping', metavar='JSON_OR_@FILE', default=None,
+        help=(
+            'mapping JSON array (inline or @FILE/plain path): JSON pointer '
+            'requests for json, exact character ranges for markdown/text; '
+            'not allowed for sarif'))
+    import_parser.set_defaults(handler=_import_handler)
+
+    list_parser = commands.add_parser(
+        'list',
+        help='list finding summaries without changing the run',
+        description=(
+            'Return finding summaries ordered by numeric finding id. '
+            'Duplicates are included with duplicate_of. Pagination returns '
+            'total, limit and offset; the default limit is 100.'))
+    add_common_arguments(list_parser)
+    list_parser.add_argument(
+        '--limit', metavar='N', type=int, default=100,
+        help='maximum number of items to return (default 100)')
+    list_parser.add_argument(
+        '--offset', metavar='N', type=int, default=0,
+        help='number of ordered items to skip (default 0)')
+    list_parser.set_defaults(handler=_list_handler)
+
+    show_parser = commands.add_parser(
+        'show',
+        help='show one full normalized finding without changing the run',
+        description=(
+            'Return the full normalized finding, its aggregate/stage status '
+            'and run-relative artifact paths. FINDING_ID has the form '
+            'FIND-001.'))
+    add_common_arguments(show_parser)
+    show_parser.add_argument(
+        'finding_id', metavar='FINDING_ID',
+        help='numeric finding identifier such as FIND-001')
+    show_parser.set_defaults(handler=_show_handler)
     return parser
 
 

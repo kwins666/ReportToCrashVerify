@@ -1210,8 +1210,10 @@ def dynamic_evidence(observation=None):
     value = (record_observation('COMPLETED', 7, 'COMPLETED', True, False)
              if default else observation)
     value = dict(value)
-    if default:
+    if value['covered'] is True:
         value['coverage'] = {'level': 'full', 'refs': ['logs/run-1.txt']}
+    elif value['covered'] is False:
+        value['coverage'] = {'level': 'uncovered', 'refs': ['logs/run-1.txt']}
     value['duration_ms'] = 1234
     value['stop_reason'] = 'completed'
     value['log_refs'] = ['logs/run-1.txt']
@@ -1553,15 +1555,77 @@ class EvidenceSchemaTests(unittest.TestCase):
         self.assertEqual(count, 3 * 11 * 3 * 3)
         self.assertEqual(count, 297)
 
-    def test_missing_coverage_does_not_constrain_the_covered_flag(self):
-        for covered in (True, False, None):
+    def test_coverage_is_required_only_for_boolean_coverage_claims(self):
+        for covered in (True, False):
             with self.subTest(covered=covered):
                 observation = record_observation(
                     'COMPLETED', 0, 'COMPLETED', covered, False)
                 document = evidence_document(
                     dynamic=True, observation=observation)
-                self.assertNotIn('coverage', document['dynamic'])
+                self.assertIn('coverage', document['dynamic'])
+                document['dynamic'].pop('coverage')
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', document)
+                # Nested observations with a boolean claim need coverage too.
+                nested = copy.deepcopy(evidence_document(dynamic=True))
+                nested['dynamic']['observations'] = [dict(observation)]
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', nested)
+        observation = record_observation(
+            'COMPLETED', 0, 'COMPLETED', None, False)
+        document = evidence_document(
+            dynamic=True, observation=observation)
+        self.assertNotIn('coverage', document['dynamic'])
+        self.assertIsNone(validate_document('evidence', document))
+
+    def test_dynamic_evidence_requires_log_refs_and_nonempty_coverage_refs(self):
+        good = evidence_document(dynamic=True)
+        for field, value in (
+            ('missing', None),
+            ('empty', []),
+            ('blank', ['']),
+            ('scalar', 'logs/run-1.txt'),
+        ):
+            with self.subTest(log_refs=field):
+                bad = copy.deepcopy(good)
+                if value is None:
+                    del bad['dynamic']['log_refs']
+                else:
+                    bad['dynamic']['log_refs'] = value
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', bad)
+        for coverage in (
+            {'level': 'full'},
+            {'level': 'full', 'refs': []},
+            {'level': 'full', 'refs': ['']},
+            {'level': 'full', 'refs': 'logs/run-1.txt'},
+            {'level': 'unknown'},
+            {'level': 'unknown', 'refs': []},
+        ):
+            with self.subTest(coverage=coverage):
+                bad = copy.deepcopy(good)
+                bad['dynamic']['coverage'] = coverage
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', bad)
+        # Coverage without a boolean claim is optional, but when present it
+        # still needs real refs and a level matching the covered flag.
+        unknown = record_observation(
+            'COMPLETED', 0, 'COMPLETED', None, False)
+        document = evidence_document(dynamic=True, observation=unknown)
+        self.assertNotIn('coverage', document['dynamic'])
+        self.assertIsNone(validate_document('evidence', document))
+        for level in ('function_only', 'partial', 'unknown'):
+            with self.subTest(level=level):
+                document = evidence_document(dynamic=True, observation=unknown)
+                document['dynamic']['coverage'] = {
+                    'level': level, 'refs': ['logs/run-1.txt']}
                 self.assertIsNone(validate_document('evidence', document))
+                nested = copy.deepcopy(evidence_document(dynamic=True))
+                nested_observation = dict(unknown)
+                nested_observation['coverage'] = {
+                    'level': level, 'refs': ['logs/run-1.txt']}
+                nested['dynamic']['observations'] = [nested_observation]
+                self.assertIsNone(validate_document('evidence', nested))
 
     def test_coverage_level_must_match_the_covered_flag(self):
         expected = {
@@ -1580,12 +1644,13 @@ class EvidenceSchemaTests(unittest.TestCase):
                     'COMPLETED', 0, 'COMPLETED', covered, False)
                 document = evidence_document(
                     dynamic=True, observation=observation)
-                document['dynamic']['coverage'] = {'level': level}
+                document['dynamic']['coverage'] = {
+                    'level': level, 'refs': ['logs/run-1.txt']}
                 self.assertIsNone(validate_document('evidence', document))
                 nested_document = copy.deepcopy(document)
                 nested_observation = copy.deepcopy(observation)
-                nested_observation['coverage'] = {'level': level}
-                nested_document['dynamic'].pop('coverage')
+                nested_observation['coverage'] = {
+                    'level': level, 'refs': ['logs/run-2.txt']}
                 nested_document['dynamic']['observations'] = [
                     nested_observation]
                 self.assertIsNone(
@@ -1598,13 +1663,15 @@ class EvidenceSchemaTests(unittest.TestCase):
                         'COMPLETED', 0, 'COMPLETED', contradicted, False)
                     document = evidence_document(
                         dynamic=True, observation=observation)
-                    document['dynamic']['coverage'] = {'level': level}
+                    document['dynamic']['coverage'] = {
+                        'level': level, 'refs': ['logs/run-1.txt']}
                     with self.assertRaises(ValidationError):
                         validate_document('evidence', document)
-                    nested_document = copy.deepcopy(document)
-                    nested_observation = copy.deepcopy(observation)
-                    nested_observation['coverage'] = {'level': level}
-                    nested_document['dynamic'].pop('coverage')
+                    nested_document = copy.deepcopy(
+                        evidence_document(dynamic=True))
+                    nested_observation = dict(observation)
+                    nested_observation['coverage'] = {
+                        'level': level, 'refs': ['logs/run-2.txt']}
                     nested_document['dynamic']['observations'] = [
                         nested_observation]
                     with self.assertRaises(ValidationError):

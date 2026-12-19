@@ -1,0 +1,21 @@
+{
+  "kind": "limitation",
+  "id": "C08-STATIC-LIMITATION",
+  "finding_id": "FIND-008",
+  "version": "synthetic-v1",
+  "provenance": {
+    "kind": "OTHER",
+    "source": "synthetic pilot fixture (not a real review)"
+  },
+  "refs": [
+    "limitation.txt"
+  ],
+  "limitation": {
+    "branch": "static",
+    "status": "SKIPPED",
+    "reason": "Synthetic static review was skipped in this offline pilot.",
+    "gaps": [
+      "Synthetic static limitation leaves the static branch unavailable."
+    ]
+  }
+}

@@ -10,13 +10,20 @@
     "version": {"$ref": "#/$defs/nonemptyString"},
     "provenance": {"$ref": "#/$defs/provenance"},
     "refs": {"$ref": "#/$defs/refs"},
+    "kind": {
+      "enum": ["static", "dynamic", "independent_review", "limitation"]
+    },
     "static": {"$ref": "#/$defs/staticReview"},
     "dynamic": {"$ref": "#/$defs/dynamicReview"},
+    "independent_review": {"$ref": "#/$defs/independentReview"},
+    "limitation": {"$ref": "#/$defs/limitation"},
     "extensions": {"type": "object"}
   },
   "anyOf": [
     {"required": ["static"]},
-    {"required": ["dynamic"]}
+    {"required": ["dynamic"]},
+    {"required": ["independent_review"]},
+    {"required": ["limitation"]}
   ],
   "$defs": {
     "nonemptyString": {"type": "string", "minLength": 1},
@@ -110,7 +117,7 @@
     "coverage": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["level"],
+      "required": ["level", "refs"],
       "properties": {
         "level": {
           "enum": [
@@ -125,11 +132,7 @@
           ]
         },
         "details": {"type": "object"},
-        "refs": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {"$ref": "#/$defs/nonemptyString"}
-        }
+        "refs": {"$ref": "#/$defs/refs"}
       }
     },
     "observation": {
@@ -182,6 +185,13 @@
         "coverage": {"$ref": "#/$defs/coverage"}
       },
       "allOf": [
+        {
+          "if": {
+            "required": ["covered"],
+            "properties": {"covered": {"type": "boolean"}}
+          },
+          "then": {"required": ["coverage"]}
+        },
         {
           "if": {
             "required": ["coverage"],
@@ -420,6 +430,7 @@
         {"$ref": "#/$defs/observation"},
         {
           "type": "object",
+          "required": ["log_refs"],
           "properties": {
             "duration_ms": {
               "type": ["integer", "null"],
@@ -444,6 +455,43 @@
           }
         }
       ]
+    },
+    "independentReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "role",
+        "identity",
+        "reason",
+        "gaps",
+        "context_isolation"
+      ],
+      "properties": {
+        "role": {"const": "INDEPENDENT_REVIEWER"},
+        "identity": {"$ref": "#/$defs/nonemptyString"},
+        "reason": {"$ref": "#/$defs/nonemptyString"},
+        "gaps": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        },
+        "context_isolation": {"const": "HOST_CONFIRMED"}
+      }
+    },
+    "limitation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branch", "status", "reason", "gaps"],
+      "properties": {
+        "branch": {"enum": ["static", "dynamic"]},
+        "status": {"enum": ["FAILED", "SKIPPED", "BLOCKED"]},
+        "reason": {"$ref": "#/$defs/nonemptyString"},
+        "gaps": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        }
+      }
     }
   }
 }

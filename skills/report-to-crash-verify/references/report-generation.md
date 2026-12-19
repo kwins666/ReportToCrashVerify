@@ -1,165 +1,172 @@
-# Report generation and publication
+# Report generation, validation, and publication
 
-Load this reference after verdicts are recorded. Reports are deterministic
-views of recorded data, not a place to infer a new verdict. The same
-complete, validated row list must drive the JSON, Markdown, and HTML views.
+Load this reference after verdicts are recorded. Reports are deterministic,
+allowlisted views of recorded state—not a place to infer a new verdict. Use
+the `rtc` CLI located from the install manifest as described in `SKILL.md`.
 
-## Artifacts and versions
+## Run layout
 
-Keep the run layout under
-`.report-to-crash-verify/runs/<run-id>/`: `input/`, `manifest.json`,
-`config.yaml`, `environment.json`, `state.json`, `logs/`,
-`findings/<id>/finding.json`, `findings/<id>/static/result.json`,
-`findings/<id>/dynamic/result.json`, `findings/<id>/verdict.json`,
-`findings/<id>/report.md`, and `reports/summary.{md,json,html}`. Carry the run
-ID, source/report version, environment, duration, and evidence versions so
-each conclusion is traceable.
+The CLI owns its run workspace; do not hand-write these files to bypass
+validation. Default workspace is `<project>/.report-to-crash-verify/` (or the
+verbatim `--output DIR` root), with per-project `latest.json`, configuration
+layers, and:
 
-The state and report helpers do not auto-write `manifest.json`,
-`config.yaml`, or `environment.json`; these are caller-owned files in the
-documented artifact layout. Version constants are separate: state schema
-`state.STATE_VERSION == 1`,
-fingerprint version `state.FINGERPRINT_VERSION == 1`, policy config
-`policy.CONFIG_VERSION == 1`, budget ledger `policy.LEDGER_VERSION == 1`, and
-scheduler retry ledger `scheduler.RETRY_LEDGER_VERSION == 1`. Schemas declare
-JSON Schema Draft 2020-12. Never mix evidence of different versions in one
-report; invalidate stale evidence with `state.invalidate` and keep history.
-
-## Safe rendering API
-
-`report.render(rows, *, metadata=None)` accepts one **complete list** of record
-mappings and returns exactly a dict with string keys `json`, `md`, and `html`.
-It is offline and deterministic: no network, no execution, no remote
-resources. It computes presentation summary counts and never computes a
-verdict from `static_verdict`, `dynamic_verdict`, or any other field. The
-static templates live in `templates/summary.html`, `templates/summary.md`, and
-`templates/finding.md`; `report.render_finding(row)` renders the safe
-single-finding Markdown detail view.
-
-Input contract:
-
-- `rows` is a list (not a tuple or mapping) of mappings. Every row needs a
-  unique non-blank string `id` and non-blank `title`. `duplicate_of` is
-  optional and must be `None` or a non-blank string.
-- After all IDs are collected, every non-`None` `duplicate_of` must point to
-  an existing **primary** row in the same full list whose own `duplicate_of`
-  is `None`. Dangling targets, self references, chains, and cycles raise
-  `ValueError` naming the row index. Duplicate links are not followed
-  transitively.
-- All nested values must be JSON-safe (string-keyed mappings, lists/tuples,
-  finite numbers, booleans, `None`); strings must be valid UTF-8 and nesting
-  is limited to 100 container levels. Invalid input names the row index.
-- `final_verdict` and `confirmation_type` are optional. Missing, `None`,
-  unknown, or wrongly typed values are not converted into a verdict.
-
-The default JSON envelope is UTF-8 text with exactly top-level keys `summary`
-and `rows` (sorted keys, two-space indentation, final newline). Optional
-JSON-safe `metadata` (for example version, environment and elapsed time),
-when supplied as a keyword, adds one top-level `metadata` key and a displayed
-Metadata section; it never changes the default exact envelope. `rows` are the
-canonical copies in input order. `summary` has exactly these keys:
-`total_records`, `unique_primaries`, `duplicates`, `incomplete`,
-`verdict_distribution`, and `confirmation_types`.
-`verdict_distribution` has exact counts for the five final categories;
-`confirmation_types` has exact counts for `STATIC_ONLY`, `DYNAMIC_ONLY`,
-`BOTH`, and `NONE`. Only unique primaries contribute to the verdict
-distribution and `incomplete`; duplicate rows have their own final verdict
-ignored. Invariants are
-`total_records == unique_primaries + duplicates` and
-`unique_primaries == sum(verdict_distribution.values()) + incomplete`.
-For `final_verdict`, a value counts only when it is an exact case-sensitive
-category string; missing, `None`, `REVIEW`, lowercase, unknown, or non-string
-values are incomplete and belong to no category. `confirmation_type` is
-counted separately over unique primaries: only an exact recognized string is
-counted, and missing/unrecognized/mistyped values are ignored there without
-changing `incomplete`. Only the top-level `confirmation_type` is counted; a
-`basis` field is never a fallback for counts, filters or the confirmation
-label. `basis` may still be shown as its own detail-view field. `report.render`
-does not read `verdict.json`: the caller projects a recorded verdict into
-display rows by setting `final_verdict` from `verdict` and `confirmation_type`
-from `basis`; counts and filters never fall back from `basis` to
-`confirmation_type`. Missing, null and empty field values display as the
-literal text `missing` in the Python and browser views.
-
-The Markdown output is human-readable summary plus per-row detail, including
-metadata/stat tables when metadata is supplied. Plain dynamic text is
-HTML-escaped, markdown punctuation is escaped, line-leading block markers
-(headings, blockquotes, list markers, thematic breaks and indented-code
-prefixes) are escaped, newlines become character references, and bare
-URL/email autolink candidates are neutralized inside renderer-created code
-spans. The HTML output is one self-contained document rendered from the
-static template, with inline CSS and one local inline JavaScript application.
-Its chart is computed once from the complete rows: verdict bars count unique
-primaries (all records; unaffected by filters), `Incomplete` is a separate
-unique-primary bucket, and `Duplicates` is a separate record count. The table
-caption states the default sort, ID ascending. The HTML contains chart bars,
-controls, a per-finding detail panel, and the canonical JSON in exactly one escaped
-`<script type="application/json" data-rows>` block from the template's one
-`<!--DATA-->` slot. It loads no remote resources or network endpoints.
-Untrusted values are written through text nodes (`textContent`/`createElement`),
-never raw HTML or executable string evaluation. Report text is shown as text.
-
-## Full-list rendering, filtering, and export
-
-Validate and render the **complete** row list once. Any filtering, searching,
-sorting, or export must operate on the already-validated rows:
-
-```python
-import json
-from report import render
-
-out = render(complete_rows)
-payload = json.loads(out["json"])
-export_rows = [row for row in payload["rows"] if row.get("final_verdict") == "CONFIRMED"]
+```text
+runs/<run-id>/input/                    original report (+ canonical mapping)
+runs/<run-id>/import.json               versioned import record/digests
+runs/<run-id>/import_result.json        diagnostics/unresolved candidates
+runs/<run-id>/metadata.json             run/project/version/config metadata
+runs/<run-id>/manifest.json             run metadata
+runs/<run-id>/config.yaml               immutable effective config snapshot
+runs/<run-id>/environment.json          safe static environment record
+runs/<run-id>/state.json                authoritative atomic checkpoint
+runs/<run-id>/findings/FIND-###/finding.json
+runs/<run-id>/evidence/<record-id>/{record.json,manifest.json,blobs/<sha256>}
+runs/<run-id>/findings/FIND-###/verdict.json          trusted final only
+runs/<run-id>/findings/FIND-###/history/verdict-<sha256>.json  retracted
+runs/<run-id>/reports/summary.json
+runs/<run-id>/reports/summary.md
+runs/<run-id>/reports/summary.html
+runs/<run-id>/reports/manifest.json
 ```
 
-Do the equivalent only inside the browser using the already-rendered complete
-rows. Never pass a filtered subset back to `report.render`: its primary row
-may be missing, leaving a `duplicate_of` reference dangling and the render
-correctly rejected. The offline HTML now implements local filter, search,
-sort, detail, reset and export controls against the complete embedded rows.
-The open detail panel tracks its active finding id; filtering or sorting that
-keeps the row visible rebinds `aria-expanded` on its new trigger, while
-filtering the active row out closes the panel without focusing a detached
-trigger. Detail focus restoration happens only for a connected trigger.
-Its export is a local JSON download containing the selected complete rows, the
-**original full-report summary**, and an explicit `subset` description of the
-filters, sort, counts and ids. It preserves the original summary semantics
-rather than recounting the subset, and appends a primary row when a selected
-duplicate would otherwise leave its reference unresolved (`reference_closure_ids`).
-Do not recompute counts from a filtered subset as if it were the full report.
-The UI is statically tested; a manual browser acceptance run must be recorded
-separately before claiming browser verification. No headless Chrome smoke run
-is recorded either: the automated suite does not launch a browser.
+`init` creates metadata/config/environment/state; import, evidence, verdict,
+report and recovery write validated versioned artifacts and commit state
+atomically last. Versions: report version/manifest `1`, state schema `1`,
+fingerprint `1`, policy config `1`, budget ledger `1`, scheduler retry ledger
+`1`; schemas are JSON Schema Draft 2020-12. Never mix evidence versions in a
+report; replacement, invalidation, or recovery archives old pins in history
+and resets dependent stages/verdict/report.
+
+## Lifecycle: validate, recover, fingerprint, report
+
+```bash
+"$RTC_PY" "$RTC_ENTRY" validate --project "$PROJECT" --run "$RUN"
+"$RTC_PY" "$RTC_ENTRY" resume   --project "$PROJECT" --run "$RUN"
+"$RTC_PY" "$RTC_ENTRY" fingerprint show    --project "$PROJECT" --run "$RUN"
+"$RTC_PY" "$RTC_ENTRY" fingerprint bind    --project "$PROJECT" --run "$RUN"
+"$RTC_PY" "$RTC_ENTRY" fingerprint refresh --project "$PROJECT" --run "$RUN"
+"$RTC_PY" "$RTC_ENTRY" report   --project "$PROJECT" --run "$RUN" [--include-description]
+```
+
+- **`validate`** is strictly read-only (no caches/writes). It returns
+  `{run_id, valid, checks, errors, counts, readiness}`. It checks state
+  schema/version/identity, metadata/manifest/config/environment agreement,
+  import snapshots/mapping/diagnostics/findings and digests, evidence archive
+  canonical record/manifest/blob digests and state pins, reference containment
+  and regular non-empty files, verdict schema plus `verdict_sha256`, evidence
+  and review ids/version bindings (recomputing the final document), and report
+  artifact digests/freshness against a fresh projection. Each error has stable
+  `code`, `message`, `check`, `finding_id`, `stage`, `record_id`, and
+  run-relative `path` where applicable. Integrity failure is exit `3`,
+  `success: false`, with details in `data.errors`; it never auto-repairs.
+- **`resume`** is the explicit recovery command under the workspace lock. It
+  converts `RUNNING` stages to `INTERRUPTED` via `state.recover`, repairs a
+  journaled interrupted import, adopts validated orphan evidence/verdict/
+  report artifacts only when their recorded baseline exactly matches current
+  state and target stage is pristine, sweeps only owner-marker-verified
+  staging directories, refreshes a stale bound baseline before adoption,
+  resets only a branch whose current archive was lost (recording an explicit
+  `lost_evidence` tombstone), retracts stale verdicts/reports, and reports
+  `recovered`, `repairs`, `pending`, `ready`, `changed`, `valid`, `errors`,
+  `warnings`, `readiness`. A second call is deterministic/idempotent with the
+  same pending list. It never executes external commands or fabricates a
+  source/build fingerprint.
+- **`fingerprint`** is optional. `show` is read-only and returns
+  `fingerprint_mode` (`unbound`/`bound`/`invalid`), stored `fingerprint`,
+  freshly collected `current`, `matches`, `stale`. `bind` writes a real
+  baseline only into a pristine unbound git checkout. `refresh` re-collects
+  local git metadata/diff and, only when known different, invalidates stale
+  stages (history retained), retracts the stale verdict body, and resets
+  report; unknown inputs never invalidate. No target is run.
+- **Trust distinction:** unbound (`fingerprint: null`) content-addressed
+  archive/pin verification authenticates evidence content and can complete
+  verdict/report, but does not prove source freshness. A bound run is
+  re-collected by `validate`, which reports `STATE_BASELINE_STALE` on
+  difference; `report` refuses stale bound runs; `resume` refreshes the
+  baseline and invalidates stale dependent state. Disclose the mode; never
+  describe an unbound review as fresh or reusable across source changes.
+- **`report`** is validate-first. Any non-report integrity error refuses
+  export. It projects trusted state into complete public rows, renders JSON,
+  Markdown and self-contained offline HTML from that same payload, writes
+  `reports/summary.{json,md,html}` and `reports/manifest.json` atomically,
+  then checkpoints each trusted finding's `report` stage and saves state once.
+  Failure rolls back report bytes and state. Repeating `report` with unchanged
+  inputs is idempotent (`changed: false`, `state_changed: false`, no stage
+  updates) and never changes static/dynamic/judge evidence versions, verdict
+  bytes, imports, or findings; render-only repeats never rerun review. The
+  manifest records `include_description`; validation recomputes the same
+  projection. A report can be regenerated after invalidation as truthful
+  incomplete rows; a bound stale run is refused.
+
+## Report output contract
+
+`rtc report` returns data including `run_id`, `report_version`, `complete`,
+`incomplete`, `row_count`, `row_ids`, `summary`, `verdict_distribution`,
+`confirmation_types`, `rows_sha256`, `judge_verdict_sha256`, `artifacts`,
+`manifest_ref`/`manifest_sha256`, `changed`, `state_changed`, `stage_updates`,
+`pending`, `ready`. `reports/summary.json` is the canonical UTF-8 envelope with
+exact top-level keys `summary`, `rows`, and optional `metadata`; summary keys
+are exactly `total_records`, `unique_primaries`, `duplicates`, `incomplete`,
+`verdict_distribution` (five final categories), and `confirmation_types`
+(`STATIC_ONLY`, `DYNAMIC_ONLY`, `BOTH`, `NONE`). Only unique primaries count
+in verdict distribution and `incomplete`; duplicate rows' own verdicts are
+ignored. Invariants:
+`total_records == unique_primaries + duplicates` and
+`unique_primaries == sum(verdict_distribution.values()) + incomplete`.
+`REVIEW`/pending/invalid values are never final categories; a finding without
+a trusted final verdict is a truthful incomplete row with the
+`final_verdict`/`confirmation_type` columns absent, never a false `CONFIRMED`.
+A trusted verdict is projected exactly `verdict -> final_verdict`,
+`basis -> confirmation_type`; `basis` is never a fallback for counts/filter.
+
+Public rows are an allowlist, not the full finding/evidence object: `id`,
+`title`, `type`, `cwe`, `severity`, `rule_id`, `version`, `readiness`,
+`duplicate_of`, allowlisted location fields, `source`, `source_ref`, stage
+statuses, static/dynamic verdicts, trusted verdict projection, evidence refs/
+record ids, review record ids, `verdict_ref`, `verdict_sha256`, and (only with
+`--include-description`) an explicitly caller-vetted `description`. Raw report
+text, `original_text`, logs, evidence prose, unknown fields, and imported
+snapshots are never embedded. Evidence is referenced by archive refs and
+record ids only. Missing/null/empty fields display as `missing`.
+
+Markdown escapes HTML/Markdown/block markers/autolinks and neutralizes newlines
+so untrusted text stays inline/data. HTML is one offline template-rendered
+document with inline CSS and local JavaScript, no CDN/font/image/network
+endpoints; untrusted values use text nodes. Its chart/counts are computed once
+from complete rows: verdict bars count unique primaries, `Incomplete` is a
+separate unique-primary bucket, `Duplicates` a separate record count. The
+local filter/search/sort/detail/reset/export UI operates on already-rendered
+complete rows; export keeps the original full summary plus an explicit
+`subset` description and appends missing duplicate primaries. Never pass a
+filtered subset back into the renderer.
 
 ## Redaction is the caller's responsibility
 
-`report.render` is a presentation layer, not a secret sanitizer. Build public
-display rows only after redacting secrets, personal data, raw logs, and
-unsafe free text. In particular:
+`rtc report` and `report.render` are presentation, not secret sanitizers.
+Default report omits descriptions and prose, but **titles, source paths,
+locations, and reference strings still come from report/review input and must
+be safe to publish before invoking the CLI**. `--include-description` is an
+explicit caller attestation that description text is already redacted; it does
+not sanitize, scan, or strip secrets. Do not put raw logs or credentials in
+any input field projected to rows. The raw-log-key guard replaces known
+raw-log-like mapping keys at any depth with `[redacted raw log]` only by
+key-name detection; `output`/`outputs`, `log_ref`/`log_refs`, `source_ref`,
+`evidence_refs`, `trace_ref`, and all free text are retained as supplied.
+Internal evidence archives may retain needed traceability under workspace
+access controls; never copy unredacted raw logs into public rows/exports. The
+browser export is not a redaction step.
 
-- At any depth, mapping keys normalized case-insensitively by removing
-  spaces, hyphens, and underscores that match a known raw-log-like name are
-  replaced by the fixed string `[redacted raw log]`. This includes `log`,
-  `logs`, `raw_log`, `log_text`, `raw_output`, `stdout`, `stderr`, `trace`,
-  `traceback`, `test_log`, `command_output`, and their plural/compound forms.
-  This is key-name detection only, not content scanning.
-- Generic `output`/`outputs` values are **kept** and must already be safe.
-  Reference fields such as `log_ref`, `log_refs`, `source_ref`,
-  `evidence_refs`, and `trace_ref` are kept verbatim and shown; their text
-  must also be safe. Titles, descriptions, notes, reasons, and all other free
-  text are not scanned for secrets and are rendered as supplied.
-- Do not put raw logs in a public row at all. Link to a separately controlled
-  log reference only after confirming the reference itself is safe to
-  publish. The placeholder is a limited structural guard, not proof that the
-  row is redacted. The browser UI's local export is not a redaction step.
+## Final consistency and acceptance honesty
 
-## Final consistency checks
-
-Before publishing, check that the same IDs and counts appear in all three
-formats, duplicate references resolve in the full list, every conclusion
-cites recorded evidence, every execution claim has durable logs, conflicts
-and unresolved items are visible, and no evidence version was mixed. Record
-the report's generated files under `reports/`; render is pure and does not
-write files. Report the limitations of the run (for example no live test
-service integration) rather than presenting missing work as complete.
+Before publishing, check all three outputs derive from the same rows and
+counts, duplicate references resolve in the full list, every conclusion cites
+recorded archived evidence, every execution claim has durable log refs,
+conflicts/limitations/unresolved/ambiguous items are visible, and no evidence
+version was mixed. Report run limitations (for example no live fuzz/build
+executor, unbound freshness) rather than presenting missing work as complete.
+The HTML UI is statically tested only in this revision; a manual browser
+acceptance run is **NOT_RUN / not recorded**. Do not claim browser
+verification. Synthetic pilots and their automated scorer are not an
+independent blind-agent run, a fresh-session human acceptance, or a real
+target result.

@@ -2,6 +2,14 @@
 
 Status of this file's Agent runs: **NOT_RUN / 待验收**.
 
+The v0.2 synthetic CLI pilot (`tests/test_cli_pilot.py` and
+`tests/pilot/README.md`) is deterministic offline CLI/scorer verification.
+It is **not** an Agent-behavior run: independent blind-agent testing,
+non-blind Agent baseline/retest, and fresh-session runs of these scenarios remain
+**NOT_RUN** and are not claimed by the automated 8/8 verdict + 4/4 flow
+synthetic score. Manual browser acceptance likewise remains NOT_RUN.
+The [separate curl trial](../../docs/acceptance-v0.2-curl.md) is not a run of these scenarios.
+
 Task 8 read the `writing-skills` and `testing-skills-with-subagents`
 guidance and prepared these synthetic scenarios. No actual Agent baseline
 (without the skill/role docs) or re-test (with them) was executed during the

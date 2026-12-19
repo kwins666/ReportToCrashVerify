@@ -1,0 +1,36 @@
+{
+  "kind": "dynamic",
+  "id": "C07-DYNAMIC",
+  "finding_id": "FIND-007",
+  "version": "synthetic-v1",
+  "provenance": {
+    "kind": "DYNAMIC_TEST",
+    "source": "synthetic pilot fixture (not real execution)"
+  },
+  "refs": [
+    "run.log"
+  ],
+  "dynamic": {
+    "collection_status": "COMPLETED",
+    "process_exit_code": 0,
+    "target_status": "COMPLETED",
+    "covered": false,
+    "related": true,
+    "dynamic_verdict": "INCONCLUSIVE",
+    "evidence_conflict": true,
+    "coverage": {
+      "level": "uncovered",
+      "refs": [
+        "run.log"
+      ]
+    },
+    "log_refs": [
+      "run.log"
+    ],
+    "duration_ms": 25,
+    "stop_reason": "completed",
+    "limitations": [
+      "Synthetic archived observation; no target program was executed."
+    ]
+  }
+}

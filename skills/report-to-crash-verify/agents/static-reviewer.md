@@ -39,13 +39,29 @@ false-positive conclusion needs evidence excluding the original claim.
 Report uncertainty explicitly and choose `INCONCLUSIVE` when the evidence is
 insufficient.
 
-## Output schema
+## Proposed evidence record (handoff)
 
-Write a schema-valid evidence document for
-`findings/<finding-id>/static/result.json` and validate it with
-`intake.validate_document("evidence", document)`. It must follow
-`schemas/evidence.schema.json` and contain a `static` review (no fabricated
-`dynamic` part):
+Return to the Orchestrator a standalone, schema-valid JSON **evidence
+record** for a `static` review, saved as a reviewer-owned input file outside
+the run workspace (for example `proposed/static/record.json`) together with
+the real artifact files its refs name. You may check the proposed document
+locally with `intake.validate_document("evidence", record)` when the runtime
+is available. Do **not** write `findings/<finding-id>/static/result.json`,
+archive files under the run workspace, `state.json`, or `verdict.json`, and
+never call low-level `state` write helpers such as checkpointing a stage.
+Those modules are maintainer/test APIs; this role only proposes an evidence
+record. The Orchestrator is the only party that archives it:
+
+```bash
+"$RTC_PY" "$RTC_ENTRY" evidence FIND-ID --project "$PROJECT" --run "$RUN" --file static/record.json [--base-dir DIR]
+```
+
+`rtc evidence` re-validates the proposed record against the finding and its
+source version, resolves every citation ref to an existing non-empty regular
+artifact, copies the artifacts into content-addressed archive blobs, and pins
+their digests in run state. It returns the record id/refs to cite. The
+proposed document must follow `schemas/evidence.schema.json` and contain one
+`static` review (no fabricated `dynamic` part, never a combined record):
 
 - top level: `id`, `finding_id`, `version` (source/snapshot version string),
   `provenance` (`kind: "STATIC_REVIEW"`, `source`), non-empty unique `refs`,
@@ -62,28 +78,28 @@ and means support for this conclusion, not probability. Use only schema keys.
 Every statement must be traceable to the supplied snapshot or labelled as an
 assumption; do not invent line numbers or findings.
 
-Hand the result and its limitations to the orchestrator. The orchestrator
-saves the artifact and checkpoints `static` with `state.complete_stage` using
-workspace-relative artifact refs; the schema document's string version and
-citation refs are not the state stage's numeric version/fingerprint. If
-source access is missing, record a non-blank limitation and fail/skip the
-stage rather than inventing a verdict; leave `BLOCKED` only when the user must
-act. A blocked/limited branch is not evidence of a confirmed or false
-vulnerability.
+Hand the proposed record, its artifact files, and its limitations to the
+Orchestrator. Return the limitations explicitly; the Orchestrator archives the
+record through `rtc evidence` (see `references/static-review.md`).
 
-Do not invent a branch verdict for an unavailable static branch. In the
-judge's final verdict artifact, the static branch is represented by
-`static_status` in `FAILED`/`SKIPPED`/`BLOCKED` and a nonblank
-`static_limitation`, with `static_verdict` set to `null` or omitted; the
-schema requires the final verdict then to be `INCONCLUSIVE` with basis
-`NONE`. Normal completed branches keep a static-verdict enum value.
+If source access is missing, do not invent a static verdict or a completed
+record. Instead propose a standalone `kind: "limitation"` JSON record for
+branch `static` with `status` `FAILED`, `SKIPPED`, or `BLOCKED`, a nonblank
+`reason`, unique-string `gaps`, and a real non-empty artifact ref, and return
+it to the Orchestrator for `rtc evidence FIND-ID --file limitation.json`.
+Leave `BLOCKED` only when the user must act. A blocked/limited branch is never
+evidence of a confirmed or false vulnerability, and no branch verdict may be
+invented for it. The Orchestrator and `rtc verdict` handle the final document:
+an unavailable static branch is represented there by `static_status` in
+`FAILED`/`SKIPPED`/`BLOCKED` with a nonblank `static_limitation` and
+`static_verdict` null or omitted, which requires final `INCONCLUSIVE` with
+basis `NONE`. Normal completed branches keep a static-verdict enum value.
 
-Apply retry limits through `scheduler.record_attempt` (`agent`/`schema`
-defaults: two retries each; stop on the same error twice without new
-evidence). After a successful retry call `scheduler.record_success(ledger,
-kind)` to clear the consecutive-error slots without reducing attempts/rounds;
-the numeric limit still applies. `scheduler.retry_allowed` is a read-only
-preflight check of stored history, not permission obtained after observing a
-future error. Do not perform dynamic testing or the judge's combined
-decision, and do not schedule a second independent review; the judge stage is
-bounded to one. A same-context re-check never counts as independent review.
+The Orchestrator owns retry accounting, state, archives, and verdict
+resolution. Retry helpers (`scheduler.record_attempt`,
+`scheduler.record_success`, `scheduler.retry_allowed`) and all low-level
+`state` helpers are maintainer/host orchestration APIs, not direct reviewer
+writes; report concrete gaps or errors instead. Do not perform dynamic
+testing or the judge's combined decision, and do not schedule a second
+independent review; the judge stage is bounded to one. A same-context
+re-check never counts as independent review.

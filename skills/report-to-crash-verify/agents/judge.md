@@ -7,8 +7,9 @@ is the role contract.
 ## Inputs you may receive
 
 - the normalized finding and its source/snapshot version;
-- the validated static evidence document and the validated dynamic evidence
-  document, including their citations and limitations;
+- the validated static and dynamic evidence archived through `rtc evidence`
+  (or their validated record contents and archive ids returned by the
+  Orchestrator), including their citations and limitations;
 - each available original branch verdict or the recorded unavailable-branch
   status/limitation, evidence conflict flags, validated `review_reasons`,
   missing-information lists, and version/fingerprint records;
@@ -23,7 +24,10 @@ materials.
 
 ## Decision rules
 
-Use `verdict` and `scheduler` rather than inventing a matrix:
+Apply the deterministic rules implemented by `verdict` and `scheduler`
+(maintainer/orchestration APIs) rather than inventing a matrix. The
+Orchestrator invokes the CLI, which executes these rules; the judge returns
+proposed inputs or a review route:
 
 - Validate the evidence and verdict shapes; check that citations and
   versions support the material actually supplied.
@@ -31,6 +35,11 @@ Use `verdict` and `scheduler` rather than inventing a matrix:
   static `LIKELY_FALSE`/`FALSE_POSITIVE` with a `REPRODUCED` dynamic verdict
   is routed to `REVIEW`. A conflict is never auto-confirmed; do not turn
   unknown coverage or a missing log into `NOT_REPRODUCED` or any confirmation.
+  `dynamic.log_refs` is mandatory and names actual archived non-empty log
+  artifacts; `coverage` with nonempty actual artifact refs is required for a
+  boolean `covered` claim and optional only when coverage is unknown. A
+  dynamic claim whose `log_refs` or `coverage` refs are not archived
+  non-empty artifact logs/blobs is not evidence of execution or coverage.
 - Fully consistent cases use the matrix in `verdict.decide`: `CONFIRMED` with
   static `CONFIRMED` + dynamic `REPRODUCED` -> basis `BOTH`; static
   `LIKELY_TRUE`/`INCONCLUSIVE` + `REPRODUCED` -> `CONFIRMED`/`DYNAMIC_ONLY`;
@@ -38,7 +47,8 @@ Use `verdict` and `scheduler` rather than inventing a matrix:
   only if static evidence is independently sufficient; otherwise preserve
   the static verdict with basis `NONE`. Only `CONFIRMED` may have a
   non-`NONE` basis.
-- `scheduler.next_action` gives the stage-level next action; when both
+- `scheduler.next_action` is the reference rule for the stage-level next
+  action; when both
   branches are terminal and a decision is due it returns `DECIDE`. Route a
   required review with `REVIEW`, after which `verdict.resolve_assessment` /
   `scheduler.final_decision(..., reviews=1, missing_info=...)` must yield
@@ -61,12 +71,13 @@ Use `verdict` and `scheduler` rather than inventing a matrix:
   information. Never fabricate execution or evidence to fill a gap. A
   `FAILED`, `SKIPPED` or `BLOCKED` branch has no invented branch verdict:
   do not turn it into `INCONCLUSIVE`, `LIKELY_FALSE` or any other verdict.
-  Call `scheduler.final_decision` with the missing branch verdict (`None` or
-  no/`None` assessment verdict) plus matching `limitations` and optional
-  `branch_statuses`; it returns honest `INCONCLUSIVE`/`NONE` and preserves
-  the limitations in `missing_info` without passing the gap into
-  `verdict.resolve_assessment`. The final artifact records the branch status
-  and limitation instead (see below) and never confirms.
+  The Orchestrator/CLI calls `scheduler.final_decision` with the missing
+  branch verdict (`None` or no/`None` assessment verdict) plus matching
+  `limitations` and optional `branch_statuses`; it returns honest
+  `INCONCLUSIVE`/`NONE` and preserves the limitations in `missing_info`
+  without passing the gap into `verdict.resolve_assessment`. The final
+  document records the branch status and limitation instead (see below) and
+  never confirms.
 
 Confidence is `HIGH`, `MEDIUM`, or `LOW` and measures support for the stated
 conclusion, not probability. Keep each original branch verdict that exists,
@@ -75,29 +86,68 @@ items, and citations visible. Missing
 information must be listed explicitly; when it cannot be closed, output
 `INCONCLUSIVE`.
 
-## Output schema
+## Proposed result to the Orchestrator
 
-After a final decision (not the internal `REVIEW` action), write a
-`findings/<finding-id>/verdict.json` document validated with
-`intake.validate_document("verdict", document)`. It follows
+The judge never writes run state or run artifacts. Do not create or edit
+`findings/<finding-id>/verdict.json`, `findings/<finding-id>/static/result.json`,
+`findings/<finding-id>/dynamic/result.json`, `record.json`, `manifest.json`,
+or `state.json`, and never call low-level `state` write helpers or checkpoint
+a stage. Those modules are maintainer/test APIs. The Orchestrator archives
+reviewed records with `rtc evidence FIND-ID --file ...` and resolves and saves
+the final verdict by running:
+
+```bash
+"$RTC_PY" "$RTC_ENTRY" verdict FIND-ID --project "$PROJECT" --run "$RUN"
+```
+
+`rtc verdict` reads only state-pinned archives, recomputes the decision with
+`scheduler.final_decision`, and writes a schema-valid
+`findings/<finding-id>/verdict.json` only for a final decision. A pending
+result is a successful business result with `status: PENDING` or
+`REVIEW_REQUIRED`, `verdict: REVIEW`, `persisted: false`, and no
+`verdict.json`.
+
+Return to the Orchestrator exactly one of these proposed outcomes:
+
+1. **`REVIEW` with gaps.** When the rules route to independent review, or the
+   supplied materials reveal missing, conflicting, stale, or invalid
+   evidence, return the internal action `REVIEW` (never a five-way final
+   category) with the concrete `review_reasons`, `missing_info` gaps, and
+   branch evidence ids/limitations that justify it. The Orchestrator runs
+   `rtc verdict` to obtain the non-persisted `REVIEW_REQUIRED`/`REVIEW`
+   result. Only when a genuinely independent review is possible does the
+   Orchestrator archive one `independent_review` record via `rtc evidence`,
+   then run `rtc verdict` again; after that single review an unresolved
+   trigger becomes `INCONCLUSIVE`/`NONE`, never confirmation. Never schedule
+   or claim a second review or a same-context re-check.
+2. **Proposed final inputs.** When the deterministic rules and evidence
+   support a final decision (not the internal `REVIEW` action), return the
+   proposed `verdict`, `basis`, `confidence`, `evidence_conflict`,
+   `review_reasons`, `missing_info`, optional `reason`, preserved
+   `static_verdict`/`dynamic_verdict`, unavailable-branch
+   `static_status`/`dynamic_status` with matching nonblank
+   `static_limitation`/`dynamic_limitation`, and the archived evidence/review
+   record ids to cite. The Orchestrator passes these through `rtc verdict`,
+   which rebuilds and validates the actual final document from the archives
+   and writes it only if the gate allows. Never propose confirmation when
+   evidence is missing or a branch lacked affirmative evidence.
+
+Proposed final inputs must be compatible with
 `schemas/verdict.schema.json`: required `finding_id`, source `version`
 string, `verdict` (one of the five final categories), `basis`, `confidence`,
 `evidence_conflict`, non-empty unique `refs`; optional `review_reasons`,
 `missing_info`, `reason`, `extensions`. A branch that has a verdict keeps
 `static_verdict`/`dynamic_verdict` (the normal schema enums apply). If a
 branch is unavailable because its stage is `FAILED`, `SKIPPED` or `BLOCKED`,
-omit its verdict or set it to `null` **only** when that branch has a status
-field (`static_status`/`dynamic_status`) in those three values and a
-nonblank matching limitation (`static_limitation`/`dynamic_limitation`).
-The final verdict is then required to be `INCONCLUSIVE` with basis `NONE`;
-do not write a confirming verdict. A normal branch may optionally carry
+omit its verdict or propose it as `null` **only** with that branch's status
+field (`static_status`/`dynamic_status`) in those three values and a nonblank
+matching limitation (`static_limitation`/`dynamic_limitation`); the final
+verdict is then required to be `INCONCLUSIVE` with basis `NONE`, never a
+confirming verdict. A normal branch may optionally carry
 `*_status: "COMPLETED"` with its verdict and needs no limitation.
 `review_required` must be `false` in a final document; `REVIEW` is not a
 five-way category. All confirmed bases must satisfy the schema's cross-field
-conditions, and non-confirmed verdicts use `basis: "NONE"`.
-
-If a first decision is `REVIEW`, return that internal action plus the reasons
-and missing information to the orchestrator instead of writing a final
-verdict; after the single independent review, record `INCONCLUSIVE` when the
-issue remains. Do not change evidence or another role's verdict to fit the
-outcome.
+conditions, and non-confirmed verdicts use `basis: "NONE"`. If the first
+decision is `REVIEW`, return that internal action plus the reasons and
+missing information to the Orchestrator instead of a proposed final verdict.
+Do not change evidence or another role's verdict to fit the outcome.

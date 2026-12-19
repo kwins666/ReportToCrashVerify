@@ -1,0 +1,22 @@
+{
+  "kind": "independent_review",
+  "id": "C07-REVIEW",
+  "finding_id": "FIND-007",
+  "version": "synthetic-v1",
+  "provenance": {
+    "kind": "OTHER",
+    "source": "synthetic pilot fixture (not a real independent reviewer)"
+  },
+  "refs": [
+    "review.txt"
+  ],
+  "independent_review": {
+    "role": "INDEPENDENT_REVIEWER",
+    "identity": "synthetic-reviewer-fixture",
+    "reason": "Synthetic independent review left the recorded conflict unresolved.",
+    "gaps": [
+      "Synthetic review could not resolve the coverage/anomaly conflict."
+    ],
+    "context_isolation": "HOST_CONFIRMED"
+  }
+}

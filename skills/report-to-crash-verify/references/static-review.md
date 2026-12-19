@@ -32,14 +32,21 @@ claim. Absence of dynamic confirmation does not by itself make a report false.
 
 ## Output contract
 
-Write one schema-valid evidence document to
-`findings/<finding-id>/static/result.json`, with a `static` review. Validate it
-using:
+Return to the Orchestrator one standalone JSON evidence **record** with a
+`static` review (do not write into the run workspace, hand-write run state,
+or combine it with a dynamic branch). Validate it locally with
+`intake.validate_document("evidence", record)` if desired; the Orchestrator
+then archives it through the installed CLI as described in `SKILL.md`:
 
-```python
-from intake import validate_document
-validate_document("evidence", evidence_document)
+```bash
+"$RTC_PY" "$RTC_ENTRY" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file static/record.json [--base-dir DIR]
 ```
+
+The CLI re-validates the record against the finding and source version, opens
+only referenced regular artifact files relative to the record directory or
+`--base-dir`, and copies them into content-addressed archive blobs. Its
+`data.id`/`record_ref`/`manifest_ref` are the traceable record identifiers;
+never hand-write `record.json`, `manifest.json`, blobs, or `state.json`.
 
 The document follows `schemas/evidence.schema.json`: required `id`,
 `finding_id`, `version` (the source/snapshot version string), `provenance`
@@ -58,45 +65,29 @@ identifiers/artifact references. Every claim in a statement must be traceable
 to the source snapshot or explicitly marked as an assumption. Put file/line
 citations in the statement or a saved excerpt rather than inventing them.
 
-## State checkpoint and references
+## Archive pins and replacement
 
-There are two deliberately separate envelopes:
-
-1. the **evidence document** (`EVID-...`, source `version` string, citation
-   `refs`) saved as an artifact;
-2. the **state stage evidence mapping** created by `state.complete_stage`.
-   It has a numeric `version`, a stage `fingerprint`, and `refs` that are
-   workspace-relative artifact paths under the run directory.
-
-After validating and saving the evidence document:
-
-```python
-state.complete_stage(
-    run_state, "FIND-001", "static",
-    refs=["findings/FIND-001/static/result.json"],
-    evidence={"schema": "evidence.schema.json", "evidence_id": "EVID-001"},
-    path=state_path,
-)
-```
-
-`state.complete_stage` requires a current valid state fingerprint and at
-least one non-empty ref; it stamps the stage version/fingerprint itself. Do
-not pass the document's string `version` into the stage evidence mapping
-(state's stamp is numeric). Do not alter evidence history; a rerun archives
-the prior mapping. Before reusing static artifacts, call
-`state.stage_is_reusable` with a validator that loads the file, validates the
-evidence schema, and confirms its finding, stage, and version against this
-snapshot. Check `state.branch_resolved` only for judge readiness; it never
-turns a failed or skipped branch into evidence success.
+The CLI keeps two deliberately separate concepts: the record's string source
+`version` + citation `refs` (copied into blobs) and the state stage's
+content-addressed pins (`record_id`, `record_kind`, `record_version`,
+`record_sha256`, `manifest_sha256`, archive refs). Identical resubmission is
+an idempotent no-op; changing bytes under an existing record id is
+`STATE_CONFLICT`. To replace a branch, archive a new record id; the old pins
+move to history and any stale verdict is retracted. In an unbound run these
+pins authenticate content but do not prove source freshness; bind a real git
+baseline on a pristine run with `rtc fingerprint bind` when freshness or
+reuse across source changes matters. A bound run invalidates stale stages on
+known changes. Low-level `state` helpers are maintainer/test APIs; the Skill
+uses `rtc evidence`, `rtc verdict`, `rtc validate`, and `rtc resume`.
 
 ## Failure handling and handoff
 
 If the source or a required tool is unavailable, do not fabricate a verdict.
-Record the gap in the static evidence limitations and checkpoint the stage as
-a terminal limitation (`FAILED` or `SKIPPED`) with a non-blank `error`
-limitation, or leave it `BLOCKED` when user action is needed. A `BLOCKED`
-branch is awaiting the user, not a settled verdict. A limitation resolves
-readiness for judge but is never reusable evidence and never confirmation.
+Archive a `kind: "limitation"` record for branch `static` with status
+`FAILED`, `SKIPPED`, or `BLOCKED`, a nonblank `reason`, and `gaps` through
+`rtc evidence FIND-ID --file limitation.json`. A `BLOCKED` branch is awaiting
+the user, not a settled verdict. A limitation resolves readiness for judge
+but is never reusable evidence and never confirmation.
 An invalid/unknown environment or unverified isolation is `BLOCKED`; missing
 authorization is `NEED_AUTHORIZATION` (a policy gate decision, not a stage
 status you should invent).

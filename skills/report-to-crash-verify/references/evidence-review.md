@@ -6,6 +6,66 @@ static reviewer must not receive the dynamic verdict and the test reviewer
 must not receive the static verdict; enforce that by passing only each role's
 documented inputs (see `agents/`).
 
+## Operate through the rtc CLI
+
+Locate the installed CLI from the manifest as in `SKILL.md`. Archive each
+reviewed record with `rtc evidence FIND-### --file RECORD.json
+[--base-dir DIR]`; the module docstring of `cli_review.py` is the full
+contract. The CLI accepts **exactly one record per branch**: a `static`
+record, a `dynamic` record, a `limitation` record, or an
+`independent_review` record. A legacy combined document containing both
+`static` and `dynamic` is rejected (`one record per branch`). Common fields
+are `id`, `finding_id`, `version` (must equal the finding's source version),
+`provenance` (`kind` + `source`), and `refs`. Every ref must name existing
+regular non-empty files relative to the record directory or explicit
+`--base-dir`; absolute paths, URLs, traversal, backslashes, encoded
+separators, and symlinks are rejected. Limits are 1 MiB per record/artifact,
+128 refs, 8 MiB total. Only referenced files are read and copied into
+content-addressed blobs; manifests/digests are pinned in state. Identical
+resubmission is an idempotent no-op; changed bytes under the same record id
+are `STATE_CONFLICT`.
+
+- Static shape: `static.{verdict, confidence, reason, supporting, counter,
+  unknown}`, entries `{id, kind: FACT|ASSUMPTION, statement, refs,
+  limitations}`, optional `levels`, `limitations`, `extensions`.
+- Dynamic shape: `dynamic` has the observation fields recomputed by
+  `observations.record_observation` (`collection_status`,
+  `process_exit_code`, `target_status`, `covered`, `related`,
+  `dynamic_verdict`, `evidence_conflict`), mandatory nonempty `log_refs`
+  naming durable actual logs, and coverage rules. `coverage {level, refs}`
+  is required with nonempty actual artifact `refs` whenever `covered` is
+  `true` or `false` (a reliable coverage or non-coverage claim); it may be
+  omitted only when `covered` is `null` (unknown/partial/function-only
+  coverage). If present with `covered: null`, its `refs` must still be
+  nonempty and its level must be `function_only`, `partial`, or `unknown`.
+  The level must agree with `covered` through
+  `observations.coverage_flag(level)`. Optional duration, stop_reason,
+  configuration, nested observations, and limitations follow; every nested
+  observation obeys the same observation/coverage rules. Mismatched
+  observation fields, missing/empty `log_refs`, missing coverage on a boolean
+  claim, and missing/zero-byte log or coverage artifacts are rejected. The
+  CLI never produces dynamic logs or executes a target.
+- Limitation shape: `limitation.{branch, status, reason, gaps}` with branch
+  `static|dynamic`, status `FAILED|SKIPPED|BLOCKED`, nonempty reason, unique
+  gap strings. The branch is unavailable; no branch verdict is invented.
+- Independent review shape: `independent_review.{role, identity, reason,
+  gaps, context_isolation}` with `role: INDEPENDENT_REVIEWER`, nonempty
+  identity/reason, unique gaps, and `context_isolation: HOST_CONFIRMED`. Only
+  one valid persisted record per finding+version is accepted; a second is
+  `STATE_CONFLICT`. `HOST_CONFIRMED` is the invoking host's declaration and
+  is not a tested isolation property. Report prose claiming review is never
+  counted.
+
+If any archive ref, digest, manifest, finding projection, or state pin is
+invalid, `rtc verdict` does not trust that branch and reports
+`INVALID_EVIDENCE_REFERENCE` as a review reason; replace the record with a
+new record id after fixing the artifact. Do not rewrite archived JSON or
+manifests by hand. In a deliberately unbound run, archive digests and state
+pins authenticate content; they do not prove source freshness. Use
+`rtc fingerprint bind` only on a pristine unbound git checkout when source
+freshness/reuse matters. A bound run invalidates stale stages on known
+source changes; see `report-generation.md`.
+
 ## What counts as evidence
 
 Evidence is a schema-valid document (see `schemas/evidence.schema.json`) with
@@ -17,35 +77,53 @@ duration, stop reason, and limitations. Each factual statement needs a
 traceable reference or must be explicitly labelled an assumption. Keep
 unknowns and missing items visible rather than filling gaps by inference.
 
-Use these gates, in order:
+Use these gates, in order (the CLI enforces shape, reference containment,
+version/pin binding, and conflict routing; the host supplies only genuine
+reviewed evidence):
 
 1. **Shape.** Validate the finding, evidence, and verdict with
    `intake.validate_document(kind, data)`. Do not add fields not in the schema
    (use `extensions` where allowed). A validation failure is a gap, not a
    reason to coerce the value.
 2. **Reference validity.** Every cited artifact must exist, be non-empty, and
-   resolve under the run directory. Check a state stage's refs with
-   `state.stage_is_reusable(state, run_dir, finding_id, stage,
-   validator=...)`; the validator should load the artifact, validate its
-   schema, and confirm its finding, stage, and evidence version. Reject a
-   missing file, a directory, an empty file, a symlink escaping the run root,
-   or a reference that does not identify the claimed evidence. The narrow
-   `evidence.schema.json` `refs` strings are citations; the state stage's
-   `refs` are workspace-relative artifact paths and must satisfy the reuse
-   gate. Do not treat a schema-valid citation string as proof by itself.
+   resolve under the record directory or explicit `--base-dir`. The CLI
+   enforces this for every declared ref: top-level refs, static-entry refs,
+   `dynamic.log_refs`, `coverage.refs`, and nested observation refs. All are
+   read into content-addressed archive blobs; zero-byte artifacts and
+   zero-byte manifest entries/blobs are rejected. The narrow
+   `evidence.schema.json` `refs` strings are citations; `rtc evidence` turns
+   them into authenticated archive blobs and pins digests in state. Do not
+   treat a schema-valid citation string as proof by itself. The low-level
+   reference/reuse helpers (`state.stage_is_reusable`, `state.invalidate`,
+   `state.invalidate_stages`, `state.stage_fingerprint`, `state.rerun`, etc.)
+   are **maintainer/test APIs only**; the Skill and reviewer/judge roles do
+   not call them or write run state. Maintainers using those helpers should
+   check a stage's refs with `state.stage_is_reusable(state, run_dir,
+   finding_id, stage, validator=...)`, where the validator loads the
+   artifact, validates its schema, and confirms finding, stage, and evidence
+   version, rejecting missing files, directories, empty files, symlinks
+   escaping the run root, or references not identifying the claimed evidence.
+   In the CLI workflow, use `rtc evidence`, `rtc verdict`, `rtc validate`, and
+   `rtc resume` instead.
 3. **Version and freshness.** Evidence must match the finding's snapshot and
-   the current `state.stage_fingerprint`. A version mismatch, stale
-   fingerprint, missing history, or mixed evidence versions invalidates reuse.
-   On an input change call `state.invalidate`/`invalidate_stages`; do not
-   combine old and new evidence. A branch can remain current while the other
-   is rerun only when the change was explicitly scoped to that branch.
+   the reviewed source version. In the CLI workflow use `rtc validate` and
+   `rtc resume` (with optional `rtc fingerprint bind`/`refresh` on a git
+   checkout); the low-level maintainer helpers check the current
+   `state.stage_fingerprint`, treat a version mismatch, stale fingerprint,
+   missing history, or mixed evidence versions as invalidating reuse, and use
+   `state.invalidate`/`invalidate_stages` on an input change. Do not combine
+   old and new evidence. A branch can remain current while the other is rerun
+   only when the change was explicitly scoped to that branch.
 4. **Coverage and conflict.** Use the original observation, not a rewritten
    summary. Unknown coverage is not non-coverage; `COVERAGE_UNKNOWN` is not
-   `NOT_REPRODUCED`. A related anomaly with reliable evidence that the target
-   was not covered is contradictory: `observations.assess` returns
-   `INCONCLUSIVE` with `evidence_conflict=True`. Route it to review; never
-   report `REPRODUCED` from it. Unrelated anomalies are recorded separately
-   and do not confirm the finding.
+   `NOT_REPRODUCED`. A dynamic record always needs nonempty `log_refs`; a
+   `covered: true` or `false` claim also needs a `coverage` object with
+   nonempty real artifact refs, while `covered: null` may omit coverage. A
+   related anomaly with reliable evidence that the target was not covered is
+   contradictory: `observations.assess` returns `INCONCLUSIVE` with
+   `evidence_conflict=True`. Route it to review; never report `REPRODUCED`
+   from it. Unrelated anomalies are recorded separately and do not confirm
+   the finding.
 5. **Counter-evidence.** Missing counter-evidence review, a static/dynamic
    contradiction, or an unclosed validity problem is a review trigger. Do not
    infer that missing evidence supports the claim.
@@ -97,7 +175,11 @@ of evidence as a false positive. A missing branch verdict (for example a
 `verdict.resolve_assessment`: `final_decision` returns conservative
 `INCONCLUSIVE`/`NONE` and preserves the branch limitation in `missing_info`.
 
-Required output is a final verdict document conforming to
+The judge returns `REVIEW`/gaps or proposed final inputs to the Orchestrator;
+it never writes `verdict.json`, `result.json`, `state.json`, or archives and
+never calls `state.complete_stage` or other low-level write helpers. The
+Orchestrator invokes `rtc verdict FIND-ID`, which builds and writes the final
+verdict document only when decided. That document conforms to
 `schemas/verdict.schema.json`: `finding_id`, source `version` string,
 `verdict`, `basis`, `confidence`, `evidence_conflict`, non-empty unique
 `refs`, and relevant `review_reasons`/`missing_info`/`reason`. Branch

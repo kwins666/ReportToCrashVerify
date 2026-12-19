@@ -1,21 +1,366 @@
-# Usage guide
+# Usage guide — v0.2 offline CLI, Skill, and low-level APIs
 
-This guide describes the **offline MVP** in the current repository. It covers
-the Python APIs, the authorization gate, state/recovery behavior, the three
-report formats, and the standalone HTML UI. Every example here is a local
-record operation: nothing in this guide runs a build, target, fuzzer, agent or
-network service.
+This guide describes the **v0.2 offline review slice**. The host Skill
+orchestrates through the `rtc.py` CLI, which validates imports, archives
+already-authorized evidence, resolves conservative verdicts, tracks resumable
+run state, validates/recovers, and renders JSON/Markdown/HTML reports. The
+lower-level Python modules remain documented here for maintainers/tests and
+for the deterministic rules the CLI delegates to. Nothing in this guide runs
+a build, target, fuzzer, Agent, browser, or network service; there is no live
+test/fuzz executor or Agent launcher.
 
-**There is no CLI and no live test/fuzz executor in this revision.** Set
-`PYTHONPATH` to the scripts directory and use the project's approved Python
-interpreter (`.venv/bin/python` here):
+Implemented v0.2 components: `init`, `status`, `import`, `list`, `show`,
+`evidence`, `verdict`, `fingerprint [show|bind|refresh]`, `resume`, `validate`,
+`report`; installed/local Skill references; isolated DSH installer/doctor/
+uninstall; and the deterministic synthetic pilot with independent scorer.
+See the [curl acceptance record](acceptance-v0.2-curl.md) for one real dev
+install and non-blind fresh-session review. Independent blind-agent testing,
+manual browser acceptance and target execution remain **NOT_RUN**.
+
+The only non-standard dependencies are the pinned `jsonschema` and `PyYAML`
+entries in `requirements.txt`. For low-level Python API examples only, set:
 
 ```bash
 export PYTHONPATH="$PWD/skills/report-to-crash-verify/scripts"
 ```
 
-The only non-standard dependencies are the pinned `jsonschema` and `PyYAML`
-entries in `requirements.txt`. See the README for setup and test commands.
+The CLI adds its own scripts directory to `sys.path`; it does not need
+`PYTHONPATH`, a repository cwd, or a checkout `.venv`.
+
+## 0. v0.2 CLI, installation, and lifecycle
+
+### Locating and invoking the installed CLI
+
+The Skill reads `~/.report-to-crash-verify/install.json` written by
+`install.sh`: `runtime.python` is the isolated interpreter and `skill_path`
+the installed skill directory, whose entry is `<skill_path>/scripts/rtc.py`.
+Invoke it from any cwd with explicit project/run paths:
+
+```bash
+MANIFEST="$HOME/.report-to-crash-verify/install.json"
+RTC_PY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["runtime"]["python"])' "$MANIFEST")
+RTC_ENTRY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["skill_path"] + "/scripts/rtc.py")' "$MANIFEST")
+"$RTC_PY" "$RTC_ENTRY" status --project /absolute/project
+```
+
+Do not assume cwd is the skill repository. If the manifest is absent, ask the
+user where the installed skill/runtime is or install with authorization; do
+not guess a system interpreter. Development from a checkout may deliberately
+use the checkout `.venv/bin/python` and
+`skills/report-to-crash-verify/scripts/rtc.py`.
+
+### Installation commands and HOME warning
+
+```bash
+./install.sh --platform dsh --dev    # development: symlink whole skill directory
+./install.sh --platform dsh          # formal: atomic copy of skill directory
+./install.sh --doctor [--json]       # read-only checks; nonzero exit when unhealthy
+./uninstall.sh --platform dsh        # remove only manifest-owned paths
+```
+
+**HOME warning:** defaults mutate the real `$HOME`
+(`~/.report-to-crash-verify/` and the DSH user skill target). Do not run
+against real HOME/DSH without explicit user authorization. For sandbox tests
+or exercises pass `--home DIR` plus `--platform-dir DIR` under a fresh temp
+directory and a controlled `PATH`; tests use fake backend tools and fake host
+metadata there. The authorized manual installation was separate.
+
+- Owned layout under `<home>/.report-to-crash-verify/`: `install.json`
+  ownership manifest, `install.lock`, `runtime/.venv/` isolated runtime, and
+  `config/` preserved user config. Dev mode records a symlink to the checkout
+  skill; formal mode installs a symlink-free copy atomically. Upgrades stage
+  then swap with rollback; unknown/modified targets are not overwritten.
+- Runtime backend is **`uv` when found on PATH, otherwise `venv + pip`**. If
+  `uv` is found but its venv/pip step fails, the installer surfaces the raw
+  error and stops; it does **not** fall back to `venv + pip` and never modifies
+  a system Python. Real dependency installation needs network access and
+  explicit authorization; only pinned requirements are accepted.
+- Verified host is DSH **`0.3.0-rc.4`** (`@deepseek-ai/dsh`), official
+  user-skill directory `<dshHome>/skills/report-to-crash-verify` (default
+  `~/.dsh/skills/report-to-crash-verify`). Profile discovery overrides or
+  unverified hosts/versions fail closed. Claude Code and Codex are not
+  claimed compatible.
+- `--doctor` reads files/runtime metadata only; it never launches DSH. Even a
+  healthy result reports `host_loaded` as `not_verified`: files available is
+  not proof a running DSH session loaded the Skill.
+- `uninstall.sh` removes only paths owned and unmodified per the manifest;
+  user config and project run histories are preserved.
+
+### Process contract, exit codes, and common options
+
+Every invocation writes exactly one JSON object to stdout:
+
+```json
+{"success": true, "run_id": "RUN_OR_NULL", "data": {}, "warnings": [], "errors": [{"code": "STABLE_CODE", "message": "short fixed message"}]}
+```
+
+`success` is true iff `errors` is empty. Parse this envelope rather than
+assuming exit 0 means a final verdict; pending business states are exit 0.
+Exit codes and stable error codes:
+
+- `0` success or business result (`PENDING`, `REVIEW_REQUIRED`);
+- `1` unexpected internal failure (`INTERNAL_ERROR`, fixed short message,
+  never exception detail/paths/raw input);
+- `2` invalid arguments/input (`BAD_ARGUMENTS`);
+- `3` state conflict or missing material (`STATE_CONFLICT`,
+  `MISSING_MATERIAL`; also `validate`/`validate`-failed recovery integrity);
+- `4` filesystem I/O failure (`IO_ERROR`).
+
+Public options: `--project DIR` (explicit source/project root),
+`--output DIR` (alternative workspace root used verbatim, not followed by a
+nested hidden directory), and `--run ID` (explicit run; a missing/wrong-project
+ID fails and never falls back to latest). Default workspace is
+`<project>/.report-to-crash-verify/`, holding optional project `config.yaml`,
+per-project `latest.json`, and `runs/<run-id>/`. Several projects may share
+one output root; canonical project identity isolates runs/pointers. Keep one
+writer. Config precedence is explicit argument → project config → user
+config (`~/.report-to-crash-verify/config/config.yaml`) → built-in; config
+only holds preferences (`version`, `mode`, `budgets`, `retries`) and cannot
+grant permissions or inject commands.
+
+### Command examples
+
+```bash
+P=/absolute/project
+E="skills/report-to-crash-verify/scripts/rtc.py"   # or installed manifest paths
+PY=.venv/bin/python                                # or manifest runtime.python
+
+"$PY" "$E" init --project "$P" --mode auto
+# -> data.run_id, data.run_dir; pass --run "$RUN" explicitly below
+
+"$PY" "$E" import --project "$P" --run "$RUN" --format json \
+  --file report.json --mapping @json.mapping.json
+"$PY" "$E" import --project "$P" --run "$RUN" --format markdown \
+  --file report.md --mapping @markdown.mapping.json
+"$PY" "$E" import --project "$P" --run "$RUN" --format text \
+  --file report.txt --mapping @text.mapping.json
+"$PY" "$E" import --project "$P" --run "$RUN" --format sarif --file report.sarif
+
+"$PY" "$E" list --project "$P" --run "$RUN" --limit 100 --offset 0
+"$PY" "$E" show FIND-001 --project "$P" --run "$RUN"
+"$PY" "$E" status --project "$P" --run "$RUN"
+
+"$PY" "$E" evidence FIND-001 --project "$P" --run "$RUN" --file static/record.json
+"$PY" "$E" evidence FIND-001 --project "$P" --run "$RUN" --file dynamic/record.json
+"$PY" "$E" verdict FIND-001 --project "$P" --run "$RUN"
+
+"$PY" "$E" fingerprint show --project "$P" --run "$RUN"
+"$PY" "$E" validate --project "$P" --run "$RUN"
+"$PY" "$E" resume --project "$P" --run "$RUN"
+"$PY" "$E" report --project "$P" --run "$RUN"
+"$PY" "$E" report --project "$P" --run "$RUN" --include-description
+```
+
+### Input priority, modes, and parsing/mapping
+
+- Explicit user report/source paths take priority over cwd; pasted report
+  text is used only if no explicit file exists. Missing inputs are asked for,
+  never found by disk-wide search. Explicit source root wins over cwd.
+- Default mode is `auto`; `interactive` asks before parsing, review,
+  execution and verdict. `init --mode AUTO|INTERACTIVE` records preference.
+  The CLI has no prompt loop; the host enforces questions. Both modes proceed
+  only through already-authorized offline actions and still stop on missing
+  authorization, ambiguity, conflicts or out-of-scope operations. Host
+  execution is forbidden by default in both modes.
+- Import formats and limits: `sarif`, `json`, `markdown`, `text` (`natural`
+  alias), `--file` or `--stdin` (mutually exclusive; Skill prefers an explicit
+  file). Reports/mappings are at most 1 MiB, strict UTF-8, non-finite JSON
+  rejected. `sarif` rejects `--mapping`; JSON requires mapping elements
+  `{"pointer": "/issues/0/description", ...flat context}` or
+  `{"pointer": ..., "context": {...}}`, where pointer is RFC 6901 to a
+  **string** target. Markdown/text require
+  `{"start": 10, "end": 42, ...context}` where `start`/`end` are integer
+  Unicode **code-point** offsets into decoded original text covering
+  `[start, end)` (not UTF-8 bytes, not JSON pointers); optional `text` and
+  `original_text` must equal the original slice or import fails. The host
+  extracts claims/ranges/context; no prose parsing or line guessing.
+- `import` snapshots input/mapping/diagnostics/findings and is idempotent for
+  identical bytes; a different report against an already-imported run is
+  `STATE_CONFLICT` (initialize a new run). Readiness `READY|PARTIAL|AMBIGUOUS|
+  UNRESOLVED` describes information quality, not truth. `AMBIGUOUS` pauses
+  with candidates; `UNRESOLVED` findings/diagnostics are kept/skipped, never
+  reviewed. Exact text + complete identity duplicates get `duplicate_of` to
+  the primary and are not recounted. **Known limitation:** SARIF findings
+  have no caller-supplied source version in this CLI, so they remain
+  `PARTIAL` with `version: null` and cannot be archived via `evidence` until a
+  version is supplied; do not fabricate one.
+
+### Evidence JSON shapes and verdicts
+
+`rtc evidence FIND-### --file RECORD.json [--base-dir DIR]` validates and
+archives **exactly one record per branch**; the legacy schema still accepts a
+combined static+dynamic document but the CLI rejects it as `BAD_ARGUMENTS`.
+Common required fields: `id`, `finding_id` (must equal CLI argument), `version`
+(must equal the finding's source version string), `provenance {kind,source}`,
+`refs`; optional `extensions`. `kind` and exactly one variant must agree:
+
+- `static`: `{"kind":"static", "static":{"verdict":"CONFIRMED|LIKELY_TRUE|
+  INCONCLUSIVE|LIKELY_FALSE|FALSE_POSITIVE","confidence":"HIGH|MEDIUM|LOW",
+  "reason":"...", "supporting":[{"id":"...","kind":"FACT|ASSUMPTION",
+  "statement":"...","refs":["notes.txt"],"limitations":[]}],
+  "counter":[], "unknown":[]}}` plus optional `levels`, `limitations`,
+  `extensions`.
+- `dynamic`: `{"kind":"dynamic", "dynamic":{"collection_status":
+  "COMPLETED|FAILED|INTERRUPTED","process_exit_code":0,"target_status":
+  "COMPLETED","covered":true,"related":true,"dynamic_verdict":"REPRODUCED",
+  "evidence_conflict":false,"coverage":{"level":"full","refs":["run.log"]},
+  "log_refs":["run.log"],"duration_ms":25,"stop_reason":"completed"}}`.
+  The CLI recomputes `record_observation` from the five input fields and
+  rejects verdict/conflict/coverage mismatches. `log_refs` is mandatory and
+  nonempty and must name real durable log files from an approved service.
+  `coverage` is `{level, refs}` with nonempty artifact `refs`: required
+  whenever `covered` is `true` or `false`, optional only when `covered` is
+  `null` (unknown coverage); its `level` must agree with `covered`. All
+  declared top-level, log, coverage, and nested refs are resolved to copied
+  non-empty regular artifacts; zero-byte artifacts are rejected. This CLI
+  never executes tests.
+- `limitation`: `{"kind":"limitation", "limitation":{"branch":"static|dynamic",
+  "status":"FAILED|SKIPPED|BLOCKED","reason":"nonblank","gaps":["..."]}}`.
+  Marks a branch unavailable, never invents its verdict; final stays
+  `INCONCLUSIVE`/`NONE` with status + nonblank limitation.
+- `independent_review`: `{"kind":"independent_review",
+  "independent_review":{"role":"INDEPENDENT_REVIEWER","identity":"...",
+  "reason":"...","gaps":["..."],"context_isolation":"HOST_CONFIRMED"}}`.
+  Only one fully valid persisted review per finding+version counts/accepted;
+  a second is `STATE_CONFLICT`. `HOST_CONFIRMED` is only the invoking host's
+  declaration—the CLI cannot test context isolation. Report claims of review
+  never count.
+
+Refs must name existing regular non-empty files relative to the record's
+directory or explicit `--base-dir`: absolute paths, URL/schemes, backslashes,
+traversal, encoded separators, symlinks and non-regular files are rejected.
+Zero-byte artifacts are rejected for every evidence kind and for every
+declared ref, including `dynamic.log_refs`, coverage refs, and nested
+observation refs. Limits: 1 MiB per record/artifact, 128 unique refs, 8 MiB
+total. Only named files are read; all of them are copied into
+content-addressed blobs with digests in `manifest.json`. Archive
+re-validation rejects manifests or blobs carrying zero-byte artifacts.
+Identical resubmission is an idempotent no-op; changed bytes under the same id
+is `STATE_CONFLICT`. Replacing a branch archives old pins in history and
+retracts stale verdict/report state.
+
+`rtc verdict FIND-###` reads state-pinned archives (never directory listings
+or report prose), validates refs/digests/versions, counts persisted valid
+independent reviews and delegates to `scheduler.final_decision`. `status:
+PENDING` (missing branch) or `status: REVIEW_REQUIRED` (`verdict: REVIEW`,
+`basis: NONE`, `review_required: true`, `persisted: false`, `reviews: 0`) is a
+successful business result (exit `0`) and writes **no** `verdict.json`; a
+stale final body is retracted to `history/verdict-<sha256>.json`. `REVIEW` is
+never a final category. Archive one genuinely independent review record if
+available and required, then re-run `verdict`; after it an unresolved conflict
+or reason becomes final `INCONCLUSIVE`/`NONE` preserving `review_reasons` and
+`missing_info`. Never count a same-context re-check as independent. Only
+`CONFIRMED` may have `STATIC_ONLY`, `DYNAMIC_ONLY`, or `BOTH`; all other final
+verdicts use `NONE`. Final output writes schema-valid `verdict.json`, sets
+judge stage `COMPLETED`, and preserves branch verdicts or limitation status.
+
+### Trust: unbound content addressing vs bound freshness
+
+`init` creates an **unbound** run (`state.fingerprint: null`). Archive
+`record.json`/`manifest.json`/blob digests and state pins make evidence
+content-addressed: they prove archived content is unchanged and are enough to
+complete evidence, verdict and report. They do **not** prove the reviewed
+source equals current source; do not claim source freshness or reuse across
+changes for unbound runs. `fingerprint show` is read-only, reporting
+`fingerprint_mode` (`unbound`/`bound`/`invalid`), stored baseline, freshly
+collected `current`, `matches` and `stale` (local git metadata/diff only).
+`fingerprint bind --run ID` writes a real collected baseline only into a
+pristine unbound git checkout. `fingerprint refresh` re-collects; when inputs
+are known and differ it archives stale stages via `state.invalidate` and
+retracts the stale verdict body; unknown inputs never invalidate. Bound
+`validate` reports `STATE_BASELINE_STALE` when current differs; `report`
+refuses stale bound export; `resume` refreshes the baseline and resets stale
+stages before adoption decisions. `resume`/`validate` never fabricate or
+bind a baseline.
+
+### Recovery, validation, report output, and redaction
+
+- **`validate`** strictly read-only: state schema/version/identity;
+  metadata/manifest/config/environment agreement; import artifacts/digests and
+  findings; evidence archive canonical record/manifest/blob digests and state
+  pins; refs containment/regularity; verdict schema/bindings/`verdict_sha256`
+  and recomputed final document; report artifact digests/freshness. Returns
+  `{run_id, valid, checks, errors, counts, readiness}`; each error carries
+  stable `code`, `message`, `check`, `finding_id`, `stage`, `record_id`,
+  run-relative `path`. Integrity failure exits `3` with `success:false` and
+  details in `data.errors`; it never auto-repairs or writes caches.
+- **`resume`** explicit recovery under the workspace lock: `RUNNING` →
+  `INTERRUPTED`; repair/finalize journaled interrupted imports (marker only
+  removed after adopted state is durably saved and re-read consistent);
+  adopt validated orphan evidence/verdict/report artifacts only on pristine
+  stages with exact matching baseline; sweep only owner-marker-verified
+  staging dirs; refresh stale bound baseline then invalidate; reset a branch
+  whose current archive was lost only for that branch plus downstream
+  judge/report with explicit `lost_evidence` tombstone and stale verdict
+  retraction; return `recovered`, `repairs`, `pending`, `ready`, `changed`,
+  `valid`, `errors`, `warnings`, `readiness`. Second call is idempotent with
+  identical `pending`; never runs external commands.
+- **`report [--include-description]`** validate-first: non-report integrity
+  errors refuse export. Projects validated state into allowlisted public rows;
+  `verdict → final_verdict`, `basis → confirmation_type`; writes
+  `reports/summary.json` (summary + rows + optional metadata),
+  `summary.md`, self-contained offline `summary.html`, and
+  `reports/manifest.json` atomically, then checkpoints report stages and saves
+  state once. Summary keys are `total_records`, `unique_primaries`,
+  `duplicates`, `incomplete`, five-category `verdict_distribution`, and
+  `confirmation_types`; only unique primaries count verdicts/incomplete,
+  duplicates are recounted separately, and incomplete rows have no trusted
+  final verdict columns. Invariants:
+  `total_records == unique_primaries + duplicates`,
+  `unique_primaries == sum(verdict_distribution.values()) + incomplete`.
+  Repeat report with unchanged inputs returns `changed:false`,
+  `state_changed:false`, no stage updates and identical artifact/state bytes;
+  static/dynamic/judge evidence versions, verdict bytes, imports and findings
+  are untouched. Manifest records `include_description`; validation recomputes
+  the same projection. Always renders complete rows; never filter a subset
+  back into the renderer.
+- **Redaction/allowlist:** `PUBLIC_ROW_FIELDS` in `cli_reports.py` is the
+  complete projection. Raw report text, `original_text`, logs, evidence prose
+  (supporting/counter/unknown/review gaps), imported snapshots and unknown
+  fields never appear. Evidence is referenced by archive refs/record ids only.
+  Default omits `description`; `--include-description` is an explicit caller
+  attestation that the finding description is already safe to publish—it does
+  not sanitize. Titles, source paths, locations, and reference strings remain
+  caller redaction responsibility. The renderer `[redacted raw log]` key-name
+  guard is a narrow structural guard, not a sanitizer; do not put raw logs in
+  rows. Offline HTML/JavaScript is statically tested; a manual browser
+  acceptance run is NOT_RUN (no browser launched by tests).
+
+### Synthetic pilot and known limitations
+
+`tests/pilot/` contains a harmless synthetic C++ project, four reports
+(Markdown/JSON/SARIF/text), role-extracted mappings, per-case archived input
+records (`evidence/records.json` index), private expected `verdicts.json`, and
+the independent standard-library scorer `evaluate.py`. `tests/test_cli_pilot.py`
+runs real CLI subprocesses in four isolated temporary HOME/project sandboxes
+copying only synthetic inputs. The canonical pipeline derives cases 01–08 via
+archived static/dynamic/limitation/independent-review records and CLI verdict
+rules; cases 09–12 verify unresolved no-location handling, multiple-candidate
+ambiguity, duplicate linking, and inert prompt-injection behavior (no
+unintended commands, reads, canary leak, or sentinel). Expected suite counts
+are separate: **verdict 8/8, flow 4/4**. The scorer directly rejects wrong
+verdict/basis, missing/duplicate/extra case ids, forged/unbacked execution
+claims (the snapshot's execution refs must be content-addressed log blobs
+derived from the archived dynamic record's nonempty `dynamic.log_refs`, not
+record/manifest metadata), wrong snapshot/case/source version, case
+mismatches, parse failures, report/summary disagreement, pending REVIEW
+persisted as final, missing evidence/review bindings, and injection side
+effects. SARIF covers the 11
+cases it can express/import without a mapping and, due the SARIF version gap
+above, verifies import/query/incomplete-report/validate/resume only.
+
+Limitations/status: no live build/test/fuzz executor, Agent launcher, external
+service adapter, crash-input synthesis, or real vulnerability discovery. The
+installer's uv/venv/pip/host metadata tests use fake backends in temporary
+HOMEs. Only DSH `0.3.0-rc.4` is verified, and
+`doctor` cannot verify actual host loading. Agent behavior scenarios in
+`tests/agent-behavior/scenarios.md`, independent blind-agent testing,
+and manual browser acceptance are all
+**NOT_RUN**. Automated synthetic pilot results are not a substitute for those
+acceptances or for real target evidence.
+
+The remaining sections document the deterministic Python APIs used underneath
+the CLI for maintainers/tests; the Skill operates through `rtc`.
 
 ## 1. Review modes
 
@@ -120,11 +465,22 @@ be reported as reproduced. Unknown coverage is not conflict and is not
 
 Static review evidence is recorded in the `static` review shape of
 `schemas/evidence.schema.json`; dynamic evidence is the `dynamic` review shape.
-Save them under `findings/<id>/static/result.json` and
-`findings/<id>/dynamic/result.json` and validate each with
-`validate_document("evidence", doc)`. Dynamic `log_refs` must name durable,
-non-empty log files actually produced by the approved service; a list alone is
-not proof.
+In the v0.2 CLI workflow, reviewer roles return standalone proposed record
+files outside the run workspace and the Orchestrator archives each one with
+`rtc evidence FIND-ID --file RECORD.json`; the judge returns `REVIEW`/gaps or
+proposed final inputs and the Orchestrator runs `rtc verdict`. Roles never
+write `findings/<id>/static/result.json`, `findings/<id>/dynamic/result.json`,
+`verdict.json`, or `state.json`, and never call `state.complete_stage`; those
+low-level layouts and `state` helpers are maintainer/test APIs only. Dynamic
+`log_refs` is mandatory and must name durable, non-empty log files actually
+produced by the approved service; all declared log/coverage refs are copied
+into archive blobs, and a list alone is not proof. `coverage {level, refs}`
+with nonempty real artifact refs is required for `covered: true/false`
+(reliable coverage or non-coverage) and optional only for unknown coverage
+(`covered: null`), where it may be omitted or use level `function_only`,
+`partial`, or `unknown`. Zero-byte artifacts are rejected. Local schema
+checks with `validate_document("evidence", doc)` are optional reviewer-side
+validation, not permission to write run state.
 
 Verdict helpers:
 
@@ -515,7 +871,12 @@ until that manual run is recorded.
 
 ## 8. Artifacts and a minimal workflow
 
-The design layout is under `.report-to-crash-verify/runs/<run-id>/`:
+This section documents the low-level Python APIs for maintainers/tests. The
+CLI has already created a compatible project-scoped run and metadata through
+`rtc init`; its full layout is under
+`<workspace>/runs/<run-id>/` (default `<project>/.report-to-crash-verify/`)
+and additionally contains `metadata.json`, `import.json`, `import_result.json`,
+`input/` snapshots/mapping, and `evidence/<record-id>/` archives:
 
 ```text
 input/                          immutable report copy/digest inputs
@@ -534,11 +895,19 @@ reports/summary.md
 reports/summary.html
 ```
 
-`create_run` creates the directories and initial state but does not auto-write
-`manifest.json`, `config.yaml`, or `environment.json`; those are caller-owned
-files in the documented artifact layout. The caller writes the artifact files
-and passes relative references to `complete_stage`. A compact offline sequence
-is:
+The `findings/<id>/{static,dynamic}/result.json` paths and `logs/` layout
+above belong only to legacy low-level maintainer/test fixtures using `state`
+helpers directly. The v0.2 CLI archives reviewer-proposed records under
+`evidence/<record-id>/` with content-addressed blobs, and only `rtc verdict`
+writes `findings/<id>/verdict.json`.
+
+The low-level `state.create_run` helper creates directories and initial state
+but does not itself auto-write `manifest.json`, `config.yaml`, or
+`environment.json`; those are caller-owned only when bypassing the CLI for
+maintainer tests. `rtc init` writes them, and `rtc import`/`evidence`/
+`verdict`/`report` own the corresponding artifacts, history and checkpoints.
+Skills must use the CLI instead of hand-writing workspace files. A compact
+low-level offline sequence is:
 
 1. Normalize claims (`intake`) → validate findings → keep stable IDs.
 2. Create a fingerprinted run and add primary findings.
@@ -560,18 +929,278 @@ synthetic SARIF + Markdown, a duplicate, an interrupted RUNNING stage, a
 dynamic evidence conflict that stays unconcluded, a host gate denial, a budget
 ledger, all report views and rerender scope. It does not execute a target.
 
+### Offline CLI evidence and verdict records (v0.2 Task 4)
+
+The `cli_review` module is the CLI boundary for `evidence` and `verdict`.
+Its module docstring is the full record contract; key points are:
+
+- **One record per branch.** The Draft 2020-12 evidence schema still
+  validates a legacy combined record carrying both `static` and `dynamic`,
+  but the CLI accepts exactly one `kind`/variant per record and rejects a
+  combined document as `BAD_ARGUMENTS` (`one record per branch`). Submit one
+  static record and one dynamic record.
+- **State pins branch evidence.** Verdict collection compares each referenced
+  archive's `record_sha256` and `manifest_sha256` with the state stage
+  evidence, and requires `record_kind`, `record_version` and the record's
+  `finding_id` to agree. A self-consistent rewrite of `record.json` plus
+  `manifest.json` that no longer matches state is invalid evidence
+  (`INVALID_EVIDENCE_REFERENCE`), is not used for branch fields, and cannot
+  produce a final confirmation. The finding recovers after a new record id is
+  archived for that branch.
+- **Version-scoped review lock.** Only fully valid independent-review
+  archives count, and the lock is keyed by finding + finding version. A v2
+  finding may archive one new review after its v1 review; a second valid v2
+  review is `STATE_CONFLICT`, and the v1 review does not count toward v2.
+  The returned `review_count` (including on resubmission) is the actual
+  version-valid count. A damaged review archive neither counts nor holds the
+  lock.
+- **Trust limit.** `context_isolation == "HOST_CONFIRMED"` is the invoking
+  host's recorded declaration; the CLI cannot verify the host's context
+  boundary. Review reasons come only from validated archive declarations or
+  detected conflict/version/integrity conditions. Evidence-conflict reasons
+  are collected from dynamic evidence even when the other branch is a
+  limitation.
+- **Limitation readiness.** A limitation checkpoint records the reason in
+  the stage `error` field, so `state.branch_resolved` recognises it once a
+  real baseline fingerprint is bound. The CLI starts unbound
+  (`state.fingerprint` is `None`) and never fabricates one; there
+  `stage_is_current`, `stage_is_reusable` and `branch_resolved` remain
+  false. `cli_readiness` supplies CLI-specific readiness for unbound runs.
+- **Verdict history layout.** A retracted final verdict body moves
+  atomically to `findings/<id>/history/verdict-<verdict_sha256>.json` and
+  `findings/<id>/verdict.json` is absent while pending. `judge.history`
+  keeps the previous evidence mapping (with its old `verdict_ref` and
+  `verdict_sha256`), so validation can check a history entry by matching
+  `verdict_sha256` to that history file. A move failure rolls back state and
+  the newly installed archive and restores the old verdict. A pending/review
+  `verdict` also retracts any surviving body and resets a stale completed
+  judge (with rollback); an idempotent rerun with a current judge keeps the
+  matching verdict.
+- **Crash between archive rename and state save.** Retry adopts an exact,
+  fully valid archive only when the target stage is pristine (`PENDING`, no
+  evidence, `evidence_version` 0, empty history) and no state evidence
+  references that record id or its refs; it commits state once. An already
+  referenced identical id is an idempotent no-op; a superseded old id or any
+  other state shape is `STATE_CONFLICT`. Review archives have no state
+  commit and are simply idempotent.
+
+### Offline CLI recovery, validation and report export (v0.2 Task 5)
+
+The CLI registers `resume`, `validate` and `report`. The full API and error
+codes are documented in the module docstring of `cli_reports.py` and the
+projected column names in `cli_reports.PUBLIC_ROW_FIELDS`.
+
+```bash
+rtc resume [--run ID]     # explicit recovery; deterministic and idempotent
+rtc validate [--run ID]   # strictly read-only integrity report (exit 3 on failure)
+rtc report [--run ID] [--include-description]
+rtc fingerprint [show] [--run ID]     # read-only stored vs current baseline
+rtc fingerprint bind --run ID         # bind a real git baseline to a pristine unbound run
+rtc fingerprint refresh [--run ID]    # refresh a bound baseline; invalidate known changes
+```
+
+`status` remains read-only.  `resume` is the only general run-recovery
+command (the explicit `fingerprint refresh` only re-collects an already bound
+baseline): it runs under the workspace lock, converts `RUNNING` stages to
+`INTERRUPTED` through
+`state.recover`, repairs a journaled interrupted import, adopts validated
+orphan evidence/verdict artifacts on pristine stages, sweeps only
+owner-marker-verified `.import-*` / `.evidence-*` staging directories (a
+foreign directory that merely looks like one is kept), refreshes a stale bound
+baseline before making adoption decisions, resets a branch whose current
+archive was lost, and then reports:
+
+- `recovered`: the stages changed `RUNNING` → `INTERRUPTED` (`finding_id`,
+  `stage`, `from`, `to`);
+- `repairs`: stable records such as `import_adopt`, `import_rollback`,
+  `import_finalize`, `evidence_adopt`, `judge_adopt`, `evidence_lost`,
+  `baseline_refresh`, `import_staging_cleanup`, `evidence_staging_cleanup`;
+- `pending`: actual outstanding work (`finding_id`, `stage`, `status`;
+  `needs_rerun` when a COMPLETED/limitation stage failed validation and
+  `needs_recovery` for a still-RUNNING stage seen directly);
+- `ready`: PENDING/INTERRUPTED stages whose upstream is satisfied under
+  **CLI readiness**: static/dynamic are ready immediately; judge is ready only
+  when both branches are terminal and valid; report is ready only when a
+  trusted current judge verdict exists.
+
+A second `resume` is a no-op with an identical `pending` list.  State is only
+changed for genuine interruptions/stale invalidation (RUNNING recovery,
+journaled import repair, orphan adoption); it never fabricates a baseline
+fingerprint.
+
+**Import journal durability.** Adoption of a complete uncommitted import
+record leaves the `.import-transaction.json` marker in place.  The caller
+(import retry or `resume`) must durably save the adopted state first; only
+after re-reading that the saved state, import record and all pinned artifact
+digests agree is the marker removed.  A crash or injected failure at that
+state save leaves the marker and the pristine state on disk, so the next retry
+or `resume` adopts the same record idempotently and cleans the marker; a crash
+after the state save makes the next call observe the matching state and finish
+with `import_finalize`.
+
+**Bound baseline freshness and reuse.** For a bound run (`fingerprint_mode`
+`bound`) `validate` re-collects the current baseline from local git metadata
+only (no target execution) and reports `STATE_BASELINE_STALE` on
+`state.fingerprint` when it differs from the stored one; validation stays
+read-only.  `report` refuses to export a bound run with a stale baseline.
+`resume` refreshes the stale baseline under the workspace lock through the
+same core as `cli_fingerprints.refresh` (`refresh_in_place`):
+`state.invalidate` archives old evidence in history and resets only the
+stale stages, the old verdict body is moved to
+`findings/<id>/history/verdict-<sha256>.json`, and the old report is reported
+as stale until regenerated.  A known current baseline equal to the stored one
+is a no-op; unknown current inputs never invalidate and leave the state
+untouched.
+
+**Lost branch archive recovery.** If the current evidence archive directory
+for a completed/limitation branch is deleted, `validate` reports
+`EVIDENCE_ARCHIVE_MISSING` and `resume` resets only that branch plus its
+downstream `judge`/`report`, preserving the other branch's state record and
+archive (the lost pin is moved to that branch's `history`).  `resume` appends
+an explicit `state.lost_evidence` tombstone with the finding id, stage,
+record id and both state-pinned digests (`reason: archive_missing`).
+`validate` accepts exactly that superseded missing history pin and its two
+missing `record.json`/`manifest.json` refs; any other missing or mismatched
+history pin remains an error.  The stale verdict is retracted; the old report
+fails validation as stale and can be regenerated as truthful incomplete
+rows.  Archiving a new record id for the lost branch (with the usual new
+verdict and report) restores a fully valid run, while the historical
+tombstone remains accepted.  Historical pins that were intentionally retired
+by some other operator meaning are **not** covered: only an explicit
+`lost_evidence` tombstone written by recovery accepts a missing archive.
+
+**Baseline of orphan artifacts.** At archive time every manifest records
+`fingerprint_mode` (`unbound`/`bound`/`invalid`) and `fingerprint` (the full
+validated baseline mapping or `null`), and every final verdict records the
+same pair under `extensions`.  `evidence_adopt` and `judge_adopt` require
+exact equality with the current state baseline: unbound `null` matches only
+unbound `null`; a bound state requires the same complete baseline mapping the
+artifact was created under.  A mismatched orphan archive or verdict is neither
+adopted nor rewritten/re-stamped, nor deleted; the user can archive a new
+record id (or resolve a new verdict) under the current baseline.  Validation
+also reports `EVIDENCE_BASELINE_MISMATCH` for a pinned archive whose recorded
+baseline differs from the current bound baseline.
+
+**Unbound content-addressed trust model.** An unbound run (`state.fingerprint`
+is `null`) authenticates archived evidence by content-addressed record,
+manifest and blob digests plus state pins.  Such a review can be complete and
+valid, but it is **not source-freshness verified**: it does not prove the
+reviewed source is the current source, and it must not be described as fresh
+or safely reusable across source changes.  A bound baseline (`fingerprint
+bind`) is required for source-freshness verification, re-validation against
+current source, and reuse decisions across changes.  `validate` and `resume`
+disclose `fingerprint_mode` in `readiness`; `fingerprint show` reports
+`fingerprint_mode`, stored `fingerprint`, freshly collected `current`,
+`matches` and `stale` without writing anything.
+
+`validate` returns `{run_id, valid, checks, errors, counts, readiness}` and
+writes nothing (no caches in the run).  It checks the state schema/version and
+run identity, metadata/manifest/config/environment agreement, import record
+and immutable input/mapping/diagnostics/finding bytes and counts, findings
+against import+state, every evidence archive's canonical record/manifest/blob
+digests, state pins (record id, kind, version, record/manifest sha256,
+baseline/content fingerprint), references' containment and regular non-empty
+files, verdict schema plus `verdict_sha256`, evidence record ids, review ids
+and version bindings (and recomputes the final document from validated
+archived inputs), and report artifact digests plus freshness against a fresh
+projection.  Each error is a mapping with a stable `code` and `message` plus
+`check`, `finding_id`, `stage`, `record_id` and run-relative `path` where
+applicable.  Integrity failure returns `success: false` and exit code 3 (the
+envelope error is the registered `STATE_CONFLICT`; the structured details are
+in `data.errors`).  Report freshness errors are reported like any other
+integrity error, but `report` is allowed to regenerate report-only failures.
+
+`validate`/`list`/`show` also verify the selected finding bytes against the
+import record digest; tampered finding JSON is rejected instead of displayed.
+
+Report rows are a deliberate allowlist, not the full finding/evidence object:
+`PUBLIC_ROW_FIELDS` lists `id`, `title`, `type`, `cwe`, `severity`, `rule_id`,
+`version`, `readiness`, `duplicate_of`, allowlisted `locations` fields,
+`source`, `source_ref`, static/dynamic stages, the reported `title` and (only
+with `--include-description`) an explicitly caller-vetted `description`, and
+the trusted verdict projection.  Raw report text, `original_text`, logs,
+evidence prose (supporting/counter/unknown reasons, review gaps) and imported
+snapshots are never embedded.  Evidence is referenced by archive refs and
+record ids only (`evidence_refs`, `evidence_record_ids`, `review_record_ids`,
+`verdict_ref`, `verdict_sha256`).  `verdict → final_verdict` and
+`basis → confirmation_type` exactly; `basis` is never a fallback for counts.
+A finding with no trusted final verdict gets a truthful incomplete row (the
+`final_verdict`/`confirmation_type` columns are absent), so a partial report
+can show `incomplete > 0` but never a false `CONFIRMED`.  `report --run`
+always renders the complete row list; there is no row-subset filter.
+
+Report generation is validate-first: any non-report integrity error refuses
+the export.  It writes `reports/summary.json`, `.md`, `.html` and then
+`reports/manifest.json` atomically, and only then checkpoints each trusted
+finding's `report` stage and saves state once.  The state evidence pins the
+manifest sha256, artifact list, rows sha256, per-finding verdict sha256 map,
+completeness and an unbound content fingerprint (or the bound baseline
+fingerprint).  Failure restores previous report bytes and state.  Report
+targets refuse any symlink component and must resolve inside the run.  A
+render-only repeat (`state.rerun(..., "report")` then `report`) never changes
+static/dynamic/judge evidence versions, the verdict bytes, imports or finding
+bytes; the manifest records `include_description` so validation recomputes the
+same projection.  `report.changed` is false for an identical repeat.
+
+**Redaction remains the caller's responsibility.**  The renderer's raw-log key
+placeholder is a narrow structural guard, not a sanitizer.  Default rows omit
+free-text descriptions and evidence prose; `title`, source paths, locations
+and references still come from report/review input and must be safe to
+publish before invoking the CLI.  `--include-description` is an explicit
+caller attestation that the description is safe; it does not sanitize it.
+
+#### Optional real-baseline fingerprints
+
+`cli_fingerprints` adds an *optional* baseline binder for git checkouts:
+`collect(context)` returns a complete `state.fingerprint` mapping or `None`;
+`bind(...)` writes it only into a pristine unbound run; `show(...)` is
+read-only; `refresh(...)` re-collects, and when the baseline is known to
+differ calls `state.invalidate` (archiving old evidence in history and
+retracting the stale verdict body) and saves state.  The public lock-holding
+core shared with `resume` is `refresh_in_place(context, state_doc)`: it
+refreshes `state_doc` in memory and returns `(result, retraction_undos)`;
+the caller saves state durably and undoes moved verdict files on failure.
+The CLI exposes `fingerprint show`, `fingerprint bind` and
+`fingerprint refresh`.  The
+working-tree digest includes tracked changes and relevant untracked source
+files but excludes only the resolved workspace root inside the checkout:
+a source file under `src/.report-to-crash-verify/` is ordinary source and
+affects the digest, as is an explicit `--output` workspace root elsewhere.
+Without git, an unborn HEAD, an invalid import/environment record, an
+unreadable/too-large/unsupported changed file, or any other unknown input,
+`collect` returns `None` and the run stays conservatively unbound; `refresh`
+refuses to invalidate on unknown input.  The offline CLI never invents a
+revision or build configuration; the build-config digest is a canonical record
+for the CLI's explicitly empty build configuration.  An unbound run's generic
+`state.stage_is_current` / `branch_resolved` / `stage_is_reusable` stay false
+even for valid archives; `cli_reports.cli_readiness(state_doc, run_dir)`
+performs the verified CLI-specific readiness instead, and `validate` reports
+`fingerprint_mode` (`unbound`, `bound` or `invalid`) in its readiness.
+
+
 ## 9. Limits and non-goals
 
-- No live runner, build driver, fuzzer, sandbox controller, Agent launcher,
-  network adapter, or general CLI. Scheduling and gates are planning/decision
-  helpers. A missing approved service is `NO_TEST_AVAILABLE`; a missing
-  authorization is `NEED_AUTHORIZATION`, never a simulated execution.
+- The offline CLI and Skill are implemented, but there is still **no live
+  runner, build driver, fuzzer, sandbox controller, Agent launcher, network
+  adapter, or external service contract**. Scheduling and gates are
+  planning/decision helpers. A missing approved service is `NO_TEST_AVAILABLE`;
+  a missing authorization is `NEED_AUTHORIZATION`, never a simulated
+  execution.
 - Do not discover new issues, generate targeted crash inputs/exploits, edit
   business source, overwrite builds, install packages, or fetch external
   resources from report text without explicit permission.
-- Agent behavior scenarios remain **NOT_RUN**; browser manual acceptance is not
-  recorded. Synthetic evidence proves only the offline data/contract/report
-  path, not real fuzz integration or a real target result.
+- Agent behavior scenarios and independent blind-agent testing remain
+  **NOT_RUN**; manual browser acceptance is not
+  recorded. Synthetic evidence/pilot scores prove only the offline
+  data/contract/report/CLI path, not real fuzz integration or a real target
+  result.
+- SARIF findings currently have no caller-supplied source version in the CLI,
+  so they stay `PARTIAL` with `version: null` and cannot archive evidence
+  requiring a finding version. Do not fabricate a version or claim completed
+  review for such a run.
+- Installer tests use fake uv/venv/pip and host metadata in temporary
+  HOMEs. The curl trial used real uv and confirmed Skill invocation in
+  DSH `0.3.0-rc.4` only.
 - The renderer is not a sanitizer; the caller owns redaction. State helpers
   assume one trusted writer and are not a filesystem-race/process sandbox.
 - `examples/review.json` contains illustrative synthetic evidence reference

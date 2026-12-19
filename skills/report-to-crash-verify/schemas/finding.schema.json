@@ -1,0 +1,318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Normalized report finding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "source",
+    "source_ref",
+    "origin",
+    "version",
+    "text",
+    "title",
+    "description",
+    "classification",
+    "locations",
+    "readiness",
+    "missing_fields",
+    "parse_confidence",
+    "supplements",
+    "rejected_locations",
+    "ambiguity"
+  ],
+  "properties": {
+    "id": {"$ref": "#/$defs/findingId"},
+    "source": {"enum": ["SARIF", "JSON", "MARKDOWN", "NATURAL_LANGUAGE"]},
+    "source_ref": {"$ref": "#/$defs/nonemptyString"},
+    "origin": {"enum": ["REPORT", "SUPPLEMENT"]},
+    "version": {
+      "oneOf": [
+        {"type": "string", "minLength": 1},
+        {"type": "null"}
+      ]
+    },
+    "text": {"type": "string", "minLength": 1},
+    "original_text": {"type": "string", "minLength": 1},
+    "duplicate_of": {
+      "oneOf": [
+        {"$ref": "#/$defs/findingId"},
+        {"type": "null"}
+      ]
+    },
+    "title": {"type": "string", "minLength": 1},
+    "description": {"type": "string", "minLength": 1},
+    "report_evidence": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/nonemptyString"}
+    },
+    "classification": {"$ref": "#/$defs/classification"},
+    "locations": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/location"}
+    },
+    "readiness": {"enum": ["READY", "PARTIAL", "AMBIGUOUS", "UNRESOLVED"]},
+    "missing_fields": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/nonemptyString"}
+    },
+    "parse_confidence": {"enum": ["HIGH", "MEDIUM", "LOW"]},
+    "supplements": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/supplement"}
+    },
+    "rejected_locations": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/rejectedLocation"}
+    },
+    "ambiguity": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/nonemptyString"}
+    },
+    "message_field": {"enum": ["text", "markdown"]},
+    "extensions": {"type": "object"},
+    "identity": {"$ref": "#/$defs/identity"}
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["version"],
+        "properties": {"version": {"type": "null"}}
+      },
+      "then": {
+        "properties": {
+          "missing_fields": {"contains": {"const": "version"}}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["readiness"],
+        "properties": {"readiness": {"const": "READY"}}
+      },
+      "then": {
+        "properties": {
+          "missing_fields": {"maxItems": 0},
+          "ambiguity": {"maxItems": 0},
+          "rejected_locations": {"maxItems": 0},
+          "locations": {"minItems": 1}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["readiness"],
+        "properties": {"readiness": {"const": "PARTIAL"}}
+      },
+      "then": {
+        "properties": {
+          "missing_fields": {"minItems": 1},
+          "locations": {"minItems": 1}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["readiness"],
+        "properties": {"readiness": {"const": "AMBIGUOUS"}}
+      },
+      "then": {
+        "properties": {
+          "ambiguity": {"minItems": 1},
+          "locations": {"minItems": 1}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["readiness"],
+        "properties": {"readiness": {"const": "UNRESOLVED"}}
+      },
+      "then": {
+        "properties": {
+          "locations": {"maxItems": 0},
+          "missing_fields": {"contains": {"const": "location"}}
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nonemptyString": {"type": "string", "minLength": 1},
+    "findingId": {"type": "string", "pattern": "^FIND-[0-9]{3,}$"},
+    "cwe": {"type": "string", "pattern": "^CWE-[0-9]+$"},
+    "safeRelativePath": {
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "anyOf": [
+          {"pattern": "^/"},
+          {"pattern": "^[A-Za-z][A-Za-z0-9+.-]*:"},
+          {"pattern": "(^|/)\\.\\.(/|$)"},
+          {"pattern": "\\\\"},
+          {"pattern": "%"},
+          {"pattern": "^~"},
+          {"pattern": "[\\u0000-\\u001f\\u007f]"}
+        ]
+      }
+    },
+    "classification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {"type": ["string", "null"], "minLength": 1},
+        "cwe": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/cwe"}
+        },
+        "severity": {"type": ["string", "null"], "minLength": 1},
+        "rule_id": {"type": ["string", "null"], "minLength": 1},
+        "rule_index": {"type": ["integer", "null"], "minimum": 0},
+        "message_id": {"type": ["string", "null"], "minLength": 1},
+        "level": {"type": ["string", "null"], "minLength": 1},
+        "help_uri": {"type": ["string", "null"], "minLength": 1},
+        "tags": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        },
+        "rule_properties": {"type": "object"},
+        "result_properties": {"type": "object"},
+        "run_index": {"type": ["integer", "null"], "minimum": 0}
+      }
+    },
+    "logicalLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "fullyQualifiedName": {"type": "string"},
+        "kind": {"type": "string"},
+        "decoratedName": {"type": "string"}
+      }
+    },
+    "location": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "role"],
+      "properties": {
+        "path": {"$ref": "#/$defs/safeRelativePath"},
+        "role": {"enum": ["primary", "related", "candidate"]},
+        "function": {"type": ["string", "null"], "minLength": 1},
+        "start_line": {"type": ["integer", "null"], "minimum": 1},
+        "start_column": {"type": ["integer", "null"], "minimum": 1},
+        "end_line": {"type": ["integer", "null"], "minimum": 1},
+        "end_column": {"type": ["integer", "null"], "minimum": 1},
+        "logical_locations": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/logicalLocation"}
+        },
+        "message": {"type": ["string", "null"]},
+        "snippet": {"type": ["string", "null"]}
+      }
+    },
+    "identityLocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "role",
+        "function",
+        "start_line",
+        "start_column",
+        "end_line",
+        "end_column",
+        "logical_locations"
+      ],
+      "properties": {
+        "path": {"$ref": "#/$defs/safeRelativePath"},
+        "role": {"enum": ["primary", "related", "candidate"]},
+        "function": {"type": ["string", "null"], "minLength": 1},
+        "start_line": {"type": "integer", "minimum": 1},
+        "start_column": {"type": ["integer", "null"], "minimum": 1},
+        "end_line": {"type": ["integer", "null"], "minimum": 1},
+        "end_column": {"type": ["integer", "null"], "minimum": 1},
+        "logical_locations": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/logicalLocation"}
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule", "type", "cwe", "locations"],
+      "properties": {
+        "rule": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "index", "message_id", "run_index"],
+          "properties": {
+            "id": {"type": ["string", "null"], "minLength": 1},
+            "index": {"type": ["integer", "null"], "minimum": 0},
+            "message_id": {"type": ["string", "null"], "minLength": 1},
+            "run_index": {"type": ["integer", "null"], "minimum": 0}
+          },
+          "anyOf": [
+            {
+              "required": ["id"],
+              "properties": {"id": {"type": "string", "minLength": 1}}
+            },
+            {
+              "required": ["index", "run_index"],
+              "properties": {
+                "index": {"type": "integer", "minimum": 0},
+                "run_index": {"type": "integer", "minimum": 0}
+              }
+            }
+          ]
+        },
+        "type": {"type": ["string", "null"], "minLength": 1},
+        "cwe": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/cwe"}
+        },
+        "locations": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/identityLocation"}
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["type"],
+          "properties": {"type": {"type": "string", "minLength": 1}}
+        },
+        {
+          "required": ["cwe"],
+          "properties": {"cwe": {"minItems": 1}}
+        }
+      ]
+    },
+    "supplement": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["source", "source_ref", "origin"],
+      "properties": {
+        "source": {"enum": ["SARIF", "JSON", "MARKDOWN", "NATURAL_LANGUAGE"]},
+        "source_ref": {"$ref": "#/$defs/nonemptyString"},
+        "origin": {"const": "SUPPLEMENT"},
+        "text": {"type": "string"},
+        "title": {"type": "string"}
+      }
+    },
+    "rejectedLocation": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["reason"],
+      "properties": {
+        "reason": {"$ref": "#/$defs/nonemptyString"},
+        "ref": {"type": "string"}
+      }
+    }
+  }
+}

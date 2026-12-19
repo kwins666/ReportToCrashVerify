@@ -25,7 +25,7 @@ export PYTHONPATH="$PWD/$P"
 1. 在指定测试文件中创建 `unittest.TestCase`，把给出的断言放进 `def test_contract(self):`。测试函数名以 `test_` 开头，`assert` 使用普通 Python 模式，禁止 `-O`。
 2. 运行该任务给出的命令。首次应因缺模块或行为未实现出现 ERROR/FAIL；路径错误、环境失败不算有效红灯。
 3. 在指定位置写最小实现，代码块为第一条用例的完整核心；再逐条补充列出的边界测试，先红后绿。禁止将样例常量写死冒充实现。
-4. 重跑同一命令应显示 `OK` 且测试数大于零。全量运行 `python3 -m unittest discover -s tests -p 'test_*.py' -v`。测试文件先平铺于 `tests/`，避免子包漏发现。
+4. 重跑同一命令应显示 `OK` 且测试数大于零。全量运行 `.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v`。测试文件先平铺于 `tests/`，避免子包漏发现。
 5. 只暂存该任务文件，执行 `git diff --cached --check` 并审阅暂存差异，再按任务给出的提交消息提交。任一验收失败不进入下一阶段。
 
 范围：不开发报告驱动的漏洞发现、定向触发器或自动生成崩溃输入。真实工程只接收经许可的既有测试记录或独立常规测试服务产生的记录；首版无通用命令执行入口。不存在已授权测试时记录缺口，不宣称执行。完整实时测试集成需单独确认执行环境与服务契约，不把模拟结果当成已集成。
@@ -34,7 +34,7 @@ export PYTHONPATH="$PWD/$P"
 
 ### Task 1: 原始记录、稳定 ID 和重复引用
 
-创建 `$P/records.py`、`tests/test_records.py`。运行 `python3 -m unittest discover -s tests -p test_records.py -v`。
+创建 `$P/records.py`、`tests/test_records.py`。运行 `.venv/bin/python -m unittest discover -s tests -p test_records.py -v`。
 
 ```python
 from records import register
@@ -62,7 +62,7 @@ def register(items):
 
 ### Task 2: 证据状态与缺失值
 
-创建 `$P/observations.py`、`tests/test_observations.py`。运行 `python3 -m unittest discover -s tests -p test_observations.py -v`。
+创建 `$P/observations.py`、`tests/test_observations.py`。运行 `.venv/bin/python -m unittest discover -s tests -p test_observations.py -v`。
 
 ```python
 from observations import assess, classify, coverage_flag, record_observation
@@ -111,7 +111,7 @@ def record_observation(collection_status, process_exit_code, target_status,
 
 ### Task 3: 保守裁决与冲突升级
 
-创建 `$P/verdict.py`、`tests/test_verdict.py`。运行 `python3 -m unittest discover -s tests -p test_verdict.py -v`。
+创建 `$P/verdict.py`、`tests/test_verdict.py`。运行 `.venv/bin/python -m unittest discover -s tests -p test_verdict.py -v`。
 
 ```python
 from verdict import decide
@@ -144,7 +144,7 @@ def decide(static, dynamic):
 
 ### Task 4: 同源汇总、离线输出
 
-创建 `$P/report.py`、`tests/test_report.py`。运行 `python3 -m unittest discover -s tests -p test_report.py -v`。
+创建 `$P/report.py`、`tests/test_report.py`。运行 `.venv/bin/python -m unittest discover -s tests -p test_report.py -v`。
 
 ```python
 import json
@@ -178,7 +178,7 @@ def render(rows):
 
 ### Task 5: 工作区、原子写入与恢复
 
-创建 `$P/state.py`、`tests/test_state.py`。运行 `python3 -m unittest discover -s tests -p test_state.py -v`。
+创建 `$P/state.py`、`tests/test_state.py`。运行 `.venv/bin/python -m unittest discover -s tests -p test_state.py -v`。
 
 ```python
 import json, tempfile
@@ -221,7 +221,7 @@ def save(path, value):
 
 ### Task 6: 接入四种报告及 Schema
 
-创建 `$P/intake.py`、`$S/schemas/{finding,evidence,verdict}.schema.json`、`tests/test_intake.py`、`requirements.txt`。运行 `python3 -m unittest discover -s tests -p test_intake.py -v`。先确认依赖许可；没有依赖时停止该任务，不能跳过校验宣称成功。
+创建 `$P/intake.py`、`$S/schemas/{finding,evidence,verdict}.schema.json`、`tests/test_intake.py`、`requirements.txt`。运行 `.venv/bin/python -m unittest discover -s tests -p test_intake.py -v`。先确认依赖许可；没有依赖时停止该任务，不能跳过校验宣称成功。
 
 ```python
 from intake import claims
@@ -246,7 +246,7 @@ def claims(doc):
 
 ### Task 7: 预算和授权门控
 
-创建 `$P/policy.py`、`$S/config/defaults.yaml`、`tests/test_policy.py`。运行 `python3 -m unittest discover -s tests -p test_policy.py -v`。
+创建 `$P/policy.py`、`$S/config/defaults.yaml`、`tests/test_policy.py`。运行 `.venv/bin/python -m unittest discover -s tests -p test_policy.py -v`。
 
 ```python
 from policy import stop
@@ -272,7 +272,7 @@ def stop(elapsed, total, idle):
 
 ### Task 8: 调度与角色说明
 
-创建 `$P/scheduler.py`、`tests/test_scheduler.py`、`$S/SKILL.md`、`$S/agents/{static-reviewer,test-reviewer,judge}.md`、`$S/references/{report-parsing,static-review,dynamic-testing,evidence-review,verdict-rules,report-generation}.md`、`tests/agent-behavior/scenarios.md`。运行 `python3 -m unittest discover -s tests -p test_scheduler.py -v`。
+创建 `$P/scheduler.py`、`tests/test_scheduler.py`、`$S/SKILL.md`、`$S/agents/{static-reviewer,test-reviewer,judge}.md`、`$S/references/{report-parsing,static-review,dynamic-testing,evidence-review,verdict-rules,report-generation}.md`、`tests/agent-behavior/scenarios.md`。运行 `.venv/bin/python -m unittest discover -s tests -p test_scheduler.py -v`。
 
 ```python
 from scheduler import next_action
@@ -296,7 +296,7 @@ def next_action(static, dynamic, unresolved, reviews):
 
 ### Task 9: 离线 UI、端到端样例及使用说明
 
-修改 `$P/report.py` 的 `render`，新增 `$S/templates/{summary.html,summary.md,finding.md}`、`tests/test_end_to_end.py`、`examples/review.json`、`README.md`、`docs/usage.md`。运行 `python3 -m unittest discover -s tests -p test_end_to_end.py -v`。
+修改 `$P/report.py` 的 `render`，新增 `$S/templates/{summary.html,summary.md,finding.md}`、`tests/test_end_to_end.py`、`examples/review.json`、`README.md`、`docs/usage.md`。运行 `.venv/bin/python -m unittest discover -s tests -p test_end_to_end.py -v`。
 
 ```python
 import json
@@ -330,7 +330,7 @@ def embed(template, raw):
 
 ```bash
 export PYTHONPATH="$PWD/skills/report-to-crash-verify/scripts"
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+.venv/bin/python -m unittest discover -s tests -p 'test_*.py' -v
 git diff --check ef9f1cd...HEAD
 git status --short
 ```

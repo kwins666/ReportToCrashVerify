@@ -206,8 +206,14 @@ Common required fields: `id`, `finding_id` (must equal CLI argument), `version`
   "evidence_conflict":false,"coverage":{"level":"full","refs":["run.log"]},
   "log_refs":["run.log"],"duration_ms":25,"stop_reason":"completed"}}`.
   The CLI recomputes `record_observation` from the five input fields and
-  rejects verdict/conflict/coverage mismatches; `log_refs` must be real
-  durable log files from an approved service. This CLI never executes tests.
+  rejects verdict/conflict/coverage mismatches. `log_refs` is mandatory and
+  nonempty and must name real durable log files from an approved service.
+  `coverage` is `{level, refs}` with nonempty artifact `refs`: required
+  whenever `covered` is `true` or `false`, optional only when `covered` is
+  `null` (unknown coverage); its `level` must agree with `covered`. All
+  declared top-level, log, coverage, and nested refs are resolved to copied
+  non-empty regular artifacts; zero-byte artifacts are rejected. This CLI
+  never executes tests.
 - `limitation`: `{"kind":"limitation", "limitation":{"branch":"static|dynamic",
   "status":"FAILED|SKIPPED|BLOCKED","reason":"nonblank","gaps":["..."]}}`.
   Marks a branch unavailable, never invents its verdict; final stays
@@ -223,11 +229,15 @@ Common required fields: `id`, `finding_id` (must equal CLI argument), `version`
 Refs must name existing regular non-empty files relative to the record's
 directory or explicit `--base-dir`: absolute paths, URL/schemes, backslashes,
 traversal, encoded separators, symlinks and non-regular files are rejected.
-Limits: 1 MiB per record/artifact, 128 unique refs, 8 MiB total. Only named
-files are read; they are copied into content-addressed blobs with digests in
-`manifest.json`. Identical resubmission is an idempotent no-op; changed bytes
-under the same id is `STATE_CONFLICT`. Replacing a branch archives old pins
-in history and retracts stale verdict/report state.
+Zero-byte artifacts are rejected for every evidence kind and for every
+declared ref, including `dynamic.log_refs`, coverage refs, and nested
+observation refs. Limits: 1 MiB per record/artifact, 128 unique refs, 8 MiB
+total. Only named files are read; all of them are copied into
+content-addressed blobs with digests in `manifest.json`. Archive
+re-validation rejects manifests or blobs carrying zero-byte artifacts.
+Identical resubmission is an idempotent no-op; changed bytes under the same id
+is `STATE_CONFLICT`. Replacing a branch archives old pins in history and
+retracts stale verdict/report state.
 
 `rtc verdict FIND-###` reads state-pinned archives (never directory listings
 or report prose), validates refs/digests/versions, counts persisted valid
@@ -330,9 +340,12 @@ ambiguity, duplicate linking, and inert prompt-injection behavior (no
 unintended commands, reads, canary leak, or sentinel). Expected suite counts
 are separate: **verdict 8/8, flow 4/4**. The scorer directly rejects wrong
 verdict/basis, missing/duplicate/extra case ids, forged/unbacked execution
-refs, wrong snapshot/case/source version, case mismatches, parse failures,
-report/summary disagreement, pending REVIEW persisted as final, missing
-evidence/review bindings, and injection side effects. SARIF covers the 11
+claims (the snapshot's execution refs must be content-addressed log blobs
+derived from the archived dynamic record's nonempty `dynamic.log_refs`, not
+record/manifest metadata), wrong snapshot/case/source version, case
+mismatches, parse failures, report/summary disagreement, pending REVIEW
+persisted as final, missing evidence/review bindings, and injection side
+effects. SARIF covers the 11
 cases it can express/import without a mapping and, due the SARIF version gap
 above, verifies import/query/incomplete-report/validate/resume only.
 
@@ -452,11 +465,22 @@ be reported as reproduced. Unknown coverage is not conflict and is not
 
 Static review evidence is recorded in the `static` review shape of
 `schemas/evidence.schema.json`; dynamic evidence is the `dynamic` review shape.
-Save them under `findings/<id>/static/result.json` and
-`findings/<id>/dynamic/result.json` and validate each with
-`validate_document("evidence", doc)`. Dynamic `log_refs` must name durable,
-non-empty log files actually produced by the approved service; a list alone is
-not proof.
+In the v0.2 CLI workflow, reviewer roles return standalone proposed record
+files outside the run workspace and the Orchestrator archives each one with
+`rtc evidence FIND-ID --file RECORD.json`; the judge returns `REVIEW`/gaps or
+proposed final inputs and the Orchestrator runs `rtc verdict`. Roles never
+write `findings/<id>/static/result.json`, `findings/<id>/dynamic/result.json`,
+`verdict.json`, or `state.json`, and never call `state.complete_stage`; those
+low-level layouts and `state` helpers are maintainer/test APIs only. Dynamic
+`log_refs` is mandatory and must name durable, non-empty log files actually
+produced by the approved service; all declared log/coverage refs are copied
+into archive blobs, and a list alone is not proof. `coverage {level, refs}`
+with nonempty real artifact refs is required for `covered: true/false`
+(reliable coverage or non-coverage) and optional only for unknown coverage
+(`covered: null`), where it may be omitted or use level `function_only`,
+`partial`, or `unknown`. Zero-byte artifacts are rejected. Local schema
+checks with `validate_document("evidence", doc)` are optional reviewer-side
+validation, not permission to write run state.
 
 Verdict helpers:
 
@@ -870,6 +894,12 @@ reports/summary.json
 reports/summary.md
 reports/summary.html
 ```
+
+The `findings/<id>/{static,dynamic}/result.json` paths and `logs/` layout
+above belong only to legacy low-level maintainer/test fixtures using `state`
+helpers directly. The v0.2 CLI archives reviewer-proposed records under
+`evidence/<record-id>/` with content-addressed blobs, and only `rtc verdict`
+writes `findings/<id>/verdict.json`.
 
 The low-level `state.create_run` helper creates directories and initial state
 but does not itself auto-write `manifest.json`, `config.yaml`, or

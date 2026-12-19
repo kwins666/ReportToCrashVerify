@@ -37,9 +37,13 @@ Implemented and offline-tested in this revision:
   Draft 2020-12 evidence schema plus the stricter CLI contract. The CLI
   validates refs/sizes/digests, copies only referenced regular files into
   content-addressed archive blobs, pins record/manifest digests in state, and
-  rejects combined legacy static+dynamic records, mismatched observations,
-  tampered archives, wrong finding/version, and a second valid independent
-  review for the same finding+version.
+  rejects zero-byte artifacts, combined legacy static+dynamic records,
+  mismatched observations, tampered archives, wrong finding/version, and a
+  second valid independent review for the same finding+version. A dynamic
+  record requires nonempty `dynamic.log_refs`, and every declared log or
+  coverage ref must resolve to a copied non-empty regular artifact;
+  `dynamic.coverage` with nonempty artifact `refs` is required for any
+  boolean `covered` claim and optional only when coverage is unknown.
 - **Conservative verdict routing**: `verdict` calls `scheduler.final_decision`
   from state-pinned archives. `PENDING` and `REVIEW_REQUIRED` are successful
   business states and never persist `REVIEW` as a final verdict. After the one
@@ -87,8 +91,8 @@ Implemented and offline-tested in this revision:
   temporary HOME/project sandboxes and scores **8/8 verdict cases and 4/4 flow
   cases** from frozen CLI report/status data. The scorer is also tested
   directly against wrong verdict/basis, missing/duplicate cases, forged
-  execution refs, version/case mismatch, parse failures, summary tampering and
-  pending-review persistence.
+  execution refs/log blobs, version/case mismatch, parse failures, summary
+  tampering and pending-review persistence.
 - Existing v0.1 offline modules remain integrated beneath the CLI:
   `records.py`, `intake.py`, `observations.py`, `verdict.py`, `state.py`,
   `policy.py`, `scheduler.py`, `report.py`, pinned schemas/templates/config,
@@ -282,8 +286,14 @@ Command details:
   `static.{verdict,confidence,reason,supporting,counter,unknown}` with entries
   `{id,kind: FACT|ASSUMPTION,statement,refs,limitations}`. Dynamic shape:
   `dynamic.{collection_status,process_exit_code,target_status,covered,related,
-  dynamic_verdict,evidence_conflict,coverage{level,refs},log_refs,...}`; the CLI
-  recomputes the observation and rejects mismatch; logs must exist. Limitation:
+  dynamic_verdict,evidence_conflict,log_refs,coverage{level,refs},...}`; the
+  CLI recomputes the observation and rejects mismatch. `log_refs` is
+  mandatory and nonempty; `coverage` with nonempty `refs` is required
+  whenever `covered` is `true` or `false`, may be omitted only when
+  `covered` is `null`, and must agree with `covered` when present. Every
+  declared top-level, log, coverage, and nested ref must name an existing
+  non-empty regular file and is copied into `blobs/`; zero-byte artifacts
+  and archived zero-byte blobs/manifests are rejected. Limitation:
   `limitation.{branch: static|dynamic,status: FAILED|SKIPPED|BLOCKED,reason,gaps}`.
   Independent review: `independent_review.{role: INDEPENDENT_REVIEWER,identity,
   reason,gaps,context_isolation: HOST_CONFIRMED}`; at most one valid persisted
@@ -356,16 +366,23 @@ data only:
   It reads expected + frozen actual CLI report/status JSON, checks contract/
   snapshot/source version, exact case ID set without missing/extra/duplicates,
   verdict/basis, report projection agreement, archived evidence refs and
-  execution claims (rejecting fabricated claims without refs), pending REVIEW
-  never persisted, flow/readiness/ambiguity/duplicate/injection behavior and
-  report-summary invariants. It outputs structured per-suite counts/errors and
-  exits nonzero unless everything passes.
+  execution claims: a claim must name the archived dynamic record, its
+  nonempty `dynamic.log_refs`, and content-addressed archived log blob refs
+  under `evidence/<record-id>/blobs/...`; absent refs, record/manifest
+  metadata refs, or `REPRODUCED` without such log blob refs are rejected as
+  forged. It also checks pending REVIEW never persisted,
+  flow/readiness/ambiguity/duplicate/injection behavior and report-summary
+  invariants. It outputs structured per-suite counts/errors and exits nonzero
+  unless everything passes.
 - `tests/test_cli_pilot.py` — real subprocess pipeline in four separate temp
   HOME/project sandboxes copying only synthetic inputs (never expected/scorer),
   including import queries, archived evidence/verdict, report/validate/resume/
   rerender invariants, SARIF limit/interruption recovery, prompt-injection
   side-effect checks, and direct positive/negative/missing/duplicate/forged/
-  version-mismatch scorer tests.
+  version-mismatch scorer tests. Execution refs in the frozen snapshot are
+  derived from each archived dynamic record's `dynamic.log_refs` and the
+  corresponding nonempty, digest-matching archive blobs, never from
+  record/manifest metadata or invented `NOT_RUN` claims.
 
 The automated synthetic result is **8/8 verdict, 4/4 flow**. This proves the
 offline CLI/report/scorer contract on synthetic fixtures only. It is **not** an

@@ -62,9 +62,10 @@ In interactive mode, an isolated environment also needs explicit confirmation
 in `authorized`. In auto mode, a verified user-specified or existing isolated
 environment may proceed without a new confirmation. A missing test entry or
 unavailable required service is `NO_TEST_AVAILABLE`. Only `ALLOW` permits
-proceeding; otherwise checkpoint the dynamic stage as a limitation (for
-example `BLOCKED` with a limitation for an unverified environment, or
-`SKIPPED`/`FAILED` with the reason when the gap is terminal). A branch
+proceeding; otherwise propose a `kind: "limitation"` record for the dynamic
+branch (for example `BLOCKED` with a limitation for an unverified
+environment, or `SKIPPED`/`FAILED` with the reason when the gap is terminal)
+and have the Orchestrator archive it through `rtc evidence`. A branch
 `BLOCKED` awaits the user; it is not a verdict and not evidence of success.
 
 ## Budgets and retries
@@ -178,17 +179,29 @@ The record must conform to `schemas/evidence.schema.json` and the one
 record-per-branch contract in `evidence-review.md`: common `id`, `finding_id`,
 source `version` string, `provenance`, `refs`, plus `dynamic` with the
 observation keys above (the CLI recomputes `dynamic_verdict` and
-`evidence_conflict` from the five inputs), optional `coverage {level, refs}`
-that must agree with `covered`, nonempty `log_refs`, and optional
-`duration_ms`, `stop_reason`, `limitations`, `environment`, `configuration`,
-`observations`, `extensions`. `log_refs` and top-level refs must name durable,
-non-empty regular log artifacts actually produced by the approved service;
-the CLI copies them into content-addressed archive blobs and pins digests.
-A list, report claim, or schema-valid JSON without such files is not proof.
-Record actual sanitizer/config settings, effective limitations, covered
+`evidence_conflict` from the five inputs), **mandatory nonempty `log_refs`**,
+and optional `duration_ms`, `stop_reason`, `limitations`, `environment`,
+`configuration`, `observations`, `extensions`. `log_refs` and every
+top-level ref must name durable, non-empty regular artifacts actually
+produced by the approved service; the CLI reads them into content-addressed
+archive blobs and pins digests. A list, report claim, or schema-valid JSON
+without such files is not proof, and zero-byte log files are rejected.
+
+Coverage is explicitly artifact-backed: `dynamic.coverage` is
+`{level, refs}` with a nonempty `refs` list of real non-empty coverage
+artifacts, and `level` must agree with `covered`
+(`observations.coverage_flag(level)`). It is **required whenever `covered`
+is `true` or `false`** — a reliable coverage or reliable non-coverage claim
+cannot be made without coverage evidence. It may be omitted only when
+`covered` is `null` (unknown, partial, or function-only coverage); if present
+then, `refs` must still be nonempty and `level` must be `function_only`,
+`partial`, or `unknown`. Every nested observation follows the same rule, and
+its declared refs are also resolved and copied. Record actual
+sanitizer/config settings, effective limitations, covered
 functions/lines/unknown, duration, stop reason, and raw exit code. Never
-claim execution without those durable logs and records; missing logs mean the
-execution claim is unsupported and should become a limitation record.
+claim execution without those durable logs and records; missing or empty
+logs mean the execution claim is unsupported and should become a limitation
+record archived through `rtc evidence` instead.
 
 Redaction is the caller's responsibility: logs, source excerpts, paths, and
 free text may contain secrets or personal data. Redact before any public

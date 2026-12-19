@@ -549,6 +549,183 @@ class EvidenceArchiveTests(ReviewCliTestCase):
                 self.assertEqual(out['errors'][0]['code'], 'BAD_ARGUMENTS')
                 self.assertEqual(self.tree_hashes(self.workspace), before)
 
+    def test_dynamic_log_refs_and_coverage_contract_is_enforced(self):
+        self.init_with_finding()
+        before = self.tree_hashes(self.workspace)
+        self.write_input('logs/empty.log', b'')
+        reproduced = record_observation(
+            'COMPLETED', 1, 'COMPLETED', True, True)
+        unrelated = record_observation(
+            'COMPLETED', 0, 'COMPLETED', True, False)
+        unknown = record_observation(
+            'COMPLETED', 0, 'COMPLETED', None, False)
+
+        omitted_logs = self.dynamic_record(reproduced)
+        del omitted_logs['dynamic']['log_refs']
+        empty_logs = self.dynamic_record(reproduced)
+        empty_logs['dynamic']['log_refs'] = []
+        blank_log_ref = self.dynamic_record(reproduced)
+        blank_log_ref['dynamic']['log_refs'] = ['']
+        missing_log_file = self.dynamic_record(reproduced)
+        missing_log_file['dynamic']['log_refs'] = ['logs/missing.log']
+        zero_log_file = self.dynamic_record(reproduced)
+        zero_log_file['dynamic']['log_refs'] = ['logs/empty.log']
+        omitted_coverage = self.dynamic_record(unrelated)
+        del omitted_coverage['dynamic']['coverage']
+        coverage_without_refs = self.dynamic_record(reproduced)
+        coverage_without_refs['dynamic']['coverage'] = {'level': 'full'}
+        coverage_empty_refs = self.dynamic_record(reproduced)
+        coverage_empty_refs['dynamic']['coverage'] = {
+            'level': 'full', 'refs': []}
+        coverage_blank_ref = self.dynamic_record(reproduced)
+        coverage_blank_ref['dynamic']['coverage'] = {
+            'level': 'full', 'refs': ['']}
+        missing_coverage_file = self.dynamic_record(reproduced)
+        missing_coverage_file['dynamic']['coverage'] = {
+            'level': 'full', 'refs': ['logs/missing-coverage.txt']}
+        zero_coverage_file = self.dynamic_record(reproduced)
+        zero_coverage_file['dynamic']['coverage'] = {
+            'level': 'full', 'refs': ['logs/empty.log']}
+        nested_without_coverage = self.dynamic_record(reproduced)
+        nested_without_coverage['dynamic']['observations'] = [unrelated]
+        nested_zero_coverage = self.dynamic_record(unknown, coverage='unknown')
+        nested = dict(record_observation(
+            'COMPLETED', 0, 'COMPLETED', None, False))
+        nested['coverage'] = {'level': 'partial', 'refs': ['logs/empty.log']}
+        nested_zero_coverage['dynamic']['observations'] = [nested]
+        nested_zero_log = self.dynamic_record(unknown, coverage='unknown')
+        nested_log = dict(record_observation(
+            'COMPLETED', 0, 'COMPLETED', None, False))
+        nested_log['log_refs'] = ['logs/empty.log']
+        nested_zero_log['dynamic']['observations'] = [nested_log]
+        zero_static = self.static_record(
+            record_id='STATIC-EMPTY', refs=('logs/empty.log',))
+        zero_limitation = self.limitation_record(
+            record_id='LIMIT-EMPTY', refs=('logs/empty.log',))
+        zero_review = self.review_record(
+            record_id='REVIEW-EMPTY', refs=('logs/empty.log',))
+
+        bad_records = (
+            ('omitted-log-refs', omitted_logs),
+            ('empty-log-refs', empty_logs),
+            ('blank-log-ref', blank_log_ref),
+            ('missing-log-file', missing_log_file),
+            ('zero-log-file', zero_log_file),
+            ('omitted-coverage-with-coverage-claim', omitted_coverage),
+            ('coverage-without-refs', coverage_without_refs),
+            ('coverage-empty-refs', coverage_empty_refs),
+            ('coverage-blank-ref', coverage_blank_ref),
+            ('missing-coverage-file', missing_coverage_file),
+            ('zero-coverage-file', zero_coverage_file),
+            ('nested-without-coverage', nested_without_coverage),
+            ('nested-zero-coverage', nested_zero_coverage),
+            ('nested-zero-log-file', nested_zero_log),
+            ('zero-static-artifact', zero_static),
+            ('zero-limitation-artifact', zero_limitation),
+            ('zero-review-artifact', zero_review),
+        )
+        for label, record in bad_records:
+            with self.subTest(label=label):
+                out = self.evidence(record, name=f'{label}.json', code=2)
+                self.assertEqual(out['errors'][0]['code'], 'BAD_ARGUMENTS')
+                self.assertEqual(self.tree_hashes(self.workspace), before)
+
+        # Unknown coverage (covered=null) may omit the coverage object, but the
+        # actual log refs remain mandatory and are still archived.
+        unknown_without_coverage = self.dynamic_record(
+            record_observation('COMPLETED', 0, 'COMPLETED', None, False))
+        unknown_without_coverage['dynamic'].pop('coverage')
+        out = self.evidence(
+            unknown_without_coverage, name='unknown-without-coverage.json')
+        self.assertEqual(out['data']['kind'], 'dynamic')
+        self.assertEqual(out['data']['stage_status'], 'COMPLETED')
+        manifest = self.read_json(
+            self.run_dir / 'evidence/DYNAMIC-001/manifest.json')
+        self.assertEqual([item['ref'] for item in manifest['refs']],
+                         ['logs/run.txt'])
+
+    def test_dynamic_log_and_coverage_refs_are_all_copied_into_blobs(self):
+        run_dir = self.init_with_finding()
+        self.write_input('logs/coverage.txt', 'synthetic coverage report\n')
+        self.write_input('logs/nested.log', 'synthetic nested log\n')
+        self.write_input('logs/nested-coverage.txt',
+                         'synthetic nested coverage\n')
+        observation = record_observation(
+            'COMPLETED', 0, 'COMPLETED', True, False)
+        record = self.dynamic_record(observation, refs=('logs/run.txt',))
+        record['dynamic']['coverage']['refs'] = ['logs/coverage.txt']
+        nested = dict(record_observation(
+            'COMPLETED', 0, 'COMPLETED', None, False))
+        nested['coverage'] = {
+            'level': 'partial', 'refs': ['logs/nested-coverage.txt']}
+        nested['log_refs'] = ['logs/nested.log']
+        record['dynamic']['observations'] = [nested]
+
+        out = self.evidence(record, name='dynamic-distinct-refs.json')
+        self.assertEqual(out['data']['kind'], 'dynamic')
+        expected = {
+            'logs/run.txt': (self.inputs / 'logs/run.txt').read_bytes(),
+            'logs/coverage.txt': b'synthetic coverage report\n',
+            'logs/nested.log': b'synthetic nested log\n',
+            'logs/nested-coverage.txt': b'synthetic nested coverage\n',
+        }
+        manifest = self.read_json(run_dir / 'evidence/DYNAMIC-001/manifest.json')
+        self.assertEqual([item['ref'] for item in manifest['refs']],
+                         sorted(expected))
+        for item in manifest['refs']:
+            data = expected[item['ref']]
+            self.assertEqual(item['size'], len(data))
+            self.assertEqual(item['sha256'], sha256_hex(data))
+            self.assertEqual(
+                item['blob_ref'], f"evidence/DYNAMIC-001/blobs/{item['sha256']}")
+            self.assertEqual((run_dir / item['blob_ref']).read_bytes(), data)
+            self.assertGreater(item['size'], 0)
+        self.assertEqual(
+            {item['ref'] for item in out['data']['artifacts']}, set(expected))
+        loaded = cli_review.load_archived_record(run_dir, 'DYNAMIC-001')
+        self.assertEqual([item['ref'] for item in loaded['manifest']['refs']],
+                         sorted(expected))
+
+    def test_archived_zero_byte_artifacts_and_manifests_are_invalid(self):
+        run_dir = self.init_with_finding()
+        self.archive_static()
+        archive = run_dir / 'evidence/STATIC-001'
+        manifest = self.read_json(archive / 'manifest.json')
+        entry = manifest['refs'][0]
+        (run_dir / entry['blob_ref']).unlink()
+        empty_digest = sha256_hex(b'')
+        (archive / 'blobs' / empty_digest).write_bytes(b'')
+        entry.update({
+            'sha256': empty_digest,
+            'size': 0,
+            'blob_ref': f'evidence/STATIC-001/blobs/{empty_digest}',
+        })
+        (archive / 'manifest.json').write_bytes(state._serialize(manifest))
+
+        inspected = cli_review._inspect_archive(run_dir, 'STATIC-001')
+        self.assertFalse(inspected['valid'])
+        self.assertIsNotNone(inspected['record'])
+        with self.assertRaises(ValueError):
+            cli_review.load_archived_record(run_dir, 'STATIC-001')
+        self.assertEqual(cli_review.list_archived_records(run_dir), [])
+
+        self.archive_dynamic(record_observation(
+            'COMPLETED', 1, 'COMPLETED', True, True))
+        pending = self.call('verdict', 'FIND-001')
+        self.assertEqual(pending['data']['status'], 'REVIEW_REQUIRED')
+        self.assertIn('INVALID_EVIDENCE_REFERENCE',
+                      pending['data']['review_reasons'])
+        self.assertFalse(
+            (run_dir / 'findings/FIND-001/verdict.json').exists())
+        validated = self.call('validate', code=3)
+        self.assertFalse(validated['data']['valid'])
+        self.assertIn('EVIDENCE_ARCHIVE_INVALID',
+                      {error['code'] for error in validated['data']['errors']})
+
+        (run_dir / 'evidence/DYNAMIC-001/manifest.json').write_bytes(b'')
+        self.assertFalse(
+            cli_review._inspect_archive(run_dir, 'DYNAMIC-001')['valid'])
+
     def test_traversal_absolute_url_backslash_and_symlink_refs_are_rejected(self):
         self.init_with_finding()
         outside = self.root / 'outside-secret.txt'

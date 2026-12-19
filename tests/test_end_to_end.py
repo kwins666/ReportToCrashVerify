@@ -273,6 +273,7 @@ def _dynamic_document(finding_id, observation, log_ref, duration_ms):
         'dynamic': dict(
             observation,
             coverage={'level': coverage,
+                      'refs': [log_ref],
                       'details': {'note': 'synthetic coverage summary'}},
             duration_ms=duration_ms,
             stop_reason='COMPLETED',

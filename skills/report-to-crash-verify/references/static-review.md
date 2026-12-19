@@ -32,10 +32,11 @@ claim. Absence of dynamic confirmation does not by itself make a report false.
 
 ## Output contract
 
-Create one standalone JSON evidence **record** with a `static` review (do not
-write into the run workspace or combine it with a dynamic branch). Validate
-it locally with `intake.validate_document("evidence", record)` if desired, then
-archive it through the installed CLI as described in `SKILL.md`:
+Return to the Orchestrator one standalone JSON evidence **record** with a
+`static` review (do not write into the run workspace, hand-write run state,
+or combine it with a dynamic branch). Validate it locally with
+`intake.validate_document("evidence", record)` if desired; the Orchestrator
+then archives it through the installed CLI as described in `SKILL.md`:
 
 ```bash
 "$RTC_PY" "$RTC_ENTRY" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file static/record.json [--base-dir DIR]

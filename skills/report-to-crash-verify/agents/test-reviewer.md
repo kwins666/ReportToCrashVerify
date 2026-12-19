@@ -78,38 +78,89 @@ target coverage and no related anomaly; `COVERAGE_UNKNOWN` is not
 `NOT_REPRODUCED`. A related anomaly with reliable evidence of no coverage is
 `INCONCLUSIVE` with `evidence_conflict=True` and must go to review. Missing
 logs mean the execution claim is unsupported; never fabricate a result.
-Respect retry limits through `scheduler.record_attempt` (build 2 retries,
-execution 1; stop on the same error twice without new evidence). After a
-successful build or test, call `scheduler.record_success(ledger, kind)` to
-clear the consecutive-error slots; this does not reduce attempts or restore
-numeric budget. `scheduler.retry_allowed` is a read-only preflight check of
-the stored history, not permission obtained after observing a future error.
+Retry limits (build 2 retries, execution 1; stop on the same error twice
+without new evidence) are tracked by the Orchestrator through
+`scheduler.record_attempt`/`scheduler.record_success`/`scheduler.retry_allowed`
+on its own ledger. Report each failed attempt and its exact error to the
+Orchestrator; those helpers are host orchestration APIs, not reviewer state
+writes.
 
-## Output schema
+## Proposed evidence record (handoff)
 
-Produce a schema-valid evidence document at
-`findings/<finding-id>/dynamic/result.json`, checked with
-`intake.validate_document("evidence", document)`. It follows
-`schemas/evidence.schema.json` and must contain a `dynamic` review (no
-fabricated `static` part). Top-level `id`, `finding_id`, source `version`,
-`provenance` (`kind: "DYNAMIC_TEST"`, `source`), and non-empty unique `refs`
-are required. The `dynamic` object contains a valid observation with the
-required keys above (optional `coverage`) and may include `duration_ms`,
-`stop_reason`, `log_refs`, `limitations`, `environment`, `configuration`,
-`observations`, and `extensions`. Record actual sanitizer/configuration,
-coverage (functions, lines, unknown), stop reason, duration, environment,
-and real log references. `log_refs` are citations, not proof by themselves.
+Return to the Orchestrator a standalone, schema-valid JSON **evidence
+record** with a `dynamic` review, saved as a reviewer-owned input file outside
+the run workspace (for example `proposed/dynamic/record.json`), together with
+the actual durable log and coverage artifact files its refs name. You may
+check the proposed document locally with
+`intake.validate_document("evidence", record)` when the runtime is available.
+Do **not** write `findings/<finding-id>/dynamic/result.json`, archive files
+under the run workspace, `state.json`, or `verdict.json`, and never call
+low-level `state` write helpers such as checkpointing a stage. Those modules
+are maintainer/test APIs; this role only proposes an evidence record. The
+Orchestrator archives it through the installed CLI:
 
-Hand the result and limitations to the orchestrator. It saves the artifact
-and checkpoints the `dynamic` stage with `state.complete_stage` using
-workspace-relative artifact/log refs; the schema document's string version
-and citation refs differ from state's numeric version/fingerprint. Every
-execution claim needs durable logs and a reusable artifact; if unavailable,
-leave the gap visible. Do not execute the judge's combined decision, do not
-turn an unreproduced or unknown result into a false-positive verdict, and do
-not perform the static review. Do not schedule more reviews: at most one
-independent review is permitted. A same-context re-check never counts as
-that independent review. If this branch cannot produce a verdict, do not
-invent one: record a nonblank limitation and let the judge's final artifact
-use `dynamic_status`/`dynamic_limitation` with the branch verdict null or
-omitted, and `INCONCLUSIVE`/`NONE`.
+```bash
+"$RTC_PY" "$RTC_ENTRY" evidence FIND-ID --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
+```
+
+The proposed record must conform to `schemas/evidence.schema.json` and the
+one-record-per-branch contract in `references/evidence-review.md`. It contains
+one `dynamic` review (never a fabricated `static` part or a combined record),
+no `dynamic` plus `static` mix. Top-level `id`, `finding_id`, source
+`version`, `provenance` (`kind: "DYNAMIC_TEST"`, `source`), and non-empty
+unique `refs` are required. The `dynamic` object contains the observation
+keys above (including recomputed `dynamic_verdict` and `evidence_conflict`)
+plus:
+
+- **`log_refs` is mandatory and nonempty.** List the actual durable logs
+  produced by the approved service for this execution. Every entry must
+  resolve to an existing **non-empty** regular file relative to the record
+  directory or `--base-dir`; missing files, zero-byte logs, blank refs, and
+  omitted/empty `log_refs` are rejected. `log_refs` are more than citations:
+  the CLI reads each named log, copies it into a content-addressed
+  `blobs/<sha256>` archive file, and pins its size and digest. A schema-valid
+  JSON list or report prose without those real files is not proof of
+  execution.
+- **`coverage` is required for any coverage claim.** It is an object
+  `{"level": ..., "refs": [...]}` whose `refs` must be a nonempty list of
+  real non-empty coverage artifact files (for example a coverage report).
+  Whenever `covered` is `true` or `false` you are claiming reliable target
+  coverage or reliable non-coverage, so `coverage` is required and its
+  `level` must match via `observations.coverage_flag(level)` (`full`,
+  `fully_covered`, or `target_covered` for `true`; `uncovered` or `none` for
+  `false`). `coverage` may be omitted only when `covered` is `null`
+  (unknown, partial, function-only, or unverified coverage); if present then,
+  its `refs` must still be nonempty real artifacts and its `level` must be
+  `function_only`, `partial`, or `unknown`. Never claim `covered: true` or
+  `false` without an artifact-backed coverage object, and never turn unknown
+  coverage into `NOT_REPRODUCED`.
+- Optional `duration_ms`, `stop_reason`, `limitations`, `environment`,
+  `configuration`, `observations`, and `extensions`. Every nested observation
+  obeys the same rules, including a coverage object with non-empty refs
+  whenever its `covered` is a boolean. Any nested `log_refs` or coverage refs
+  are also resolved to non-empty regular files and copied into blobs.
+
+Record actual sanitizer/configuration settings, effective limitations,
+covered functions/lines/unknown, stop reason, duration, environment, and raw
+exit code. Never claim execution without those durable logs and records:
+missing or empty logs mean the execution claim is unsupported and must not be
+archived as a completed dynamic record.
+
+Hand the proposed record, artifacts, and limitations to the Orchestrator,
+which archives it through `rtc evidence`; `data.id`, `record_ref`,
+`manifest_ref`, and returned artifact digests are the traceable archive
+identifiers. Do not execute the judge's combined decision, do not turn an
+unreproduced or unknown result into a false-positive verdict, and do not
+perform the static review. Do not schedule more reviews: at most one
+independent review is permitted. A same-context re-check never counts as that
+independent review.
+
+If this branch cannot produce affirmative dynamic evidence, do not invent a
+branch verdict: propose a standalone `kind: "limitation"` record for branch
+`dynamic` with status `FAILED`, `SKIPPED`, or `BLOCKED`, nonblank `reason`,
+unique-string `gaps`, and a real non-empty artifact ref, and return it to the
+Orchestrator for `rtc evidence FIND-ID --file limitation.json`. The
+Orchestrator runs `rtc verdict`, which represents an unavailable branch with
+`dynamic_status`/`dynamic_limitation` and the branch verdict null or omitted,
+yielding `INCONCLUSIVE`/`NONE`. Never write run state, archives, or verdict
+files directly.

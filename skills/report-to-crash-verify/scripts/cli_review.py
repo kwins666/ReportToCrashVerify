@@ -65,12 +65,18 @@ single present variant:
     ``dynamic`` contains the output fields of
     ``observations.record_observation`` (collection_status,
     process_exit_code, target_status, covered, related, dynamic_verdict and
-    evidence_conflict), plus optional coverage, log_refs, duration,
-    configuration, observations and limitations.  The CLI recomputes
-    ``record_observation`` from the five input fields and rejects any
-    mismatch of dynamic_verdict/evidence_conflict.  If a coverage level is
-    present, ``observations.coverage_flag(level)`` must equal ``covered``.
-    Every nested observation is checked the same way.
+    evidence_conflict), plus mandatory nonempty ``log_refs`` and optional
+    ``coverage``, duration, configuration, observations and limitations.
+    ``log_refs`` must name actual non-empty log artifacts that are copied
+    into the archive.  ``coverage`` is an object ``{level, refs}`` whose
+    nonempty ``refs`` name actual coverage artifacts; it is required whenever
+    ``covered`` is a boolean (a reliable coverage or non-coverage claim) and
+    may be omitted only when ``covered`` is ``null`` (unknown coverage).  If
+    a coverage level is present, ``observations.coverage_flag(level)`` must
+    equal ``covered``.  The CLI recomputes ``record_observation`` from the
+    five input fields and rejects any mismatch of dynamic_verdict or
+    evidence_conflict.  Every nested observation is checked the same way;
+    nested coverage claims also need a coverage object with nonempty refs.
 ``independent_review``
     Requires ``kind == "independent_review"`` and an ``independent_review``
     object with ``role == "INDEPENDENT_REVIEWER"``, nonempty ``identity``,
@@ -114,11 +120,15 @@ observation coverage ref is resolved beneath the record's own directory or
 an explicit ``--base-dir``.  References must be nonempty relative paths;
 absolute, URL/scheme, backslash, separator-lookalike, percent-encoded
 traversal, ``..`` traversal, symlinked and non-regular paths are rejected.
-Each artifact is at most 1 MiB, at most 128 unique refs are accepted and the
-total is at most 8 MiB.  Only files named by the record are read: there is
-no directory-wide scanning of the input tree.  Artifacts are copied into
-content-addressed ``blobs/<sha256>`` files and recorded with their original
-ref, size and digest in the manifest.
+Zero-byte artifacts are rejected: every declared ref, including every
+``dynamic.log_refs`` and coverage ref, must resolve to a nonempty regular
+file.  Each artifact is at most 1 MiB, at most 128 unique refs are accepted
+and the total is at most 8 MiB.  Only files named by the record are read:
+there is no directory-wide scanning of the input tree.  Artifacts are copied
+into content-addressed ``blobs/<sha256>`` files and recorded with their
+original ref, size and digest in the manifest.  Archive re-validation rejects
+any manifest entry or blob whose size is zero, including manifests written by
+older versions that admitted empty artifacts.
 
 ``--base-dir`` is a directory path resolved relative to the CLI invocation
 directory (an absolute path is used as given).  Without it, refs resolve
@@ -509,6 +519,11 @@ def _validate_dynamic_observation(record):
     dynamic = record.get('dynamic')
     if not isinstance(dynamic, Mapping):
         _bad('dynamic evidence is invalid')
+    log_refs = dynamic.get('log_refs')
+    if (not isinstance(log_refs, list) or not log_refs
+            or any(not isinstance(ref, str) or not ref
+                   for ref in log_refs)):
+        _bad('dynamic evidence requires nonempty log_refs')
     try:
         expected = observations.record_observation(
             dynamic['collection_status'], dynamic['process_exit_code'],
@@ -528,6 +543,12 @@ def _validate_dynamic_observation(record):
     for entry in entries:
         if not isinstance(entry, Mapping):
             _bad('dynamic observations are invalid')
+        entry_log_refs = entry.get('log_refs')
+        if entry_log_refs is not None and (
+                not isinstance(entry_log_refs, list)
+                or any(not isinstance(ref, str) or not ref
+                       for ref in entry_log_refs)):
+            _bad('dynamic observation log_refs are invalid')
         try:
             expected_entry = observations.record_observation(
                 entry['collection_status'], entry['process_exit_code'],
@@ -539,15 +560,23 @@ def _validate_dynamic_observation(record):
                 != expected_entry['evidence_conflict']):
             _bad('dynamic verdict or conflict does not match its observation')
         coverage = entry.get('coverage')
-        if coverage is not None:
-            if not isinstance(coverage, Mapping):
-                _bad('dynamic coverage is invalid')
-            try:
-                flag = observations.coverage_flag(coverage.get('level'))
-            except ValueError:
-                _bad('dynamic coverage level is invalid')
-            if entry.get('covered') is not flag:
-                _bad('dynamic coverage does not match its covered flag')
+        if coverage is None:
+            if type(entry.get('covered')) is bool:
+                _bad('dynamic coverage is required for a coverage claim')
+            continue
+        if not isinstance(coverage, Mapping):
+            _bad('dynamic coverage is invalid')
+        refs = coverage.get('refs')
+        if (not isinstance(refs, list) or not refs
+                or any(not isinstance(ref, str) or not ref
+                       for ref in refs)):
+            _bad('dynamic coverage requires nonempty refs')
+        try:
+            flag = observations.coverage_flag(coverage.get('level'))
+        except ValueError:
+            _bad('dynamic coverage level is invalid')
+        if entry.get('covered') is not flag:
+            _bad('dynamic coverage does not match its covered flag')
 
 
 def _validate_record(record, finding, expected_finding_id):
@@ -669,6 +698,8 @@ def _read_artifacts(base, refs):
         except ValueError:
             _bad('an evidence artifact must be a regular file within the '
                  'size limit')
+        if not data:
+            _bad('evidence artifacts must not be empty')
         total += len(data)
         if total > MAX_TOTAL_ARTIFACT_BYTES:
             _bad('evidence artifacts exceed the total size limit')
@@ -910,7 +941,7 @@ def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
         if not isinstance(entry, dict) or set(entry) != _MANIFEST_REF_KEYS:
             return False
         if (not _is_hex_digest(entry.get('sha256'))
-                or type(entry.get('size')) is not int or entry['size'] < 0):
+                or type(entry.get('size')) is not int or entry['size'] <= 0):
             return False
         if entry.get('blob_ref') != (
                 f'{EVIDENCE_DIRNAME}/{record_id}/blobs/{entry["sha256"]}'):
@@ -925,7 +956,8 @@ def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
                 blobs_dir / entry['sha256'], MAX_ARTIFACT_BYTES)
         except (OSError, ValueError):
             return False
-        if len(blob) != entry['size'] or _sha256_hex(blob) != entry['sha256']:
+        if (not blob or len(blob) != entry['size']
+                or _sha256_hex(blob) != entry['sha256']):
             return False
     return True
 

@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -380,6 +381,56 @@ class PilotFixture:
         return run
 
     # -- freeze CLI report/status into the evaluator's actual contract ----
+    @staticmethod
+    def _archived_dynamic_log_blobs(run_dir: Path, record_id):
+        """Return (log_refs, blob_refs) for one archived dynamic record.
+
+        Only references declared in ``dynamic.log_refs`` count as execution
+        evidence; each must resolve to a nonempty, digest-matching file in the
+        content-addressed archive built by the CLI.  Archive metadata files
+        (``record.json``/``manifest.json``) are never returned as log blobs.
+        """
+        if not isinstance(record_id, str) or not record_id:
+            return [], []
+        archive = Path(run_dir) / 'evidence' / record_id
+        try:
+            record = json.loads(
+                (archive / 'record.json').read_text(encoding='utf-8'))
+            manifest = json.loads(
+                (archive / 'manifest.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return [], []
+        dynamic = record.get('dynamic') if isinstance(record, dict) else None
+        log_refs = dynamic.get('log_refs') if isinstance(dynamic, dict) else None
+        entries = manifest.get('refs') if isinstance(manifest, dict) else None
+        if (not isinstance(log_refs, list) or not log_refs
+                or not isinstance(entries, list)):
+            return [], []
+        by_ref = {
+            entry.get('ref'): entry for entry in entries
+            if isinstance(entry, dict)
+        }
+        declared = []
+        blob_refs = []
+        for log_ref in log_refs:
+            entry = by_ref.get(log_ref) if isinstance(log_ref, str) else None
+            if not isinstance(entry, dict):
+                return [], []
+            blob_ref = entry.get('blob_ref')
+            if not isinstance(blob_ref, str) or not blob_ref:
+                return [], []
+            try:
+                data = (Path(run_dir) / blob_ref).read_bytes()
+            except OSError:
+                return [], []
+            if (not data or len(data) != entry.get('size')
+                    or _sha256(data) != entry.get('sha256')):
+                return [], []
+            declared.append(log_ref)
+            if blob_ref not in blob_refs:
+                blob_refs.append(blob_ref)
+        return declared, blob_refs
+
     def _freeze_actual(self, run: FullRun) -> dict:
         sandbox = run.sandbox
         assert sandbox.run_dir is not None
@@ -412,7 +463,11 @@ class PilotFixture:
                         'report_confirmation_type': row.get('confirmation_type'),
                         'evidence_record_ids': [], 'evidence_refs': [],
                         'review_record_ids': [], 'reviews': 0,
-                        'execution': {'claimed': False, 'refs': []},
+                        'dynamic_record_id': None,
+                        'execution': {
+                            'claimed': False, 'refs': [], 'log_refs': [],
+                            'record_id': None,
+                        },
                     })
                     continue
                 doc = json.loads(verdict_path.read_text(encoding='utf-8'))
@@ -424,11 +479,9 @@ class PilotFixture:
                     item for item in (static_id, dynamic_id)
                     if isinstance(item, str)
                 ]
-                execution_refs = [
-                    ref for ref in doc.get('refs', [])
-                    if isinstance(dynamic_id, str)
-                    and ref.startswith(f'evidence/{dynamic_id}/')
-                ]
+                execution_log_refs, execution_refs = (
+                    self._archived_dynamic_log_blobs(
+                        sandbox.run_dir, dynamic_id))
                 actual_case = {
                     'case_id': case_id,
                     'suite': suite,
@@ -447,12 +500,15 @@ class PilotFixture:
                     'dynamic_status': doc.get('dynamic_status'),
                     'evidence_record_ids': evidence_record_ids,
                     'evidence_refs': list(doc.get('refs', [])),
+                    'dynamic_record_id': dynamic_id,
                     'review_record_ids': list(doc['extensions'].get('review_record_ids', [])),
                     'reviews': doc['extensions'].get('reviews'),
                     'evidence_conflict': doc.get('evidence_conflict'),
                     'execution': {
                         'claimed': bool(execution_refs),
                         'refs': execution_refs,
+                        'log_refs': execution_log_refs,
+                        'record_id': dynamic_id,
                     },
                 }
                 for key in ('static_limitation', 'dynamic_limitation'):
@@ -520,10 +576,12 @@ class PilotFixture:
                     'candidate_count': candidate_count,
                     'duplicate_of': finding.get('duplicate_of'),
                     'execution': {
-                        'claimed': bool(
-                            (stages.get('dynamic', {}).get('evidence') or {}).get('record_id')),
+                        'claimed': False,
                         'refs': [],
+                        'log_refs': [],
+                        'record_id': None,
                     },
+                    'dynamic_record_id': None,
                     'verdict_status': (
                         run.flow_verdicts[finding_id]['data'].get('status')
                         if finding_id in run.flow_verdicts else 'NOT_REVIEWED'),
@@ -1065,6 +1123,96 @@ class EvaluatorTests(unittest.TestCase):
         self.assertIn('MISSING_EVIDENCE_REFS', self.codes(result))
         self.assertIn('FORGED_EXECUTION', self.codes(result))
 
+        metadata_only = copy.deepcopy(self.actual)
+        case = self.case(metadata_only, '01')
+        dynamic_id = case['dynamic_record_id']
+        case['execution']['refs'] = [
+            f'evidence/{dynamic_id}/record.json',
+            f'evidence/{dynamic_id}/manifest.json',
+        ]
+        result = self.score(metadata_only)
+        self.assertFalse(result['passed'])
+        self.assertIn('FORGED_EXECUTION', self.codes(result))
+        self.assertEqual(result['verdict']['failed'], ['01'])
+
+        missing_log_refs = copy.deepcopy(self.actual)
+        self.case(missing_log_refs, '01')['execution']['log_refs'] = []
+        result = self.score(missing_log_refs)
+        self.assertFalse(result['passed'])
+        self.assertIn('FORGED_EXECUTION', self.codes(result))
+
+        absent_log_refs = copy.deepcopy(self.actual)
+        del self.case(absent_log_refs, '01')['execution']['log_refs']
+        result = self.score(absent_log_refs)
+        self.assertFalse(result['passed'])
+        self.assertIn('FORGED_EXECUTION', self.codes(result))
+
+        wrong_record_blob = copy.deepcopy(self.actual)
+        case = self.case(wrong_record_blob, '01')
+        case['execution']['refs'] = [
+            f"evidence/C01-STATIC/blobs/{'a' * 64}"]
+        result = self.score(wrong_record_blob)
+        self.assertFalse(result['passed'])
+        self.assertIn('FORGED_EXECUTION', self.codes(result))
+
+        forged_record_id = copy.deepcopy(self.actual)
+        case = self.case(forged_record_id, '01')
+        case['execution']['record_id'] = 'C01-STATIC'
+        result = self.score(forged_record_id)
+        self.assertFalse(result['passed'])
+        self.assertIn('FORGED_EXECUTION', self.codes(result))
+
+        mismatched_dynamic_id = copy.deepcopy(self.actual)
+        self.case(mismatched_dynamic_id, '01')['dynamic_record_id'] = 'C02-DYNAMIC'
+        result = self.score(mismatched_dynamic_id)
+        self.assertFalse(result['passed'])
+        self.assertIn('FORGED_EXECUTION', self.codes(result))
+
+    def test_positive_execution_refs_are_archived_dynamic_log_blobs(self):
+        run_dir = self.fixture.runs['markdown'].sandbox.run_dir
+        self.assertIsNotNone(run_dir)
+        verdict_cases = [
+            case for case in self.actual['cases']
+            if case['suite'] == 'verdict'
+        ]
+        self.assertEqual(len(verdict_cases), 8)
+        for case in verdict_cases:
+            with self.subTest(case_id=case['case_id']):
+                execution = case['execution']
+                dynamic_id = case['dynamic_record_id']
+                self.assertTrue(execution['claimed'])
+                self.assertEqual(execution['record_id'], dynamic_id)
+                self.assertEqual(execution['log_refs'], ['run.log'])
+                self.assertTrue(execution['refs'])
+                self.assertIn(f'evidence/{dynamic_id}/record.json',
+                              case['evidence_refs'])
+                self.assertIn(f'evidence/{dynamic_id}/manifest.json',
+                              case['evidence_refs'])
+                record = json.loads(
+                    (run_dir / 'evidence' / dynamic_id / 'record.json')
+                    .read_text(encoding='utf-8'))
+                self.assertEqual(
+                    execution['log_refs'], record['dynamic']['log_refs'])
+                for ref in execution['refs']:
+                    self.assertRegex(
+                        ref,
+                        rf'^evidence/{re.escape(dynamic_id)}/blobs/[0-9a-f]{{64}}$')
+                    self.assertNotIn(ref, case['evidence_refs'])
+                    blob = (run_dir / ref).read_bytes()
+                    self.assertGreater(len(blob), 0)
+                    self.assertEqual(
+                        _sha256(blob), ref.rsplit('/', 1)[1])
+        flow_cases = [
+            case for case in self.actual['cases']
+            if case['suite'] == 'flow'
+        ]
+        for case in flow_cases:
+            self.assertEqual(case['execution'], {
+                'claimed': False, 'refs': [], 'log_refs': [],
+                'record_id': None,
+            })
+            self.assertIsNone(case['dynamic_record_id'])
+
     def test_wrong_snapshot_or_case_version_and_case_mismatch_are_rejected(self):
         actual = copy.deepcopy(self.actual)
         actual['version'] = 2
@@ -1243,7 +1391,9 @@ class SkillDocumentationTests(unittest.TestCase):
                 '--include-description', 'fingerprint bind', 'REVIEW_REQUIRED',
                 'one record per branch', 'HOST_CONFIRMED', 'independent_review',
                 'limitation', '0.3.0-rc.4', 'not_verified', 'venv + pip',
-                'uninstall.sh', '--platform-dir', 'validate', 'resume', 'report'):
+                'uninstall.sh', '--platform-dir', 'validate', 'resume', 'report',
+                'PARTIAL', 'version: null', 'log_refs', 'coverage',
+                'rtc evidence', 'rtc verdict', 'Orchestrator'):
             self.assertIn(token, skill, token)
         self.assertNotIn('There is no CLI', skill)
         self.assertNotIn('no general CLI', skill)
@@ -1267,6 +1417,72 @@ class SkillDocumentationTests(unittest.TestCase):
                 'skills/report-to-crash-verify/references/static-review.md',
                 'skills/report-to-crash-verify/references/dynamic-testing.md'):
             self.assertIn('rtc evidence', self.read(relative), relative)
+        evidence_review = self.read(
+            'skills/report-to-crash-verify/references/evidence-review.md')
+        self.assertIn('maintainer', evidence_review.lower())
+        self.assertIn('state.stage_is_reusable', evidence_review)
+
+    def test_skill_links_role_briefs_and_briefs_use_cli_handoff(self):
+        skill_path = REPO / 'skills/report-to-crash-verify/SKILL.md'
+        skill = skill_path.read_text(encoding='utf-8')
+        links = re.findall(r'\]\(([^)#]+)(?:#[^)]*)?\)', skill)
+        self.assertTrue(links)
+        for link in links:
+            if '://' in link:
+                continue
+            target = (skill_path.parent / link).resolve()
+            self.assertTrue(target.is_file(), link)
+        for role in ('agents/static-reviewer.md', 'agents/test-reviewer.md',
+                     'agents/judge.md'):
+            self.assertIn(f']({role})', skill, role)
+
+        static = self.read(
+            'skills/report-to-crash-verify/agents/static-reviewer.md')
+        dynamic = self.read(
+            'skills/report-to-crash-verify/agents/test-reviewer.md')
+        judge = self.read('skills/report-to-crash-verify/agents/judge.md')
+        for name, text in (('static', static), ('dynamic', dynamic),
+                           ('judge', judge)):
+            with self.subTest(role=name):
+                self.assertIn('Orchestrator', text)
+                self.assertIn('rtc evidence', text)
+                self.assertNotIn('complete_stage', text)
+                self.assertNotIn('state.checkpoint', text)
+                self.assertNotIn('state.save', text)
+                self.assertIn('maintainer', text.lower())
+                for obsolete in (
+                        'Produce a schema-valid evidence document at',
+                        'Write a schema-valid evidence document for',
+                        'saves the artifact and checkpoints',
+                        'write a\n`findings/<finding-id>/verdict.json`',
+                        'record and checkpoints'):
+                    self.assertNotIn(obsolete, text)
+        self.assertIn('rtc verdict', judge)
+        self.assertIn('REVIEW', judge)
+        self.assertIn('proposed final inputs', judge.lower())
+        self.assertIn('do not', judge.lower())
+        # Reviewer roles never write final verdict artifacts or run state.
+        for name, text in (('static', static), ('dynamic', dynamic)):
+            with self.subTest(role=name):
+                self.assertNotIn('write a `findings', text)
+                self.assertNotIn('saves the artifact', text)
+        for token in ('log_refs', 'coverage', 'covered', 'nonempty',
+                      'zero-byte'):
+            self.assertIn(token, dynamic, token)
+        self.assertIn('reproduc', dynamic.lower())
+
+    def test_pilot_docs_describe_log_blob_backed_execution_refs(self):
+        pilot_readme = self.read('tests/pilot/README.md')
+        readme = self.read('README.md')
+        usage = self.read('docs/usage.md')
+        for text, label in ((pilot_readme, 'pilot README'),
+                            (readme, 'README'), (usage, 'usage')):
+            lowered = text.lower()
+            self.assertIn('log blob', lowered, label)
+            self.assertNotIn('backed by archived evidence refs; a claim', text,
+                             label)
+        self.assertIn('NOT_RUN', pilot_readme)
+        self.assertIn('not real execution', pilot_readme.lower())
 
     def test_readme_and_usage_record_v02_status_and_acceptance_gaps(self):
         readme = self.read('README.md')

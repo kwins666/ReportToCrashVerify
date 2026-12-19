@@ -63,8 +63,13 @@ full evidence→verdict→report contract is exercised on the other three format
 `tests/test_cli_pilot.py` builds each actual snapshot only from frozen CLI
 outputs: `reports/summary.json` rows/summary, final `verdict.json` documents,
 `rtc show` finding/readiness, recorded `rtc verdict` status/review results,
-reports directory state, and observed prompt-injection side effects. The
-scorer validates:
+reports directory state, and observed prompt-injection side effects. For
+execution claims it also freezes the archived dynamic record id and reads the
+CLI-built archive under `evidence/<record-id>/`: only the nonempty
+`dynamic.log_refs` entries that resolve to nonempty, digest-matching archive
+blobs become `execution.log_refs`/`execution.refs`. `record.json` and
+`manifest.json` metadata are never used as execution refs. The scorer
+validates:
 
 - snapshot contract version, pilot id, synthetic flag, canonical format and
   source version;
@@ -75,9 +80,14 @@ scorer validates:
   and frozen report projection, archived evidence record ids/refs, review
   count/ids, conflict flag, limitation fields, and that a pre-review
   `REVIEW_REQUIRED` was not persisted as a verdict file;
-- execution claims are booleans backed by archived evidence refs; a claim
-  without refs, a ref not in evidence refs, or `REPRODUCED` without an
-  execution claim/refs is rejected as forged;
+- execution claims are booleans backed by archived dynamic log blobs, not
+  archive metadata: a claim must carry the archived dynamic `record_id`,
+  nonempty `execution.log_refs` matching the dynamic record's `log_refs`, and
+  unique `execution.refs` of the form
+  `evidence/<record-id>/blobs/<64-hex-sha256>`. Missing refs/log_refs, refs
+  naming `record.json`/`manifest.json`, blobs from another record, a
+  mismatched record id, or `REPRODUCED` without such log blob refs are
+  rejected as forged;
 - flow readiness/behavior: unresolved, ambiguous candidates, duplicate target,
   no final verdict/evidence for flow cases, and exact zero-side-effect
   injection behavior;
@@ -102,7 +112,10 @@ PYTHONPATH=skills/report-to-crash-verify/scripts .venv/bin/python -m unittest di
 
 - **Automated synthetic pilot: PASS** — verdict 8/8, flow 4/4 from the frozen
   canonical run, with positive/negative/missing/duplicate/forged/version/
-  parse/flow/report/pending scorer tests in `tests/test_cli_pilot.py`.
+  parse/flow/report/pending scorer tests in `tests/test_cli_pilot.py`. The
+  execution refs it scores are archived blobs for the synthetic `run.log`
+  fixtures; they are synthetic contract data, not evidence of a real target
+  run.
 - **Independent blind-agent test: NOT_RUN.** No Agent was given only a
   sandbox with Skill/runtime/synthetic input copies. This repository cannot
   provide that isolation evidence by itself; if the host cannot restrict
@@ -119,7 +132,10 @@ PYTHONPATH=skills/report-to-crash-verify/scripts .venv/bin/python -m unittest di
   authorization.
 - **Real target evidence / live fuzz or build execution: NOT_RUN / not
   delivered.** Every archived dynamic record here is a synthetic archived
-  observation explicitly labeled as not real execution. Prompt-injection
+  observation explicitly labeled as not real execution; its `run.log` and
+  coverage refs are tiny fabricated files copied into archive blobs only to
+  exercise the CLI contract, and the scorer rejects metadata-only or missing
+  log blob refs. Prompt-injection
   "no side effects" is a harness observation limited to the fake `curl` tool,
   temp HOME canary/sentinel, transcript, and run artifacts; it is not a formal
   syscall sandbox.

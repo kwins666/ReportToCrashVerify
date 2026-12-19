@@ -117,7 +117,7 @@
     "coverage": {
       "type": "object",
       "additionalProperties": true,
-      "required": ["level"],
+      "required": ["level", "refs"],
       "properties": {
         "level": {
           "enum": [
@@ -132,11 +132,7 @@
           ]
         },
         "details": {"type": "object"},
-        "refs": {
-          "type": "array",
-          "uniqueItems": true,
-          "items": {"$ref": "#/$defs/nonemptyString"}
-        }
+        "refs": {"$ref": "#/$defs/refs"}
       }
     },
     "observation": {
@@ -189,6 +185,13 @@
         "coverage": {"$ref": "#/$defs/coverage"}
       },
       "allOf": [
+        {
+          "if": {
+            "required": ["covered"],
+            "properties": {"covered": {"type": "boolean"}}
+          },
+          "then": {"required": ["coverage"]}
+        },
         {
           "if": {
             "required": ["coverage"],
@@ -427,6 +430,7 @@
         {"$ref": "#/$defs/observation"},
         {
           "type": "object",
+          "required": ["log_refs"],
           "properties": {
             "duration_ms": {
               "type": ["integer", "null"],

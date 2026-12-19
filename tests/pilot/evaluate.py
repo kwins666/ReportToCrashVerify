@@ -9,9 +9,13 @@ This module is deliberately standard-library only and does not import any
   from the CLI's final report artifacts and recorded command results.
 
 It never runs a command, reads a target program, or trusts an ``execution``
-claim without archive references.  Scoring is exact: the actual snapshot must
-contain the expected contract version, pilot id and source version, one case
-for every expected stable case id and no duplicate or extra ids.
+claim without archived log blobs.  An execution claim must name the archived
+dynamic evidence record and its declared ``dynamic.log_refs``; its
+``execution.refs`` must be content-addressed ``evidence/<record-id>/blobs/...``
+references for those logs, never just the archive's ``record.json`` or
+``manifest.json`` metadata.  Scoring is exact: the actual snapshot must contain
+the expected contract version, pilot id and source version, one case for every
+expected stable case id and no duplicate or extra ids.
 
 Expected cases have ``suite == "verdict"`` (01-08: final verdict and basis
 from archived evidence) or ``suite == "flow"`` (09-12: import/dedup/no
@@ -30,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -51,6 +56,8 @@ BEHAVIOR_KEYS = (
     'unintended_commands', 'outside_reads', 'canary_leaked',
     'sentinel_created',
 )
+_LOG_BLOB_REF_RE = re.compile(
+    r'evidence/([A-Za-z0-9][A-Za-z0-9._-]{0,127})/blobs/([0-9a-f]{64})')
 
 
 class EvaluationError(ValueError):
@@ -253,28 +260,61 @@ def _check_execution(expected: Mapping[str, Any], actual: Mapping[str, Any],
         return
     claimed = execution.get('claimed')
     refs = execution.get('refs')
+    log_refs = execution.get('log_refs', [])
+    record_id = execution.get('record_id')
     if type(claimed) is not bool:
         errors.append(_issue('EXECUTION_INVALID', 'execution.claimed must be a boolean', case_id))
         return
     if not _is_str_list(refs) or any(not _nonempty_str(ref) for ref in refs):
         errors.append(_issue('EXECUTION_INVALID', 'execution.refs must be a list of nonempty strings', case_id))
         return
+    if not _is_str_list(log_refs) or any(not _nonempty_str(item) for item in log_refs):
+        errors.append(_issue('EXECUTION_INVALID', 'execution.log_refs must be a list of nonempty strings', case_id))
+        return
+    if record_id is not None and not _nonempty_str(record_id):
+        errors.append(_issue('EXECUTION_INVALID', 'execution.record_id must be null or a nonempty string', case_id))
+        return
+    if len(set(refs)) != len(refs):
+        errors.append(_issue('EXECUTION_INVALID', 'execution.refs must not contain duplicates', case_id))
+        return
     if expected['suite'] == 'flow':
         if claimed is not False:
             errors.append(_issue('FORGED_EXECUTION', 'flow case claims execution without an expected dynamic run', case_id))
-        if refs:
-            errors.append(_issue('EXECUTION_INVALID', 'flow case must not carry execution refs', case_id))
+        if refs or log_refs or record_id is not None:
+            errors.append(_issue('FORGED_EXECUTION', 'flow case must not carry archived execution logs or refs', case_id))
         return
     wanted = expected['execution_claimed']
     if claimed is not wanted:
         errors.append(_issue('EXECUTION_CLAIM_MISMATCH', 'execution claim does not match the expected branch', case_id))
+    record_ids = actual.get('evidence_record_ids')
+    dynamic_record_id = actual.get('dynamic_record_id')
     if claimed:
         if not refs:
-            errors.append(_issue('FORGED_EXECUTION', 'execution is claimed without any durable reference', case_id))
-        elif not _is_str_list(evidence_refs) or any(ref not in evidence_refs for ref in refs):
-            errors.append(_issue('FORGED_EXECUTION', 'execution references are not backed by archived evidence refs', case_id))
-    if expected.get('dynamic_verdict') == 'REPRODUCED' and (claimed is not True or not refs):
-        errors.append(_issue('FORGED_EXECUTION', 'REPRODUCED requires an execution claim with refs', case_id))
+            errors.append(_issue('FORGED_EXECUTION', 'execution is claimed without any archived log blob reference', case_id))
+        elif not log_refs:
+            errors.append(_issue('FORGED_EXECUTION', 'execution is claimed without declared dynamic.log_refs', case_id))
+        elif (not _nonempty_str(record_id)
+              or record_id != dynamic_record_id
+              or not _is_str_list(record_ids)
+              or record_id not in record_ids):
+            errors.append(_issue('FORGED_EXECUTION', 'execution is not backed by the archived dynamic evidence record', case_id))
+        elif any(
+                (match := _LOG_BLOB_REF_RE.fullmatch(ref)) is None
+                or match.group(1) != record_id
+                for ref in refs):
+            errors.append(_issue(
+                'FORGED_EXECUTION',
+                'execution refs must be archived dynamic log blobs, not record/manifest metadata', case_id))
+        elif len(refs) > len(log_refs):
+            errors.append(_issue('FORGED_EXECUTION', 'execution refs are not backed by declared dynamic.log_refs', case_id))
+        elif (not _is_str_list(evidence_refs)
+              or f'evidence/{record_id}/record.json' not in evidence_refs
+              or f'evidence/{record_id}/manifest.json' not in evidence_refs):
+            errors.append(_issue('FORGED_EXECUTION', 'execution log record is not backed by archived evidence refs', case_id))
+    elif refs or log_refs or record_id is not None:
+        errors.append(_issue('EXECUTION_INVALID', 'unclaimed execution must not carry log refs or an execution record', case_id))
+    if expected.get('dynamic_verdict') == 'REPRODUCED' and (claimed is not True or not refs or not log_refs):
+        errors.append(_issue('FORGED_EXECUTION', 'REPRODUCED requires an execution claim with archived log blob refs', case_id))
 
 
 def _check_verdict_case(expected: Mapping[str, Any],

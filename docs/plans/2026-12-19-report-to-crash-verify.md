@@ -56,7 +56,7 @@ def register(items):
     return rows
 ```
 
-只接受完整自包含的相同主张自动去重。增加上下文不同、空白描述、同位置不同类型的反例；上下文不确定则不合并。恢复读取已保存 ID，不按筛选后的顺序重新编号。
+`source_ref` 必须是非空白字符串并原样保留。只接受完整自包含的相同主张按原文精确去重；带显式 `identity` 的上下文主张，仅当原文与 canonical identity 都相同时合并（`identity` 必须是非空、键为字符串、值均 JSON-safe 的映射，用排序 JSON 规范化；非法值抛 `ValueError`）。带其他元数据但无 `identity` 的映射不自动合并。增加上下文不同、空白描述、同位置不同类型、相同完整 identity 合并、缺失 identity 不合并、非法 identity 拒绝及深拷贝反例；上下文不确定则不合并。恢复读取已保存 ID，不按筛选后的顺序重新编号。
 
 `git add "$P/records.py" tests/test_records.py && git diff --cached --check && git commit -m 'feat: preserve original claims and duplicate references'`
 
@@ -202,12 +202,14 @@ assert claims({'runs':[]}) == []
 
 ```python
 def claims(doc):
+    # 仅产出 (来源指针, message 原文) 中间值，不能直接交给 records.register；
+    # 登记前必须构造带 rule/type/CWE 与全部 locations 的 identity 主张映射。
     return [(f'/runs/{i}/results/{j}', item['message']['text'])
             for i, run in enumerate(doc['runs'])
             for j, item in enumerate(run.get('results', []))]
 ```
 
-先扩展 SARIF 多 run、缺失 message、markdown 消息与多位置；不解引用外部 URI。自然语言和 Markdown 由角色提供原文区间；普通 JSON 要求映射指针，缺失时请求确认。统一送入 Task 1。按设计第 2–5 节设 JSON Schema Draft 2020-12，必填来源、版本和可枚举状态；用 `Draft202012Validator.check_schema` 校验定义，用正反样例校验实例。明确拒绝 CONFIRMED/NONE 等矛盾组合。只允许本地引用。记录已验证的依赖版本。
+先扩展 SARIF 多 run、缺失 message、markdown 消息与多位置；不解引用外部 URI。`claims()` 只返回 `(source_ref, message.text)` 中间值，保留来源指针与未经规范化的原文，不得直接交给 `records.register`。送入 Task 1 前必须构造上下文主张映射：`source_ref` 为来源指针，`text` 为 message 原文，`identity` 至少包含 rule、类型/CWE 以及全部 source locations；缺少或不确定上下文时不猜测 identity，也不合并。自然语言和 Markdown 由角色提供原文区间；普通 JSON 要求映射指针，缺失时请求确认。回归场景：相同 message 且不同 rule 或 location 必须保持独立记录；相同 message 且完整上下文（canonical identity）相同才可合并；缺失或不确定上下文不得合并。按设计第 2–5 节设 JSON Schema Draft 2020-12，必填来源、版本和可枚举状态；用 `Draft202012Validator.check_schema` 校验定义，用正反样例校验实例。明确拒绝 CONFIRMED/NONE 等矛盾组合。只允许本地引用。记录已验证的依赖版本。
 
 `git add "$P/intake.py" "$S/schemas" tests/test_intake.py requirements.txt && git diff --cached --check && git commit -m 'feat: validate normalized findings and evidence contracts'`
 

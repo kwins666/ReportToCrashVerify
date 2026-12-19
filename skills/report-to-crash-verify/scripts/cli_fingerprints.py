@@ -16,9 +16,10 @@ a real baseline and bind it before any evidence is recorded.
     * ``source_revision``: the exact ``git rev-parse HEAD`` value of the
       project checkout;
     * ``working_tree_digest``: a digest over tracked changes and *relevant*
-      untracked files below the source root, excluding this tool's workspace
-      (``.report-to-crash-verify`` and the explicit workspace root when it is
-      inside the checkout);
+      untracked files below the source root, excluding only the resolved
+      workspace root when it is inside the checkout.  A source directory
+      that merely happens to be named ``.report-to-crash-verify`` is ordinary
+      source and affects the digest;
     * ``build_config_digest``: a canonical record for the CLI's explicitly
       empty build configuration.  The offline CLI never builds or runs a
       target, so this is not a pretend compiler configuration;
@@ -33,7 +34,8 @@ a real baseline and bind it before any evidence is recorded.
     Under the workspace lock, bind a collected baseline into a pristine,
     unbound run.  Refuses (no write) when the run already has a fingerprint or
     any recorded stage/evidence.  This is an explicit opt-in; ``resume`` and
-    ``validate`` never fabricate or bind a fingerprint on their own.
+    ``validate`` never fabricate or bind a fingerprint on their own.  The CLI
+    exposes it as ``rtc fingerprint bind``.
 
 ``refresh(context=None, *, project=None, ...) -> dict``
     Re-collect the current baseline for a bound run.  When all inputs are
@@ -42,12 +44,38 @@ a real baseline and bind it before any evidence is recorded.
     cannot be collected nothing is changed (conservative: unknown is not
     "different").  An unbound run is left unbound.
 
+``refresh_in_place(context, state_doc) -> (dict, list)``
+    Lock-holding core shared by :func:`refresh` and ``cli_reports.resume_run``.
+    It mutates ``state_doc`` in memory and returns the refresh result plus
+    rollback records for retracted verdict files.  The caller must save
+    ``state_doc`` durably before treating the change as committed and must
+    undo the retractions if saving fails; on an exception here the mapping and
+    moved verdict files are already restored.
+
+``show(context=None, *, project=None, ...) -> dict``
+    Read-only report of the stored baseline, the freshly collected current
+    baseline, ``fingerprint_mode`` (``bound``/``unbound``/``invalid``),
+    ``matches`` and ``stale``.  Exposed as ``rtc fingerprint show``.
+
+``rtc validate`` re-collects a bound baseline and reports
+``STATE_BASELINE_STALE`` when it differs; ``rtc report`` refuses such a run.
+``rtc resume`` refreshes under the workspace lock (via
+:func:`refresh_in_place`) before adopting orphan artifacts, so an
+old-baseline archive/verdict is never re-stamped under the new baseline.
+Manifests and final verdict documents record the baseline pair
+(``fingerprint_mode`` and ``fingerprint``) so adoption can require exact
+equality.  Only the resolved workspace root is excluded from the working-tree
+digest: a source path such as ``src/.report-to-crash-verify/x.c`` is source.
+An unknown, unreadable or too-large changed file makes ``collect`` return
+``None``; ``refresh`` then refuses to invalidate and leaves the state alone.
+
 Nothing here executes a build, test, target or network operation; git is only
 asked for local metadata / diff content.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 import shutil
@@ -73,7 +101,7 @@ def _git(repository, *args):
         return None
     try:
         completed = subprocess.run(
-            [git, '-C', str(repository), *args],
+            [git, '--no-optional-locks', '-C', str(repository), *args],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL, timeout=GIT_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -92,28 +120,37 @@ def _inside(path, parent):
 
 
 def _excluded(relative, workspace_relative):
-    """Whether a repo-relative changed path belongs to tool output."""
-    parts = Path(relative).parts
-    if _WORKSPACE_DIRNAME in parts:
-        return True
-    if workspace_relative is not None:
-        candidate = Path(relative)
-        if candidate == workspace_relative or workspace_relative in candidate.parents:
-            return True
-    return False
+    """Whether a repo-relative path is below the resolved workspace root.
+
+    Only the actual resolved workspace location is tool output.  A source
+    directory that merely happens to be named ``.report-to-crash-verify`` is
+    ordinary source and must affect the digest.
+    """
+    if workspace_relative is None:
+        return False
+    candidate = Path(relative)
+    return candidate == workspace_relative or workspace_relative in candidate.parents
 
 
 def _file_digest(path):
-    """Return a bounded structural digest of one worktree entry, or 'missing'."""
+    """Return a known digest/absence marker, or ``None`` when unknown.
+
+    ``'absent'`` is a known observation (for example a tracked deletion).
+    Too-large, unreadable, special or otherwise unsupported entries are
+    unknown: they return ``None`` so the caller can refuse to make a baseline
+    from them instead of collapsing different contents into a sentinel.
+    """
     try:
         info = os.lstat(path)
+    except FileNotFoundError:
+        return 'absent'
     except (OSError, ValueError):
-        return 'missing'
+        return None
     if stat.S_ISLNK(info.st_mode):
         try:
             target = os.readlink(path)
         except OSError:
-            return 'unreadable-link'
+            return None
         return state.digest_value({'kind': 'symlink', 'target': target})
     if stat.S_ISREG(info.st_mode):
         try:
@@ -123,14 +160,12 @@ def _file_digest(path):
                 for block in iter(lambda: handle.read(1024 * 1024), b''):
                     total += len(block)
                     if total > 64 * 1024 * 1024:
-                        return 'too-large'
+                        return None
                     digest.update(block)
             return 'sha256:' + digest.hexdigest()
         except OSError:
-            return 'unreadable'
-    if stat.S_ISDIR(info.st_mode):
-        return 'directory'
-    return 'special'
+            return None
+    return None
 
 
 def _working_tree_digest(source_root, workspace_root, repository):
@@ -181,10 +216,14 @@ def _working_tree_digest(source_root, workspace_root, repository):
             if _excluded(relative, workspace_relative):
                 continue
             candidate = Path(repository_path) / relative
+            content = _file_digest(candidate)
+            if content is None:
+                # Unknown content can never be used as a stable baseline.
+                return None
             kept.append({
                 'path': relative,
                 'status': status_text,
-                'content': _file_digest(candidate),
+                'content': content,
             })
         if kept:
             entries.append(kept)
@@ -299,10 +338,10 @@ def bind(context=None, *, project=None, output=None, run_id=None, cwd=None,
          environ=None):
     """Bind a collected real baseline into a pristine, unbound run.
 
-    Returns ``{'bound': bool, 'changed': bool, 'fingerprint': ...}``.  A run
-    that already has a fingerprint is reported unchanged; a run with recorded
-    stage evidence is refused (no write).  Unknown baselines leave the run
-    unbound.  This is the only function in the module that mutates state.
+    Returns ``{'run_id', 'bound', 'changed', 'fingerprint', 'reason'}``.  A
+    run that already has a fingerprint is reported unchanged; a run with
+    recorded stage evidence is refused (no write).  Unknown baselines leave
+    the run unbound.
     """
     if context is None:
         context = run_store.locate_run(
@@ -316,15 +355,17 @@ def bind(context=None, *, project=None, output=None, run_id=None, cwd=None,
         state_doc = context['state']
         current = state_doc.get('fingerprint')
         if current is not None:
-            return {'bound': True, 'changed': False,
+            return {'run_id': context['run_id'], 'bound': True, 'changed': False,
                     'fingerprint': current,
                     'reason': 'run is already bound'}
         if not _pristine(state_doc):
-            return {'bound': False, 'changed': False, 'fingerprint': None,
+            return {'run_id': context['run_id'], 'bound': False, 'changed': False,
+                    'fingerprint': None,
                     'reason': 'run already has recorded stages'}
         value = collect(context)
         if value is None:
-            return {'bound': False, 'changed': False, 'fingerprint': None,
+            return {'run_id': context['run_id'], 'bound': False, 'changed': False,
+                    'fingerprint': None,
                     'reason': 'baseline inputs are unknown'}
         state_doc['fingerprint'] = value
         try:
@@ -333,15 +374,108 @@ def bind(context=None, *, project=None, output=None, run_id=None, cwd=None,
         except BaseException:
             state_doc['fingerprint'] = None
             raise
-        return {'bound': True, 'changed': True, 'fingerprint': value,
+        return {'run_id': context['run_id'], 'bound': True, 'changed': True,
+                'fingerprint': copy.deepcopy(value),
                 'reason': 'baseline bound'}
+
+
+def show(context=None, *, project=None, output=None, run_id=None, cwd=None,
+         environ=None):
+    """Return the stored baseline and the freshly collected current one.
+
+    Read-only: no state or workspace file is written.  ``fingerprint_mode``
+    is ``bound`` (valid stored fingerprint), ``unbound`` (None) or
+    ``invalid``.  ``matches`` is true only for a bound run whose re-collected
+    current fingerprint equals the stored one; ``stale`` is true only when a
+    bound run has a known current fingerprint that differs.
+    """
+    if context is None:
+        context = run_store.locate_run(
+            project=project, output=output, run_id=run_id, cwd=cwd,
+            environ=environ)
+    state_doc = context['state']
+    raw = state_doc.get('fingerprint')
+    if raw is None:
+        mode, stored = 'unbound', None
+    else:
+        try:
+            stored = state.validate_fingerprint(raw)
+            mode = 'bound'
+        except (ValueError, TypeError, KeyError):
+            stored = copy.deepcopy(raw)
+            mode = 'invalid'
+    current = collect(context)
+    return {
+        'run_id': context['run_id'],
+        'fingerprint_mode': mode,
+        'bound': mode == 'bound',
+        'fingerprint': copy.deepcopy(stored),
+        'current': copy.deepcopy(current),
+        'matches': (mode == 'bound' and current is not None
+                    and current == stored),
+        'stale': (mode == 'bound' and current is not None
+                  and current != stored),
+    }
+
+
+def refresh_in_place(context, state_doc):
+    """Refresh ``state_doc`` in memory for a caller that holds the lock.
+
+    Returns ``(result, retraction_undos)``.  The caller must save the state
+    durably and only then consider the change committed.  On an exception
+    raised here the supplied mapping is restored and any verdict files this
+    call moved are put back.
+    """
+    previous = state_doc.get('fingerprint')
+    if previous is None:
+        return ({'run_id': context['run_id'], 'bound': False,
+                 'changed': False, 'fingerprint': None, 'previous': None,
+                 'reason': 'run is unbound'}, [])
+    value = collect({**context, 'state': state_doc})
+    if value is None:
+        return ({'run_id': context['run_id'], 'bound': True,
+                 'changed': False, 'fingerprint': previous,
+                 'previous': previous,
+                 'reason': 'current baseline inputs are unknown'}, [])
+    if value == previous:
+        return ({'run_id': context['run_id'], 'bound': True,
+                 'changed': False, 'fingerprint': previous,
+                 'previous': previous, 'reason': 'baseline is current'}, [])
+    before = copy.deepcopy(state_doc)
+    undos = []
+    try:
+        state.invalidate(state_doc, previous, value)
+        # Invalidation resets judge/report stages but, like any low-level
+        # state helper, leaves an old verdict body on disk until a pending
+        # resolution or evidence archive moves it.  Retract it now so the
+        # stale CONFIRMED body cannot survive a baseline change.
+        run_dir = Path(context['run_dir'])
+        for finding_id, finding in state_doc['findings'].items():
+            judge = finding['stages']['judge']
+            if judge.get('status') == 'COMPLETED':
+                continue
+            undo = cli_review._retract_verdict(
+                run_dir, finding_id, state_doc=state_doc, force=True)
+            if undo is not None:
+                undos.append(undo)
+        state.validate_state(state_doc)
+    except BaseException:
+        for undo in reversed(undos):
+            cli_review._undo_retraction(undo)
+        state_doc.clear()
+        state_doc.update(before)
+        raise
+    return ({'run_id': context['run_id'], 'bound': True, 'changed': True,
+             'fingerprint': copy.deepcopy(value), 'previous': previous,
+             'reason': 'baseline changed'}, undos)
 
 
 def refresh(context=None, *, project=None, output=None, run_id=None, cwd=None,
             environ=None):
     """Re-collect and (when known to differ) invalidate a bound baseline.
 
-    Returns ``{'bound', 'changed', 'fingerprint', 'previous', 'reason'}``.
+    Returns ``{'run_id', 'bound', 'changed', 'fingerprint', 'previous',
+    'reason'}``.
     Unknown current inputs leave the state untouched.  An unbound run stays
     unbound; ``bind`` is the explicit opt-in for that transition.
     """
@@ -355,39 +489,34 @@ def refresh(context=None, *, project=None, output=None, run_id=None, cwd=None,
             project=context['project_root'], output=str(workspace),
             run_id=context['run_id'], cwd=cwd, environ=environ)
         state_doc = context['state']
-        previous = state_doc.get('fingerprint')
-        if previous is None:
-            return {'bound': False, 'changed': False, 'fingerprint': None,
-                    'previous': None, 'reason': 'run is unbound'}
-        value = collect(context)
-        if value is None:
-            return {'bound': True, 'changed': False, 'fingerprint': previous,
-                    'previous': previous,
-                    'reason': 'current baseline inputs are unknown'}
-        if value == previous:
-            return {'bound': True, 'changed': False, 'fingerprint': previous,
-                    'previous': previous, 'reason': 'baseline is current'}
-        state.invalidate(state_doc, previous, value)
-        # Invalidation resets judge/report stages but, like any low-level
-        # state helper, leaves an old verdict body on disk until a pending
-        # resolution or evidence archive moves it.  Retract it now so the
-        # stale CONFIRMED body cannot survive a baseline change.
-        run_dir = Path(context['run_dir'])
-        for finding_id, finding in state_doc['findings'].items():
-            judge = finding['stages']['judge']
-            if judge.get('status') == 'COMPLETED':
-                continue
-            try:
-                cli_review._retract_verdict(
-                    run_dir, finding_id, state_doc=state_doc, force=True)
-            except CommandError:
-                pass
-        state.validate_state(state_doc)
-        state.save(context['state_path'], state_doc)
-        return {'bound': True, 'changed': True, 'fingerprint': value,
-                'previous': previous, 'reason': 'baseline changed'}
+        state_path = Path(context['state_path'])
+        before = copy.deepcopy(state_doc)
+        try:
+            old_state_bytes = state_path.read_bytes()
+        except OSError:
+            old_state_bytes = None
+        undos = []
+        try:
+            result, undos = refresh_in_place(context, state_doc)
+            if result['changed']:
+                state.validate_state(state_doc)
+                state.save(state_path, state_doc)
+        except BaseException:
+            for undo in reversed(undos):
+                cli_review._undo_retraction(undo)
+            state_doc.clear()
+            state_doc.update(before)
+            if old_state_bytes is not None:
+                try:
+                    if state_path.read_bytes() != old_state_bytes:
+                        state.save(state_path, before)
+                except (OSError, ValueError):
+                    pass
+            raise
+        return result
 
 
 __all__ = [
-    'collect', 'collect_cli_fingerprint', 'bind', 'refresh',
+    'collect', 'collect_cli_fingerprint', 'show', 'bind', 'refresh',
+    'refresh_in_place',
 ]

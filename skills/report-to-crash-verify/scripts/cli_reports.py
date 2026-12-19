@@ -22,12 +22,24 @@ environ=None) -> dict``
     ``{'run_id','valid','checks','errors','counts','readiness'}``.  Every
     error has a stable ``code`` plus optional ``finding_id``, ``stage``,
     ``record_id`` and run-relative ``path``.  It never repairs anything.
+    For a bound run it re-collects the current baseline with
+    :func:`cli_fingerprints.collect` (local git only) and reports the stable
+    ``STATE_BASELINE_STALE`` error on ``state.fingerprint`` when the current
+    baseline differs from the stored one.  ``readiness.fingerprint_mode`` is
+    ``bound``/``unbound``/``invalid`` (the same field ``cli_readiness``
+    returns at its top level).
 ``resume_run(...) -> dict``
     Explicit recovery under the workspace lock.  Converts RUNNING stages to
     INTERRUPTED via ``state.recover``, repairs a journaled interrupted import,
     adopts validated orphan evidence/verdict/report artifacts, sweeps only
-    safe owned staging directories and refreshes known bound baselines.  The
-    second call is a deterministic no-op with identical ``pending``.
+    owner-marked staging directories, refreshes a stale bound baseline
+    (``cli_fingerprints.refresh_in_place``, the same core as ``refresh``),
+    invalidates stale stages and retracts the stale verdict body, and resets
+    only a branch whose current archive directory was lost while recording an
+    explicit ``lost_evidence`` tombstone.  A stale orphan archive/verdict is
+    never adopted or re-stamped.  The second call is a deterministic no-op
+    with identical ``pending``.  ``readiness.fingerprint_mode`` is disclosed
+    like ``validate``.
 ``report_run(...) -> dict``
     Rebuild ``reports/summary.{json,md,html}`` and ``reports/manifest.json``
     from the validated trusted state only, then checkpoint each report stage
@@ -42,7 +54,19 @@ environ=None) -> dict``
     responsibility.  ``--include-description`` opts a caller-attested safe
     description into the public rows.  Failed writes roll back previous
     report bytes and state.  Re-rendering never changes evidence/judge
-    versions or imported findings.
+    versions or imported findings.  ``report_run`` validates first, so it
+    refuses a bound run whose current baseline no longer matches the stored
+    one (``STATE_BASELINE_STALE`` is a non-report integrity error).
+
+Unbound trust model
+-------------------
+An unbound run (``state.fingerprint is None``) authenticates evidence by
+content-addressed archive digests and state pins.  Such a review may be
+complete, but it does not prove that the reviewed source is the current
+source: unbound content-addressed review is not source-freshness verified.
+A bound baseline (``fingerprint bind``) is required for source-freshness
+verification and for reuse decisions across source changes.  See
+``docs/usage.md`` and ``docs/design-v0.2.md``.
 
 Callers remain responsible for redaction: the renderer's raw-log key guard is
 not a sanitizer.  This module deliberately projects only the public fields
@@ -65,6 +89,7 @@ from pathlib import Path
 from jsonschema.exceptions import ValidationError
 
 import cli_intake
+import cli_fingerprints
 import cli_review
 import intake
 import policy
@@ -396,6 +421,38 @@ def _inspect_archives(run_dir, add):
     return archive_map
 
 
+def _lost_evidence_index(state_doc):
+    """Index explicit lost-archive tombstones by finding/stage/record id.
+
+    A tombstone is created only by ``resume`` after it reset a branch whose
+    current pinned archive directory was missing.  ``validate`` suppresses
+    exactly the missing-archive and missing record/manifest-reference errors
+    for that superseded history entry (matched by both pinned digests).  Any
+    other missing or mismatched history pin still fails validation.
+    """
+    index = {}
+    entries = state_doc.get('lost_evidence')
+    if not isinstance(entries, list):
+        return index
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if set(entry) != {'finding_id', 'stage', 'record_id',
+                          'record_sha256', 'manifest_sha256', 'reason'}:
+            continue
+        if entry.get('stage') not in ('static', 'dynamic'):
+            continue
+        if entry.get('reason') != 'archive_missing':
+            continue
+        if any(not isinstance(entry.get(field), str) or not entry[field]
+               for field in ('finding_id', 'record_id', 'record_sha256',
+                             'manifest_sha256')):
+            continue
+        index[(entry['finding_id'], entry['stage'],
+               entry['record_id'])] = entry
+    return index
+
+
 def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
              include_description=False, use_manifest_projection=True):
     """Return ``{'by_finding', 'issues', 'rows', ...}`` for one state."""
@@ -468,6 +525,15 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
         if not cli_review._state_pin_matches(evidence, archive, finding_id):
             add('evidence.branches', 'EVIDENCE_PIN_MISMATCH',
                 'the archive does not match the state-pinned digests/ids',
+                finding_id=finding_id, stage=stage, record_id=record_id)
+            return result
+        manifest = archive.get('manifest')
+        if (isinstance(manifest, Mapping)
+                and 'fingerprint_mode' in manifest
+                and not cli_review._archive_baseline_matches(
+                    state_doc, archive)):
+            add('evidence.fingerprint', 'EVIDENCE_BASELINE_MISMATCH',
+                'the archive baseline does not match the run baseline',
                 finding_id=finding_id, stage=stage, record_id=record_id)
             return result
         result['record_version'] = doc.get('version')
@@ -751,6 +817,7 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
 
     # History must stay confined; branch history pins must still match valid
     # archives and judge history points at content-addressed verdict bodies.
+    lost_evidence = _lost_evidence_index(state_doc)
     for finding_id, finding_state in state_doc['findings'].items():
         for stage in state.STAGES:
             record = finding_state['stages'][stage]
@@ -763,6 +830,26 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
                         'a stage history entry is not a mapping',
                         finding_id=finding_id, stage=stage)
                     continue
+                tombstone = None
+                if stage in ('static', 'dynamic'):
+                    record_id = old.get('record_id')
+                    if isinstance(record_id, str):
+                        candidate = lost_evidence.get(
+                            (finding_id, stage, record_id))
+                        if (candidate is not None
+                                and candidate['record_sha256']
+                                == old.get('record_sha256')
+                                and candidate['manifest_sha256']
+                                == old.get('manifest_sha256')):
+                            tombstone = candidate
+                covered_refs = set()
+                if tombstone is not None and stage in ('static', 'dynamic') \
+                        and old.get('record_id') not in archive_map:
+                    record_id = tombstone['record_id']
+                    covered_refs = {
+                        f'evidence/{record_id}/{cli_review.RECORD_FILENAME}',
+                        f'evidence/{record_id}/{cli_review.MANIFEST_FILENAME}',
+                    }
                 refs = old.get('refs')
                 if isinstance(refs, list):
                     for ref in refs:
@@ -770,6 +857,8 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
                         if problem is not None and not (
                                 stage == 'judge'
                                 and ref == cli_review._verdict_ref(finding_id)):
+                            if ref in covered_refs:
+                                continue
                             add('evidence.history', problem,
                                 'a historical reference is missing or unsafe',
                                 finding_id=finding_id, stage=stage,
@@ -779,6 +868,12 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
                     if isinstance(record_id, str):
                         archive = archive_map.get(record_id)
                         if archive is None:
+                            if tombstone is not None:
+                                # An explicit lost-archive tombstone accepts
+                                # this historical missing pin; the branch
+                                # was reset and must be re-evidenced with a
+                                # new record id to become valid again.
+                                continue
                             add('evidence.history', 'EVIDENCE_ARCHIVE_MISSING',
                                 'a historical evidence archive does not exist',
                                 finding_id=finding_id, stage=stage,
@@ -902,7 +997,8 @@ def _recompute_final(run_dir, state_doc, finding, finding_id):
         return None
     return cli_review._build_final_document(
         finding, finding_id, branches, result, inputs['reason_set'],
-        inputs['reviews'], inputs['review_records'])
+        inputs['reviews'], inputs['review_records'],
+        baseline=cli_review._state_baseline_snapshot(state_doc))
 
 
 def _read_report_artifact(run_dir, ref):
@@ -1508,6 +1604,24 @@ def validate_run(project=None, output=None, run_id=None, *, cwd=None,
         data['counts'] = {'findings': 0, 'archives': 0, 'import': None}
         return data
 
+    # A bound baseline is a claim about the current source.  Read-only
+    # validation re-collects it from the local git checkout and reports a
+    # stable stale-baseline error instead of trusting the stored mapping.
+    if metadata_ok:
+        fp_mode, stored_fp = _fingerprint_state(state_doc)
+        if fp_mode == 'bound':
+            current_fp = cli_fingerprints.collect({
+                'state': state_doc,
+                'run_dir': str(run_dir),
+                'metadata': metadata_value,
+                'source_root': paths['source_root'],
+                'workspace_root': paths['workspace_root'],
+            })
+            if current_fp is not None and current_fp != stored_fp:
+                add('state.fingerprint', 'STATE_BASELINE_STALE',
+                    'the bound source baseline no longer matches the current '
+                    'source', path='state.json')
+
     import_record = None
     import_value, problem = _load_json_file(run_dir / 'import.json')
     if problem is None:
@@ -1743,6 +1857,68 @@ def _adopt_orphan_judgement(run_dir, state_doc, analysis):
     return repairs
 
 
+def _recover_lost_branch_archives(run_dir, state_doc, undos):
+    """Reset a terminal branch only when its pinned archive directory is gone.
+
+    The unaffected branch is preserved.  ``state.rerun`` archives the lost
+    stage evidence in history and resets judge/report downstream.  An explicit
+    ``lost_evidence`` tombstone records the superseded pin (record id and both
+    pinned digests) so validation accepts exactly that historical loss until a
+    new record id re-evidences the branch.  Returns repair entries.
+    """
+    repairs = []
+    run_dir = Path(run_dir)
+    for finding_id in _ordered_ids(state_doc):
+        stages = state_doc['findings'][finding_id]['stages']
+        for stage in ('static', 'dynamic'):
+            record = stages[stage]
+            if record.get('status') not in (
+                    ('COMPLETED',) + tuple(state.LIMITATION_STATUSES)):
+                continue
+            evidence = record.get('evidence')
+            if not isinstance(evidence, Mapping):
+                continue
+            record_id = evidence.get('record_id')
+            record_sha = evidence.get('record_sha256')
+            manifest_sha = evidence.get('manifest_sha256')
+            if (not isinstance(record_id, str)
+                    or cli_review.RECORD_ID_RE.fullmatch(record_id) is None
+                    or not isinstance(record_sha, str)
+                    or not isinstance(manifest_sha, str)):
+                continue
+            archive_dir = (run_dir / cli_review.EVIDENCE_DIRNAME / record_id)
+            if os.path.lexists(archive_dir):
+                # Present archives are validated (or flagged) normally; this
+                # recovery is only for a fully lost archive directory.
+                continue
+            state.rerun(state_doc, finding_id, stage)
+            tombstone = {
+                'finding_id': finding_id,
+                'stage': stage,
+                'record_id': record_id,
+                'record_sha256': record_sha,
+                'manifest_sha256': manifest_sha,
+                'reason': 'archive_missing',
+            }
+            entries = state_doc.get('lost_evidence')
+            if not isinstance(entries, list):
+                entries = []
+                state_doc['lost_evidence'] = entries
+            if tombstone not in entries:
+                entries.append(tombstone)
+            undo = cli_review._retract_verdict(
+                run_dir, finding_id, state_doc=state_doc, force=True)
+            if undo is not None:
+                undos.append(undo)
+            repairs.append({
+                'kind': 'evidence_lost',
+                'finding_id': finding_id,
+                'stage': stage,
+                'record_id': record_id,
+            })
+    return repairs
+
+
 def resume_run(project=None, output=None, run_id=None, *, cwd=None,
                environ=None):
     """Explicit, idempotent recovery under the workspace lock."""
@@ -1761,6 +1937,7 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
         run_dir = Path(context['run_dir'])
         old_state_bytes = state_path.read_bytes()
         old_state = copy.deepcopy(state_doc)
+        verdict_undos = []
         import_marker = cli_intake._transaction_path(run_dir)
         import_marker_before = None
         if os.path.lexists(import_marker):
@@ -1812,6 +1989,30 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
                         'from': 'RUNNING', 'to': 'INTERRUPTED',
                     })
                 changed = True
+            # A deleted current branch archive cannot be validated or reused.
+            # Reset exactly that branch (+ judge/report) and tombstone the
+            # superseded pin; the other branch stays intact.
+            lost = _recover_lost_branch_archives(
+                run_dir, state_doc, verdict_undos)
+            if lost:
+                repairs.extend(lost)
+                changed = True
+            # Refresh a stale bound baseline under this same workspace lock,
+            # before adopting orphan artifacts.  Old-baseline artifacts must
+            # never be re-stamped with the new baseline by adoption.
+            fp_mode, fp = _fingerprint_state(state_doc)
+            if fp_mode == 'bound':
+                refresh_result, refresh_undos = (
+                    cli_fingerprints.refresh_in_place(
+                        {**context, 'state': state_doc}, state_doc))
+                verdict_undos.extend(refresh_undos)
+                if refresh_result['changed']:
+                    changed = True
+                    repairs.append({
+                        'kind': 'baseline_refresh',
+                        'previous': refresh_result['previous'],
+                        'fingerprint': refresh_result['fingerprint'],
+                    })
             # Adopt validated orphan evidence archives only on pristine stages.
             adopted = cli_review.adopt_orphan_archives(run_dir, state_doc)
             if adopted:
@@ -1835,6 +2036,8 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
                 state.validate_state(state_doc)
                 state.save(state_path, state_doc)
         except BaseException:
+            for undo in reversed(verdict_undos):
+                cli_review._undo_retraction(undo)
             state_doc.clear()
             state_doc.update(old_state)
             try:
@@ -1849,6 +2052,10 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
                 except OSError:
                     pass
             raise
+        # The adopted state is durable now.  Only at this point may an
+        # import journal that recovery left in place be finalized/removed.
+        if os.path.lexists(import_marker):
+            cli_intake.finalize_import_transaction(run_dir, state_doc)
 
     validation = validate_run(
         project=context['project_root'], output=context['workspace_root'],

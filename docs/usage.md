@@ -626,19 +626,27 @@ projected column names in `cli_reports.PUBLIC_ROW_FIELDS`.
 rtc resume [--run ID]     # explicit recovery; deterministic and idempotent
 rtc validate [--run ID]   # strictly read-only integrity report (exit 3 on failure)
 rtc report [--run ID] [--include-description]
+rtc fingerprint [show] [--run ID]     # read-only stored vs current baseline
+rtc fingerprint bind --run ID         # bind a real git baseline to a pristine unbound run
+rtc fingerprint refresh [--run ID]    # refresh a bound baseline; invalidate known changes
 ```
 
-`status` remains read-only.  `resume` is the only recovery command: it runs
-under the workspace lock, converts `RUNNING` stages to `INTERRUPTED` through
+`status` remains read-only.  `resume` is the only general run-recovery
+command (the explicit `fingerprint refresh` only re-collects an already bound
+baseline): it runs under the workspace lock, converts `RUNNING` stages to
+`INTERRUPTED` through
 `state.recover`, repairs a journaled interrupted import, adopts validated
-orphan evidence/verdict artifacts on pristine stages, sweeps only safe/owned
-`.import-*` / `.evidence-*` staging directories and then reports:
+orphan evidence/verdict artifacts on pristine stages, sweeps only
+owner-marker-verified `.import-*` / `.evidence-*` staging directories (a
+foreign directory that merely looks like one is kept), refreshes a stale bound
+baseline before making adoption decisions, resets a branch whose current
+archive was lost, and then reports:
 
 - `recovered`: the stages changed `RUNNING` → `INTERRUPTED` (`finding_id`,
   `stage`, `from`, `to`);
 - `repairs`: stable records such as `import_adopt`, `import_rollback`,
-  `import_finalize`, `evidence_adopt`, `judge_adopt`,
-  `import_staging_cleanup`, `evidence_staging_cleanup`;
+  `import_finalize`, `evidence_adopt`, `judge_adopt`, `evidence_lost`,
+  `baseline_refresh`, `import_staging_cleanup`, `evidence_staging_cleanup`;
 - `pending`: actual outstanding work (`finding_id`, `stage`, `status`;
   `needs_rerun` when a COMPLETED/limitation stage failed validation and
   `needs_recovery` for a still-RUNNING stage seen directly);
@@ -651,6 +659,71 @@ A second `resume` is a no-op with an identical `pending` list.  State is only
 changed for genuine interruptions/stale invalidation (RUNNING recovery,
 journaled import repair, orphan adoption); it never fabricates a baseline
 fingerprint.
+
+**Import journal durability.** Adoption of a complete uncommitted import
+record leaves the `.import-transaction.json` marker in place.  The caller
+(import retry or `resume`) must durably save the adopted state first; only
+after re-reading that the saved state, import record and all pinned artifact
+digests agree is the marker removed.  A crash or injected failure at that
+state save leaves the marker and the pristine state on disk, so the next retry
+or `resume` adopts the same record idempotently and cleans the marker; a crash
+after the state save makes the next call observe the matching state and finish
+with `import_finalize`.
+
+**Bound baseline freshness and reuse.** For a bound run (`fingerprint_mode`
+`bound`) `validate` re-collects the current baseline from local git metadata
+only (no target execution) and reports `STATE_BASELINE_STALE` on
+`state.fingerprint` when it differs from the stored one; validation stays
+read-only.  `report` refuses to export a bound run with a stale baseline.
+`resume` refreshes the stale baseline under the workspace lock through the
+same core as `cli_fingerprints.refresh` (`refresh_in_place`):
+`state.invalidate` archives old evidence in history and resets only the
+stale stages, the old verdict body is moved to
+`findings/<id>/history/verdict-<sha256>.json`, and the old report is reported
+as stale until regenerated.  A known current baseline equal to the stored one
+is a no-op; unknown current inputs never invalidate and leave the state
+untouched.
+
+**Lost branch archive recovery.** If the current evidence archive directory
+for a completed/limitation branch is deleted, `validate` reports
+`EVIDENCE_ARCHIVE_MISSING` and `resume` resets only that branch plus its
+downstream `judge`/`report`, preserving the other branch's state record and
+archive (the lost pin is moved to that branch's `history`).  `resume` appends
+an explicit `state.lost_evidence` tombstone with the finding id, stage,
+record id and both state-pinned digests (`reason: archive_missing`).
+`validate` accepts exactly that superseded missing history pin and its two
+missing `record.json`/`manifest.json` refs; any other missing or mismatched
+history pin remains an error.  The stale verdict is retracted; the old report
+fails validation as stale and can be regenerated as truthful incomplete
+rows.  Archiving a new record id for the lost branch (with the usual new
+verdict and report) restores a fully valid run, while the historical
+tombstone remains accepted.  Historical pins that were intentionally retired
+by some other operator meaning are **not** covered: only an explicit
+`lost_evidence` tombstone written by recovery accepts a missing archive.
+
+**Baseline of orphan artifacts.** At archive time every manifest records
+`fingerprint_mode` (`unbound`/`bound`/`invalid`) and `fingerprint` (the full
+validated baseline mapping or `null`), and every final verdict records the
+same pair under `extensions`.  `evidence_adopt` and `judge_adopt` require
+exact equality with the current state baseline: unbound `null` matches only
+unbound `null`; a bound state requires the same complete baseline mapping the
+artifact was created under.  A mismatched orphan archive or verdict is neither
+adopted nor rewritten/re-stamped, nor deleted; the user can archive a new
+record id (or resolve a new verdict) under the current baseline.  Validation
+also reports `EVIDENCE_BASELINE_MISMATCH` for a pinned archive whose recorded
+baseline differs from the current bound baseline.
+
+**Unbound content-addressed trust model.** An unbound run (`state.fingerprint`
+is `null`) authenticates archived evidence by content-addressed record,
+manifest and blob digests plus state pins.  Such a review can be complete and
+valid, but it is **not source-freshness verified**: it does not prove the
+reviewed source is the current source, and it must not be described as fresh
+or safely reusable across source changes.  A bound baseline (`fingerprint
+bind`) is required for source-freshness verification, re-validation against
+current source, and reuse decisions across changes.  `validate` and `resume`
+disclose `fingerprint_mode` in `readiness`; `fingerprint show` reports
+`fingerprint_mode`, stored `fingerprint`, freshly collected `current`,
+`matches` and `stale` without writing anything.
 
 `validate` returns `{run_id, valid, checks, errors, counts, readiness}` and
 writes nothing (no caches in the run).  It checks the state schema/version and
@@ -712,21 +785,29 @@ caller attestation that the description is safe; it does not sanitize it.
 
 `cli_fingerprints` adds an *optional* baseline binder for git checkouts:
 `collect(context)` returns a complete `state.fingerprint` mapping or `None`;
-`bind(...)` writes it only into a pristine unbound run; `refresh(...)`
-re-collects, and when the baseline is known to differ calls
-`state.invalidate` (archiving old evidence in history and retracting the stale
-verdict body) and saves state.  The working-tree digest includes tracked
-changes and relevant untracked source files but excludes
-`.report-to-crash-verify/` and an explicit workspace root inside the
-checkout.  Without git, an unborn HEAD, an invalid import/environment record
-or any other unknown input, `collect` returns `None` and the run stays
-conservatively unbound.  The offline CLI never invents a revision or build
-configuration; the build-config digest is a canonical record for the CLI's
-explicitly empty build configuration.  An unbound run's generic
+`bind(...)` writes it only into a pristine unbound run; `show(...)` is
+read-only; `refresh(...)` re-collects, and when the baseline is known to
+differ calls `state.invalidate` (archiving old evidence in history and
+retracting the stale verdict body) and saves state.  The public lock-holding
+core shared with `resume` is `refresh_in_place(context, state_doc)`: it
+refreshes `state_doc` in memory and returns `(result, retraction_undos)`;
+the caller saves state durably and undoes moved verdict files on failure.
+The CLI exposes `fingerprint show`, `fingerprint bind` and
+`fingerprint refresh`.  The
+working-tree digest includes tracked changes and relevant untracked source
+files but excludes only the resolved workspace root inside the checkout:
+a source file under `src/.report-to-crash-verify/` is ordinary source and
+affects the digest, as is an explicit `--output` workspace root elsewhere.
+Without git, an unborn HEAD, an invalid import/environment record, an
+unreadable/too-large/unsupported changed file, or any other unknown input,
+`collect` returns `None` and the run stays conservatively unbound; `refresh`
+refuses to invalidate on unknown input.  The offline CLI never invents a
+revision or build configuration; the build-config digest is a canonical record
+for the CLI's explicitly empty build configuration.  An unbound run's generic
 `state.stage_is_current` / `branch_resolved` / `stage_is_reusable` stay false
 even for valid archives; `cli_reports.cli_readiness(state_doc, run_dir)`
 performs the verified CLI-specific readiness instead, and `validate` reports
-`fingerprint_mode` as `unbound`.
+`fingerprint_mode` (`unbound`, `bound` or `invalid`) in its readiness.
 
 
 ## 9. Limits and non-goals

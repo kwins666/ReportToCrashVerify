@@ -152,7 +152,9 @@ bytes (``state._serialize``).  Manifest version 1 is::
      "record_sha256": "<hex>", "record_size": <int>,
      "refs": [{"ref": "relative/input/path", "sha256": "<hex>",
                "size": <int>,
-               "blob_ref": "evidence/<id>/blobs/<hex>"}, ...]}
+               "blob_ref": "evidence/<id>/blobs/<hex>"}, ...],
+     "fingerprint_mode": "bound|unbound|invalid",
+     "fingerprint": <complete baseline mapping or null>}
 
 The manifest refs are sorted by the original ref.  State evidence for a
 completed static/dynamic branch lists both ``record.json`` and
@@ -161,6 +163,17 @@ completed static/dynamic branch lists both ``record.json`` and
 versioned metadata.  A limitation record stores the same metadata on its
 unavailable branch, sets that branch's status to the limitation status and
 puts the limitation reason in the stage ``error``.
+
+``fingerprint_mode``/``fingerprint`` persist the baseline the archive was
+created under (``unbound`` with null, or ``bound`` with the complete validated
+state fingerprint).  Orphan adoption requires exact equality with the current
+state baseline: unbound null matches only unbound null, and a bound baseline
+must equal the archive's recorded mapping.  A mismatch refuses adoption
+without deleting or rewriting the archive; archive a new record id under the
+current baseline.  Final verdict documents carry the same baseline pair under
+``extensions`` so an orphan judge verdict is only adopted at the baseline it
+was computed under.  Legacy archives without the baseline fields still
+validate structurally but are never adopted.
 
 Trust binding
 -------------
@@ -196,8 +209,14 @@ invoking host's declaration; the CLI cannot verify the host's context
 boundary and must not present that declaration as a tested property.
 
 The initialized CLI run has no source/build/environment baseline fingerprint.
-The CLI never fabricates one.  In that case state uses a stage fingerprint
-derived from the archive content through
+The CLI never fabricates one.  This is the documented content-addressed trust
+model: archive digests and state pins authenticate evidence content, so an
+unbound review can reach a complete verdict and report, but they do NOT prove
+that the reviewed source is the current source.  Only a run with an explicitly
+bound baseline (``fingerprint bind``) supports source-freshness verification
+and reuse across source changes; a bound run re-collects that baseline and
+invalidates stale stages when it changes.  In an unbound run state uses a
+stage fingerprint derived from the archive content through
 ``state.checkpoint(..., allow_unbound_fingerprint=True)``; local version and
 evidence/fingerprint equality still hold, while ``state.stage_is_current``
 is deliberately false so Task 5 never treats an unknown baseline as
@@ -227,6 +246,11 @@ normal exception (including an injected state.save failure) still rolls
 back the archive this call installed; a failed adoption never deletes the
 pre-existing archive.  Review archives have no state commit and are simply
 idempotent on retry.
+
+Staging directories carry an exact owner marker.  Cleanup removes only
+``.evidence-*`` directories with that marker; a foreign directory that merely
+uses the prefix (even with allowed archive file names) is preserved.  Import
+staging uses the same owner-marker rule in ``cli_intake``.
 
 When a branch checkpoint resets judge (new evidence, replacement record or
 limitation), the previous ``findings/<id>/verdict.json`` body is moved
@@ -292,6 +316,9 @@ ARCHIVE_VERSION = 1
 EVIDENCE_DIRNAME = 'evidence'
 RECORD_FILENAME = 'record.json'
 MANIFEST_FILENAME = 'manifest.json'
+EVIDENCE_STAGING_OWNER_FILENAME = '.rtc-staging-owner.json'
+EVIDENCE_STAGING_OWNER_VERSION = 1
+EVIDENCE_STAGING_PURPOSE = 'report-to-crash-verify/evidence-staging'
 
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_ARTIFACT_BYTES = 1024 * 1024
@@ -305,9 +332,12 @@ FINGERPRINT_RE = re.compile(r'sha256:[0-9a-f]{64}\Z')
 _SCHEME_RE = re.compile(r'[A-Za-z][A-Za-z0-9+.-]*:')
 _REVIEW_REASON_SET = frozenset(REVIEW_REASONS)
 _BRANCH_KINDS = frozenset({'static', 'dynamic'})
-_MANIFEST_KEYS = frozenset({
+_LEGACY_MANIFEST_KEYS = frozenset({
     'version', 'record_id', 'finding_id', 'kind', 'record_version',
     'record_ref', 'record_sha256', 'record_size', 'refs',
+})
+_MANIFEST_KEYS = frozenset(set(_LEGACY_MANIFEST_KEYS) | {
+    'fingerprint_mode', 'fingerprint',
 })
 _MANIFEST_REF_KEYS = frozenset({'ref', 'sha256', 'size', 'blob_ref'})
 
@@ -326,6 +356,43 @@ def _missing(message):
 
 def _sha256_hex(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _state_baseline_snapshot(state_doc):
+    """Return the archive/verdict baseline pair for one state mapping.
+
+    ``fingerprint_mode`` is ``bound`` with the complete validated fingerprint
+    mapping, ``unbound`` with ``None`` or ``invalid`` with ``None``.  The
+    snapshot is recorded in archive manifests and final verdict extensions so
+    an orphan adoption can require exact equality with the current state.
+    """
+    value = state_doc.get('fingerprint') if isinstance(
+        state_doc, Mapping) else None
+    if value is None:
+        return {'fingerprint_mode': 'unbound', 'fingerprint': None}
+    try:
+        valid = state.validate_fingerprint(value)
+    except (ValueError, TypeError, KeyError):
+        return {'fingerprint_mode': 'invalid', 'fingerprint': None}
+    return {'fingerprint_mode': 'bound',
+            'fingerprint': copy.deepcopy(valid)}
+
+
+def _archive_baseline_matches(state_doc, archive):
+    """Whether an archive's recorded baseline equals the current state one.
+
+    Legacy archives without a recorded baseline never match.  Unbound (None)
+    matches only unbound; a bound state requires the exact same complete
+    fingerprint mapping the archive was created under.
+    """
+    manifest = archive.get('manifest') if isinstance(archive, Mapping) else None
+    if not isinstance(manifest, Mapping):
+        return False
+    if 'fingerprint_mode' not in manifest or 'fingerprint' not in manifest:
+        return False
+    current = _state_baseline_snapshot(state_doc)
+    return (manifest.get('fingerprint_mode') == current['fingerprint_mode']
+            and manifest.get('fingerprint') == current['fingerprint'])
 
 
 def _is_hex_digest(value):
@@ -615,7 +682,8 @@ def _record_paths(record_id):
     return record_ref, manifest_ref
 
 
-def _build_manifest(record_id, kind, record, record_bytes, artifacts):
+def _build_manifest(record_id, kind, record, record_bytes, artifacts,
+                    baseline):
     record_ref, _manifest_ref = _record_paths(record_id)
     refs = []
     for ref, data in artifacts:
@@ -637,6 +705,8 @@ def _build_manifest(record_id, kind, record, record_bytes, artifacts):
         'record_sha256': _sha256_hex(record_bytes),
         'record_size': len(record_bytes),
         'refs': refs,
+        'fingerprint_mode': baseline['fingerprint_mode'],
+        'fingerprint': copy.deepcopy(baseline['fingerprint']),
     }
     try:
         manifest_bytes = _serialize_bytes(manifest)
@@ -778,8 +848,24 @@ def _inspect_archive(run_dir, record_id):
 
 def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
                       manifest, manifest_bytes):
-    if set(manifest) != _MANIFEST_KEYS:
+    keys = set(manifest)
+    if keys not in (_LEGACY_MANIFEST_KEYS, _MANIFEST_KEYS):
         return False
+    if keys == _MANIFEST_KEYS:
+        mode = manifest.get('fingerprint_mode')
+        stored = manifest.get('fingerprint')
+        if mode == 'bound':
+            if not isinstance(stored, Mapping):
+                return False
+            try:
+                state.validate_fingerprint(stored)
+            except (ValueError, TypeError, KeyError):
+                return False
+        elif mode in ('unbound', 'invalid'):
+            if stored is not None:
+                return False
+        else:
+            return False
     if (type(manifest.get('version')) is not int
             or manifest['version'] != ARCHIVE_VERSION):
         return False
@@ -988,13 +1074,39 @@ def _ensure_evidence_root(run_dir):
     return root, False
 
 
-def _cleanup_stale_staging(run_dir):
-    """Best-effort removal of abandoned ``.evidence-*`` staging dirs.
+def _write_evidence_staging_owner(staging):
+    owner = {'version': EVIDENCE_STAGING_OWNER_VERSION,
+             'purpose': EVIDENCE_STAGING_PURPOSE}
+    try:
+        _write_new_file(
+            Path(staging) / EVIDENCE_STAGING_OWNER_FILENAME,
+            _serialize_bytes(owner))
+    except OSError:
+        pass
 
-    These directories are created by :func:`archive_evidence` under the
-    workspace lock and contain only staged copies of already-validated input.
-    Only names with our exact temporary prefix and real directories (never
-    symlinks) are removed; any error leaves them for a later retry.
+
+def _evidence_staging_owner_valid(path):
+    owner = Path(path) / EVIDENCE_STAGING_OWNER_FILENAME
+    try:
+        info = os.lstat(owner)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        value = state.load(owner)
+    except (ValueError, OSError, UnicodeError):
+        return False
+    return value == {'version': EVIDENCE_STAGING_OWNER_VERSION,
+                     'purpose': EVIDENCE_STAGING_PURPOSE}
+
+
+def _cleanup_stale_staging(run_dir):
+    """Best-effort removal of *owned* abandoned ``.evidence-*`` staging dirs.
+
+    Only a real directory with our exact temporary prefix AND our exact
+    staging-owner record is removed.  A foreign directory that merely uses
+    the prefix (even with an allowed-looking archive layout) is preserved.
     """
     try:
         entries = list(os.scandir(run_dir))
@@ -1005,6 +1117,8 @@ def _cleanup_stale_staging(run_dir):
             continue
         try:
             if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            if not _evidence_staging_owner_valid(Path(entry.path)):
                 continue
             shutil.rmtree(entry.path, ignore_errors=True)
         except OSError:
@@ -1393,7 +1507,8 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
         except (TypeError, ValueError, UnicodeError, RecursionError):
             _bad('evidence record cannot be serialized')
         manifest, manifest_bytes = _build_manifest(
-            record_id, kind, record, record_bytes, artifacts)
+            record_id, kind, record, record_bytes, artifacts,
+            _state_baseline_snapshot(state_doc))
         archive = (
             Path(run_dir) / EVIDENCE_DIRNAME / record_id)
         exists = os.path.lexists(archive)
@@ -1502,6 +1617,7 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
         try:
             staging = Path(tempfile.mkdtemp(
                 prefix='.evidence-', dir=str(run_dir)))
+            _write_evidence_staging_owner(staging)
             _write_new_file(staging / RECORD_FILENAME, record_bytes)
             _write_new_file(staging / MANIFEST_FILENAME, manifest_bytes)
             blobs = staging / 'blobs'
@@ -1516,6 +1632,12 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
             final_archive = evidence_root / record_id
             if os.path.lexists(final_archive):
                 _conflict('evidence archive appeared during validation')
+            # The ownership marker belongs to the staging lifetime only; the
+            # final content-addressed archive keeps its documented layout.
+            try:
+                (staging / EVIDENCE_STAGING_OWNER_FILENAME).unlink()
+            except FileNotFoundError:
+                pass
             os.replace(staging, final_archive)
             staging = None
             installed = True
@@ -1825,7 +1947,9 @@ def _final_data(run_id, finding_id, doc, *, changed, idempotent,
 
 
 def _build_final_document(finding, finding_id, branches, result,
-                          reason_set, reviews, review_records):
+                          reason_set, reviews, review_records, baseline=None):
+    if baseline is None:
+        baseline = {'fingerprint_mode': 'unbound', 'fingerprint': None}
     statuses, limitations = _branch_status(branches)
     static_branch = branches['static']
     dynamic_branch = branches['dynamic']
@@ -1864,6 +1988,8 @@ def _build_final_document(finding, finding_id, branches, result,
             },
             'review_record_ids': [
                 archive['id'] for archive in review_records],
+            'fingerprint_mode': baseline['fingerprint_mode'],
+            'fingerprint': copy.deepcopy(baseline['fingerprint']),
         },
     }
     if 'static' in limitations:
@@ -2081,7 +2207,8 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
 
         doc = _build_final_document(
             finding, finding_id, branches, result, inputs['reason_set'],
-            reviews, review_records)
+            reviews, review_records,
+            baseline=_state_baseline_snapshot(state_doc))
         try:
             intake.validate_verdict(doc)
         except (ValidationError, ValueError, TypeError, KeyError):
@@ -2139,6 +2266,11 @@ def adopt_orphan_archives(run_dir, state_doc):
             continue
         if not _can_adopt_existing_archive(
                 state_doc, finding_id, stage, record_id):
+            continue
+        # An archive is only adoptable under the exact baseline it was
+        # created with.  Refusing leaves the archive untouched; the caller
+        # can archive a new record id under the current baseline.
+        if not _archive_baseline_matches(state_doc, archive):
             continue
         try:
             _update_branch_state(

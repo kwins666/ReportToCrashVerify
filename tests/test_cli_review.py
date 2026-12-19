@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from cli_support import SCRIPTS, call, call_script, invoke, reply_from
+import cli_review
 import state
 from intake import validate_document, validate_verdict
 from observations import record_observation
@@ -399,6 +400,11 @@ class EvidenceArchiveTests(ReviewCliTestCase):
         stale = run_dir / '.evidence-stale'
         stale.mkdir()
         (stale / 'partial').write_text('partial staging\n', encoding='utf-8')
+        (stale / cli_review.EVIDENCE_STAGING_OWNER_FILENAME).write_text(
+            json.dumps({
+                'version': cli_review.EVIDENCE_STAGING_OWNER_VERSION,
+                'purpose': cli_review.EVIDENCE_STAGING_PURPOSE}),
+            encoding='utf-8')
         outside = self.root / 'outside-staging-target'
         outside.mkdir()
         link = run_dir / '.evidence-link'
@@ -407,6 +413,17 @@ class EvidenceArchiveTests(ReviewCliTestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(link.is_symlink())
         self.assertTrue(outside.is_dir())
+
+    def test_foreign_allowed_layout_evidence_staging_without_owner_is_preserved(self):
+        run_dir = self.init_with_finding()
+        foreign = run_dir / '.evidence-foreign'
+        foreign.mkdir()
+        (foreign / 'record.json').write_text('{}\n', encoding='utf-8')
+        (foreign / 'manifest.json').write_text('{}\n', encoding='utf-8')
+        (foreign / 'blobs').mkdir()
+        self.archive_static()
+        self.assertTrue(foreign.is_dir())
+        self.assertTrue((foreign / 'record.json').is_file())
 
     def test_static_schema_record_without_optional_kind_is_inferred(self):
         run_dir = self.init_with_finding()

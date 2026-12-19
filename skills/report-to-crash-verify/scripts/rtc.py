@@ -289,6 +289,20 @@ def _report_handler(args):
     return response(data, run_id=data.get('run_id'))
 
 
+def _fingerprint_handler(args):
+    from cli_fingerprints import bind, refresh, show
+
+    options = dict(project=args.project, output=args.output,
+                   run_id=args.run)
+    if args.action == 'bind':
+        data = bind(**options)
+    elif args.action == 'refresh':
+        data = refresh(**options)
+    else:
+        data = show(**options)
+    return response(data, run_id=data.get('run_id'))
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -452,6 +466,24 @@ def build_parser() -> RtcArgumentParser:
         action='store_true',
         help='include the finding description (caller attests it is safe)')
     report_parser.set_defaults(handler=_report_handler)
+
+    fingerprint_parser = commands.add_parser(
+        'fingerprint',
+        help='show, bind or refresh an optional real source baseline',
+        description=(
+            'show is read-only and reports the stored baseline, the freshly '
+            'collected current one and whether they match. bind writes a '
+            'collected baseline into a pristine unbound git-checkout run; '
+            'refresh re-collects and, when the baseline is known to differ, '
+            'invalidates stale stages and retracts a stale verdict. Unknown '
+            'current inputs never invalidate or bind. Only local git '
+            'metadata/diff content is inspected; no target is executed.'))
+    add_common_arguments(fingerprint_parser)
+    fingerprint_parser.add_argument(
+        'action', metavar='ACTION', nargs='?', default='show',
+        choices=('show', 'bind', 'refresh'),
+        help='show (default), bind or refresh the run baseline')
+    fingerprint_parser.set_defaults(handler=_fingerprint_handler)
     return parser
 
 

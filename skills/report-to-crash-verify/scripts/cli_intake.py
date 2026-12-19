@@ -995,12 +995,53 @@ def _state_matches_import(state_doc, record):
             == {entry['id'] for entry in record['findings']})
 
 
+def finalize_import_transaction(run_dir, state_doc):
+    """Remove an import journal only after its adopted state is durable.
+
+    The caller must save ``state_doc`` first.  This helper re-validates from
+    disk that the saved state, import record and every pinned artifact agree
+    with the journal and removes the journal only then.  A missing journal or
+    a state that has not adopted the record yet returns ``False`` and leaves
+    the journal in place for a later retry/resume.
+    """
+    run_dir = Path(run_dir)
+    marker = _load_import_transaction(run_dir, state_doc.get('run_id'))
+    if marker is None:
+        return False
+    try:
+        saved = run_store.read_managed_json(run_dir / 'state.json')
+    except (CommandError, OSError, ValueError, TypeError, KeyError):
+        return False
+    if not isinstance(saved, Mapping) or saved != state_doc:
+        return False
+    try:
+        state.validate_state(saved)
+    except (ValueError, TypeError, KeyError):
+        return False
+    if not saved.get('findings'):
+        return False
+    try:
+        record = load_import_record(run_dir)
+    except (CommandError, ValueError, TypeError):
+        return False
+    if record is None:
+        return False
+    if (not _state_matches_import(saved, record)
+            or record['import_digest'] != marker['import_digest']
+            or check_import_artifacts(run_dir, record)):
+        return False
+    _remove_transaction(run_dir)
+    return True
+
+
 def recover_import_transaction(run_dir, state_doc):
     """Repair an interrupted CLI import, mutating ``state_doc`` in memory.
 
     Returns ``{'status', 'changed', 'removed', 'adopted'}`` where status is
     ``none``, ``finalize``, ``rollback`` or ``adopt``.  The caller must save
-    ``state_doc`` when ``changed`` is true.  Recovery is conservative: only
+    ``state_doc`` when ``changed`` is true and only THEN call
+    :func:`finalize_import_transaction` to remove the journal (``adopt``
+    deliberately leaves the journal in place).  Recovery is conservative: only
     marker-listed artifact paths whose bytes exactly match the marker are
     touched, marker-listed directories are removed only when empty, and any
     unknown/tampered state is left untouched with a state-conflict error.
@@ -1024,10 +1065,7 @@ def recover_import_transaction(run_dir, state_doc):
             record = None
 
     if has_findings:
-        if (record is not None and _state_matches_import(state_doc, record)
-                and not check_import_artifacts(run_dir, record)
-                and record['import_digest'] == marker['import_digest']):
-            _remove_transaction(run_dir)
+        if finalize_import_transaction(run_dir, state_doc):
             return {'status': 'finalize', 'changed': False, 'removed': [],
                     'adopted': []}
         _conflict('the interrupted import cannot be repaired safely')
@@ -1054,7 +1092,8 @@ def recover_import_transaction(run_dir, state_doc):
             state.validate_state(state_doc)
         except (ValueError, TypeError, KeyError):
             _conflict('the interrupted import state is invalid')
-        _remove_transaction(run_dir)
+        # The journal stays in place until the caller has durably saved the
+        # adopted state; only finalize_import_transaction may remove it.
         return {'status': 'adopt', 'changed': True, 'removed': [],
                 'adopted': [entry['id'] for entry in record['findings']]}
 
@@ -1082,50 +1121,13 @@ def _staging_owner_valid(path):
                           'purpose': _STAGING_PURPOSE})
 
 
-def _staging_layout_safe(path):
-    """Whether a marker-less ``.import-*`` directory contains only our layout."""
-    allowed_files = set(_REPORT_REFS.values()) | {
-        MAPPING_REF, IMPORT_RESULT_REF, IMPORT_RECORD_REF,
-        STAGING_OWNER_FILENAME}
-    allowed_dirs = {'input', 'findings'}
-    try:
-        for current, directories, files in os.walk(path, followlinks=False):
-            current_path = Path(current)
-            for name in directories:
-                candidate = current_path / name
-                info = os.lstat(candidate)
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                    return False
-                relative = candidate.relative_to(path).as_posix()
-                if (relative not in allowed_dirs
-                        and re.fullmatch(r'findings/FIND-[0-9]+', relative)
-                        is None):
-                    return False
-            for name in files:
-                candidate = current_path / name
-                info = os.lstat(candidate)
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-                    return False
-                relative = candidate.relative_to(path).as_posix()
-                if relative in allowed_files:
-                    continue
-                if _FINDING_ARTIFACT_RE.fullmatch(relative):
-                    continue
-                if name.startswith('.') and name.endswith('.tmp'):
-                    continue
-                return False
-    except OSError:
-        return False
-    return True
-
-
 def cleanup_import_staging(run_dir):
     """Remove only safe/owned abandoned ``.import-*`` staging directories.
 
-    A directory is owned when it carries our exact staging-owner record, or
-    when every entry inside follows the import staging layout and is a real
-    file/directory (never a symlink).  Unknown directories with other names or
-    foreign contents are left untouched.  Returns removed directory names.
+    A directory is owned only when it carries our exact staging-owner record.
+    A directory with our name prefix and even an allowed-looking import
+    layout but without that marker is foreign and is left untouched.  Returns
+    removed directory names.
     """
     removed = []
     try:
@@ -1138,9 +1140,7 @@ def cleanup_import_staging(run_dir):
         try:
             if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                 continue
-            owned = (_staging_owner_valid(Path(entry.path))
-                     or _staging_layout_safe(Path(entry.path)))
-            if not owned:
+            if not _staging_owner_valid(Path(entry.path)):
                 continue
             shutil.rmtree(entry.path, ignore_errors=True)
             removed.append(entry.name)
@@ -1499,28 +1499,16 @@ def import_report(project=None, output=None, run_id=None, *, report_format,
         # transaction before deciding whether an identical import exists.
         cleanup_import_staging(context['run_dir'])
         marker_path = _transaction_path(context['run_dir'])
-        marker_before = None
         if os.path.lexists(marker_path):
-            try:
-                marker_before = marker_path.read_bytes()
-            except OSError:
-                marker_before = None
             recovery = recover_import_transaction(
                 context['run_dir'], context['state'])
             if recovery['changed']:
-                try:
-                    state.save(context['state_path'], context['state'])
-                except BaseException:
-                    # Adoption removes the journal before the caller saves
-                    # state.  If that save fails, put the journal back so a
-                    # retry can adopt the same complete record again.
-                    if marker_before is not None and not os.path.lexists(
-                            marker_path):
-                        try:
-                            marker_path.write_bytes(marker_before)
-                        except OSError:
-                            pass
-                    raise
+                # Adoption leaves the journal in place.  Save the adopted
+                # state durably first; only then may the journal be removed.
+                state.validate_state(context['state'])
+                state.save(context['state_path'], context['state'])
+                finalize_import_transaction(
+                    context['run_dir'], context['state'])
         existing = load_import_record(context['run_dir'])
         if existing is not None:
             _verify_reimport(

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -10,7 +11,9 @@ from pathlib import Path
 
 from cli_support import SCRIPTS, call, call_script, invoke, reply_from
 import cli_fingerprints
+import cli_intake
 import cli_reports
+import cli_review
 import run_store
 import state
 from observations import record_observation
@@ -290,6 +293,18 @@ class ResumeCliTestCase(unittest.TestCase):
         process = invoke(self.project, *args, script=script, env=self.env)
         self.assertEqual(process.returncode, 9, (process.stdout, process.stderr))
         return process
+
+    def raise_on_state_save(self, *, name='raise-state.py'):
+        """Fail (without killing the process) on every state.json save."""
+        lines = [
+            '_real_save = state.save',
+            'def _dying_save(path, value):',
+            "    if str(path).replace('\\\\', '/').endswith('/state.json'):",
+            "        raise OSError('injected state save failure')",
+            '    return _real_save(path, value)',
+            'state.save = _dying_save',
+        ]
+        return self._script(name, lines)
 
 
 class ResumeReadinessTests(ResumeCliTestCase):
@@ -1228,6 +1243,96 @@ class ImportRecoveryTests(ResumeCliTestCase):
         self.assertFalse((self.run_dir / '.import-transaction.json').exists())
         self.assertTrue(self.call('validate')['data']['valid'])
 
+    def interrupted_at_import_record(self):
+        """Commit the import artifacts and journal but not the state save."""
+        self.prepare_import()
+        script = self.die_on_state_save(name='import-interrupted.py')
+        self.crash_invoke(script, *self.import_args())
+        self.assertTrue((self.run_dir / 'import.json').exists())
+        self.assertTrue((self.run_dir / '.import-transaction.json').exists())
+        self.assertEqual(self.read_state()['findings'], {})
+
+    def test_import_retry_adoption_crash_before_state_save_keeps_marker(self):
+        self.interrupted_at_import_record()
+        script = self.die_on_state_save(name='import-adopt-before-save.py')
+        self.crash_invoke(script, *self.import_args())
+        self.assertTrue((self.run_dir / '.import-transaction.json').exists())
+        self.assertEqual(self.read_state()['findings'], {})
+        self.finish_import()
+        self.assertFalse((self.run_dir / '.import-transaction.json').exists())
+        self.assertEqual(list(self.read_state()['findings']), ['FIND-001'])
+
+    def test_import_retry_adoption_save_failure_keeps_journal_for_retry(self):
+        self.interrupted_at_import_record()
+        script = self.raise_on_state_save(name='import-adopt-raise.py')
+        process = invoke(self.project, *self.import_args(), script=script,
+                         env=self.env)
+        self.assertEqual(process.returncode, 4, (process.stdout, process.stderr))
+        self.assertTrue((self.run_dir / '.import-transaction.json').exists())
+        self.assertEqual(self.read_state()['findings'], {})
+        self.finish_import()
+        self.assertFalse((self.run_dir / '.import-transaction.json').exists())
+
+    def test_import_retry_finalizes_marker_after_adoption_state_save_crash(self):
+        self.interrupted_at_import_record()
+        script = self.die_on_state_save(after=True,
+                                        name='import-adopt-after-save.py')
+        self.crash_invoke(script, *self.import_args())
+        self.assertEqual(list(self.read_state()['findings']), ['FIND-001'])
+        self.assertTrue((self.run_dir / '.import-transaction.json').exists())
+        self.finish_import()
+        self.assertFalse((self.run_dir / '.import-transaction.json').exists())
+        self.assertEqual(list(self.read_state()['findings']), ['FIND-001'])
+
+    def test_resume_adoption_crash_before_state_save_keeps_marker(self):
+        self.interrupted_at_import_record()
+        script = self.die_on_state_save(name='resume-adopt-before-save.py')
+        self.crash_invoke(script, 'resume')
+        self.assertTrue((self.run_dir / '.import-transaction.json').exists())
+        self.assertEqual(self.read_state()['findings'], {})
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertIn('import_adopt',
+                      [item['kind'] for item in resumed['data']['repairs']])
+        self.assertEqual(list(self.read_state()['findings']), ['FIND-001'])
+        self.assertFalse((self.run_dir / '.import-transaction.json').exists())
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_resume_adoption_crash_after_state_save_finalizes_on_retry(self):
+        self.interrupted_at_import_record()
+        script = self.die_on_state_save(after=True,
+                                        name='resume-adopt-after-save.py')
+        self.crash_invoke(script, 'resume')
+        self.assertEqual(list(self.read_state()['findings']), ['FIND-001'])
+        self.assertTrue((self.run_dir / '.import-transaction.json').exists())
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertIn('import_finalize',
+                      [item['kind'] for item in resumed['data']['repairs']])
+        self.assertFalse((self.run_dir / '.import-transaction.json').exists())
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_finalize_import_transaction_requires_state_durable_on_disk(self):
+        self.interrupted_at_import_record()
+        run_dir = self.run_dir
+        doc = self.read_state()
+        recovery = cli_intake.recover_import_transaction(run_dir, doc)
+        self.assertEqual(recovery['status'], 'adopt')
+        self.assertTrue(recovery['changed'])
+        marker = run_dir / '.import-transaction.json'
+        # Adoption is only in memory here: the saved state is still pristine,
+        # so the journal must stay and validate must not accept a finalize.
+        self.assertTrue(marker.is_file())
+        self.assertFalse(
+            cli_intake.finalize_import_transaction(run_dir, doc))
+        self.assertTrue(marker.is_file())
+        self.assertEqual(self.read_state()['findings'], {})
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertEqual(list(self.read_state()['findings']), ['FIND-001'])
+        self.assertFalse(marker.exists())
+        self.assertTrue(self.call('validate')['data']['valid'])
+
 
 class ArchiveRecoveryTests(ResumeCliTestCase):
     def test_resume_adopts_validated_archive_renamed_before_state_save(self):
@@ -1267,6 +1372,7 @@ class ArchiveRecoveryTests(ResumeCliTestCase):
         stale = run_dir / '.evidence-stale'
         stale.mkdir()
         (stale / 'partial').write_text('partial\n', encoding='utf-8')
+        self.write_evidence_owner(stale)
         outside = self.root / 'outside-dir'
         outside.mkdir()
         (outside / 'keep.txt').write_text('keep\n', encoding='utf-8')
@@ -1279,6 +1385,119 @@ class ArchiveRecoveryTests(ResumeCliTestCase):
         self.assertFalse(stale.exists())
         self.assertTrue(link.is_symlink())
         self.assertEqual((outside / 'keep.txt').read_text('utf-8'), 'keep\n')
+
+    @staticmethod
+    def write_evidence_owner(path):
+        (Path(path) / cli_review.EVIDENCE_STAGING_OWNER_FILENAME).write_text(
+            json.dumps({'version': cli_review.EVIDENCE_STAGING_OWNER_VERSION,
+                        'purpose': cli_review.EVIDENCE_STAGING_PURPOSE}),
+            encoding='utf-8')
+        return path
+
+    def test_resume_preserves_foreign_allowed_layout_staging_without_owner(self):
+        run_dir = self.init_with_finding()
+        foreign_import = run_dir / '.import-foreign'
+        foreign_import.mkdir()
+        (foreign_import / 'import.json').write_text('{}\n', encoding='utf-8')
+        (foreign_import / 'input').mkdir()
+        (foreign_import / 'input/report.json').write_text('{}')
+        foreign_evidence = run_dir / '.evidence-foreign'
+        foreign_evidence.mkdir()
+        (foreign_evidence / 'record.json').write_bytes(b'{}')
+        (foreign_evidence / 'manifest.json').write_bytes(b'{}')
+        (foreign_evidence / 'blobs').mkdir()
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertTrue(foreign_import.is_dir())
+        self.assertTrue((foreign_import / 'input/report.json').is_file())
+        self.assertTrue(foreign_evidence.is_dir())
+        self.assertTrue((foreign_evidence / 'record.json').is_file())
+        self.assertEqual(
+            [item for item in resumed['data']['repairs']
+             if item['kind'] in ('import_staging_cleanup',
+                                 'evidence_staging_cleanup')], [])
+
+    def _lost_branch(self, lost):
+        run_dir = self.init_with_finding()
+        self.archive_static()
+        self.archive_dynamic()
+        self.assertEqual(self.call('verdict', 'FIND-001')['data']['status'],
+                         'FINAL')
+        self.assertTrue(self.call('report')['data']['complete'])
+        self.assertTrue(self.call('validate')['data']['valid'])
+        before = self.read_state()
+        other = 'dynamic' if lost == 'static' else 'static'
+        other_before = before['findings']['FIND-001']['stages'][other]
+        other_id = 'DYNAMIC-001' if other == 'dynamic' else 'STATIC-001'
+        record_id = 'STATIC-001' if lost == 'static' else 'DYNAMIC-001'
+        shutil.rmtree(run_dir / 'evidence' / record_id)
+        missing = self.call('validate', code=3)
+        self.assertIn('EVIDENCE_ARCHIVE_MISSING',
+                      {item['code'] for item in missing['data']['errors']})
+
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        repairs = [item for item in resumed['data']['repairs']
+                   if item['kind'] == 'evidence_lost']
+        self.assertEqual(len(repairs), 1)
+        self.assertEqual(repairs[0]['record_id'], record_id)
+        self.assertEqual(repairs[0]['stage'], lost)
+        saved = self.read_state()
+        stages = saved['findings']['FIND-001']['stages']
+        self.assertEqual(stages[lost]['status'], 'PENDING')
+        self.assertEqual(stages['judge']['status'], 'PENDING')
+        self.assertEqual(stages['report']['status'], 'PENDING')
+        # The unaffected branch is preserved byte-for-byte in state and its
+        # archive remains in place.
+        self.assertEqual(stages[other], other_before)
+        self.assertEqual(stages[other]['status'], 'COMPLETED')
+        self.assertEqual(stages[other]['evidence']['record_id'], other_id)
+        self.assertTrue(
+            (run_dir / 'evidence' / other_id / 'record.json').is_file())
+        lost_before = before['findings']['FIND-001']['stages'][lost]['evidence']
+        self.assertEqual(saved['lost_evidence'], [{
+            'finding_id': 'FIND-001',
+            'stage': lost,
+            'record_id': record_id,
+            'record_sha256': lost_before['record_sha256'],
+            'manifest_sha256': lost_before['manifest_sha256'],
+            'reason': 'archive_missing',
+        }])
+        self.assertFalse(
+            (run_dir / 'findings/FIND-001/verdict.json').exists())
+        # Only the now-stale report remains invalid; it can be rebuilt as
+        # truthful incomplete output.
+        after = self.call('validate', code=3)
+        self.assertTrue(
+            all(item['check'].startswith('report.')
+                for item in after['data']['errors']),
+            after['data']['errors'])
+        self.assertIn('REPORT_STALE',
+                      {item['code'] for item in after['data']['errors']})
+        rebuilt = self.call('report')
+        self.assertFalse(rebuilt['data']['complete'])
+        self.assertEqual(rebuilt['data']['incomplete'], 1)
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+        # A new record id for the lost branch restores the complete run; the
+        # old tombstone keeps validating the intentionally retired history.
+        if lost == 'static':
+            self.archive_static(record_id='STATIC-002')
+        else:
+            self.archive_dynamic(record_id='DYNAMIC-002')
+        self.assertEqual(self.call('verdict', 'FIND-001')['data']['status'],
+                         'FINAL')
+        self.assertTrue(self.call('report')['data']['complete'])
+        self.assertTrue(self.call('validate')['data']['valid'])
+        self.assertEqual(
+            self.read_state()['findings']['FIND-001']['stages'][other]
+            ['evidence']['record_id'], other_id)
+
+    def test_resume_resets_only_branch_with_deleted_static_archive(self):
+        self._lost_branch('static')
+
+    def test_resume_resets_only_branch_with_deleted_dynamic_archive(self):
+        self._lost_branch('dynamic')
 
     def test_resume_does_not_replace_current_archive_with_older_valid_one(self):
         run_dir = self.init_with_finding()
@@ -1328,7 +1547,7 @@ class FingerprintTests(ResumeCliTestCase):
         if shutil.which('git') is None:
             self.skipTest('git is not available')
         (self.project / '.gitignore').write_text(
-            '.report-to-crash-verify/\n', encoding='utf-8')
+            '/.report-to-crash-verify/\n', encoding='utf-8')
         (self.project / 'src').mkdir(exist_ok=True)
         (self.project / 'src/example.c').write_text(
             'int synthetic_source_v1;\n', encoding='utf-8')
@@ -1338,6 +1557,10 @@ class FingerprintTests(ResumeCliTestCase):
         self.git('add', '-A')
         self.git('commit', '-qm', 'initial source')
         return self.git('rev-parse', 'HEAD').strip()
+
+    def collect_current(self):
+        return cli_fingerprints.collect(
+            run_store.locate_run(project=str(self.project)))
 
     def test_unknown_baseline_stays_unbound_and_never_fabricates(self):
         self.init_with_finding()
@@ -1468,3 +1691,359 @@ class FingerprintTests(ResumeCliTestCase):
         self.assertFalse(refused['bound'])
         self.assertFalse(refused['changed'])
         self.assertIsNone(self.read_state()['fingerprint'])
+
+    def test_cli_fingerprint_show_unbound_and_bind_refuses_without_git(self):
+        self.init_with_finding()
+        shown = self.call('fingerprint', 'show')
+        self.assertEqual(shown['data']['fingerprint_mode'], 'unbound')
+        self.assertIsNone(shown['data']['fingerprint'])
+        self.assertIsNone(shown['data']['current'])
+        self.assertFalse(shown['data']['matches'])
+        self.assertFalse(shown['data']['stale'])
+        bound = self.call('fingerprint', 'bind')
+        self.assertFalse(bound['data']['bound'])
+        self.assertFalse(bound['data']['changed'])
+        self.assertIn('unknown', bound['data']['reason'])
+        self.assertIsNone(self.read_state()['fingerprint'])
+
+    def test_stale_bound_baseline_is_refused_and_resume_refreshes_the_run(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        run_dir = self.init_with_finding()
+        bound = self.call('fingerprint', 'bind')
+        self.assertTrue(bound['success'], bound['errors'])
+        self.assertTrue(bound['data']['bound'])
+        self.assertTrue(bound['data']['changed'])
+        first = self.read_state()['fingerprint']
+
+        # show is read-only and reports a matching bound baseline.
+        before = self.tree_hashes(self.workspace)
+        shown = self.call('fingerprint', 'show')
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertEqual(shown['data']['fingerprint_mode'], 'bound')
+        self.assertEqual(shown['data']['fingerprint'], first)
+        self.assertEqual(shown['data']['current'], first)
+        self.assertTrue(shown['data']['matches'])
+        self.assertFalse(shown['data']['stale'])
+
+        self.archive_static()
+        self.archive_dynamic()
+        self.assertEqual(self.call('verdict', 'FIND-001')['data']['status'],
+                         'FINAL')
+        self.assertTrue(self.call('report')['data']['complete'])
+        self.assertTrue(self.call('validate')['data']['valid'])
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        old_verdict_sha = sha256_hex(verdict_path.read_bytes())
+
+        # A real source change makes the stored bound baseline stale.
+        (self.project / 'src/example.c').write_text(
+            'int synthetic_source_v2;\n', encoding='utf-8')
+        before = self.tree_hashes(self.workspace)
+        stale = self.call('validate', code=3)
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        codes = {item['code'] for item in stale['data']['errors']}
+        self.assertIn('STATE_BASELINE_STALE', codes)
+        self.assertFalse(stale['data']['valid'])
+        self.assertEqual(stale['data']['readiness']['fingerprint_mode'],
+                         'bound')
+        shown = self.call('fingerprint', 'show')
+        self.assertTrue(shown['data']['stale'])
+        self.assertFalse(shown['data']['matches'])
+        self.assertNotEqual(shown['data']['current'], first)
+        current = shown['data']['current']
+
+        # report refuses a stale bound run without writing anything.
+        before = self.tree_hashes(self.workspace)
+        refused = self.call('report', code=3)
+        self.assertEqual(refused['errors'][0]['code'], 'STATE_CONFLICT')
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+        # resume refreshes under lock, invalidates stages and retracts the
+        # stale verdict body into content-addressed history.
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        kinds = [item['kind'] for item in resumed['data']['repairs']]
+        self.assertIn('baseline_refresh', kinds)
+        saved = self.read_state()
+        self.assertEqual(saved['fingerprint'], current)
+        for stage in ('static', 'dynamic', 'judge', 'report'):
+            self.assertEqual(saved['findings']['FIND-001']['stages'][stage]
+                             ['status'], 'PENDING')
+        self.assertTrue(saved['findings']['FIND-001']['stages']['static']
+                        ['history'])
+        self.assertFalse(verdict_path.exists())
+        self.assertTrue(
+            (run_dir
+             / f'findings/FIND-001/history/verdict-{old_verdict_sha}.json')
+            .is_file())
+        after = self.call('validate', code=3)
+        self.assertTrue(
+            all(item['check'].startswith('report.')
+                for item in after['data']['errors']),
+            after['data']['errors'])
+        self.assertIn('REPORT_STALE',
+                      {item['code'] for item in after['data']['errors']})
+
+        # New record ids under the refreshed baseline restore a valid run.
+        self.archive_static(record_id='STATIC-002')
+        self.archive_dynamic(record_id='DYNAMIC-002')
+        self.assertEqual(self.call('verdict', 'FIND-001')['data']['status'],
+                         'FINAL')
+        self.assertTrue(self.call('report')['data']['complete'])
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+        # The direct CLI refresh action works, and restoring the source
+        # restores the original baseline.
+        (self.project / 'src/example.c').write_text(
+            'int synthetic_source_v1;\n', encoding='utf-8')
+        refreshed = self.call('fingerprint', 'refresh')
+        self.assertTrue(refreshed['data']['bound'])
+        self.assertTrue(refreshed['data']['changed'])
+        self.assertEqual(refreshed['data']['previous'], current)
+        self.assertEqual(refreshed['data']['fingerprint'], first)
+        self.assertEqual(self.read_state()['fingerprint'], first)
+
+    def test_fingerprint_excludes_only_resolved_workspace_not_nested_same_name(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        nested = self.project / 'src' / '.report-to-crash-verify'
+        nested.mkdir(parents=True)
+        nested_source = nested / 'real_source.c'
+        nested_source.write_text('int real_source_v1;\n', encoding='utf-8')
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'nested tool-named source')
+        self.init_with_finding()
+        baseline = self.collect_current()
+        self.assertIsNotNone(baseline)
+        # The actual resolved workspace root stays excluded.
+        (self.project / '.report-to-crash-verify' / 'junk.txt').write_text(
+            'tool output\n', encoding='utf-8')
+        self.assertEqual(self.collect_current(), baseline)
+        # A tracked change below a nested same-named directory is source.
+        nested_source.write_text('int real_source_v2;\n', encoding='utf-8')
+        changed = self.collect_current()
+        self.assertIsNotNone(changed)
+        self.assertNotEqual(changed['working_tree_digest'],
+                            baseline['working_tree_digest'])
+        nested_source.write_text('int real_source_v1;\n', encoding='utf-8')
+        self.assertEqual(self.collect_current(), baseline)
+        # So is an untracked source file below that directory.
+        extra = nested / 'extra.c'
+        extra.write_text('int untracked_nested;\n', encoding='utf-8')
+        with_untracked = self.collect_current()
+        self.assertIsNotNone(with_untracked)
+        self.assertNotEqual(with_untracked['working_tree_digest'],
+                            baseline['working_tree_digest'])
+        extra.unlink()
+        self.assertEqual(self.collect_current(), baseline)
+
+    def test_unknown_file_content_makes_baseline_unknown_and_refresh_refuses(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        self.init_with_finding()
+        bound = self.call('fingerprint', 'bind')
+        self.assertTrue(bound['data']['bound'])
+        stored = self.read_state()['fingerprint']
+        big = self.project / 'src' / 'too_large.c'
+        with open(big, 'wb') as handle:
+            handle.truncate(64 * 1024 * 1024 + 1)
+        self.assertIsNone(self.collect_current())
+        refreshed = self.call('fingerprint', 'refresh')
+        self.assertTrue(refreshed['data']['bound'])
+        self.assertFalse(refreshed['data']['changed'])
+        self.assertIn('unknown', refreshed['data']['reason'])
+        self.assertEqual(self.read_state()['fingerprint'], stored)
+        big.unlink()
+        # A tracked deletion is a known absence (not an unknown digest).
+        example = self.project / 'src/example.c'
+        example.unlink()
+        deleted = self.collect_current()
+        self.assertIsNotNone(deleted)
+        self.assertNotEqual(deleted['working_tree_digest'],
+                            stored['working_tree_digest'])
+        example.write_text('int synthetic_source_v1;\n', encoding='utf-8')
+        self.assertEqual(self.collect_current(), stored)
+        if hasattr(os, 'geteuid') and os.geteuid() != 0:
+            os.chmod(example, 0)
+            try:
+                self.assertIsNone(self.collect_current())
+            finally:
+                os.chmod(example, 0o644)
+
+    def test_orphan_archive_created_unbound_is_not_adopted_after_bind(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        run_dir = self.init_with_finding()
+        record = self.static_record(record_id='STATIC-001')
+        path = self.write_record(record)
+        script = self.die_on_state_save(name='orphan-unbound.py')
+        self.crash_invoke(script, 'evidence', 'FIND-001', '--file', str(path))
+        archive = run_dir / 'evidence/STATIC-001'
+        self.assertTrue(archive.is_dir())
+        manifest_bytes = (archive / 'manifest.json').read_bytes()
+        manifest = self.read_json(archive / 'manifest.json')
+        self.assertEqual(manifest['fingerprint_mode'], 'unbound')
+        self.assertIsNone(manifest['fingerprint'])
+        bound = self.call('fingerprint', 'bind')
+        self.assertTrue(bound['data']['bound'])
+        self.assertTrue(bound['data']['changed'])
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertNotIn('evidence_adopt',
+                         [item['kind'] for item in resumed['data']['repairs']])
+        self.assertEqual(self.read_state()['findings']['FIND-001']['stages']
+                         ['static']['status'], 'PENDING')
+        # Refusing adoption leaves the orphan archive untouched.
+        self.assertEqual((archive / 'manifest.json').read_bytes(),
+                         manifest_bytes)
+        self.archive_static(record_id='STATIC-002')
+        manifest2 = self.read_json(
+            run_dir / 'evidence/STATIC-002/manifest.json')
+        self.assertEqual(manifest2['fingerprint_mode'], 'bound')
+        self.assertEqual(manifest2['fingerprint'],
+                         self.read_state()['fingerprint'])
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_bound_orphan_archive_from_old_baseline_is_not_adopted_or_restamped(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        run_dir = self.init_with_finding()
+        self.assertTrue(self.call('fingerprint', 'bind')['data']['bound'])
+        first = self.read_state()['fingerprint']
+        record = self.static_record(record_id='STATIC-001')
+        path = self.write_record(record)
+        script = self.die_on_state_save(name='orphan-bound.py')
+        self.crash_invoke(script, 'evidence', 'FIND-001', '--file', str(path))
+        archive = run_dir / 'evidence/STATIC-001'
+        manifest_bytes = (archive / 'manifest.json').read_bytes()
+        manifest = self.read_json(archive / 'manifest.json')
+        self.assertEqual(manifest['fingerprint_mode'], 'bound')
+        self.assertEqual(manifest['fingerprint'], first)
+
+        (self.project / 'src/example.c').write_text(
+            'int synthetic_source_v2;\n', encoding='utf-8')
+        refreshed = self.call('fingerprint', 'refresh')
+        self.assertTrue(refreshed['data']['changed'])
+        second = self.read_state()['fingerprint']
+        self.assertNotEqual(second, first)
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertNotIn('evidence_adopt',
+                         [item['kind'] for item in resumed['data']['repairs']])
+        self.assertEqual(self.read_state()['findings']['FIND-001']['stages']
+                         ['static']['status'], 'PENDING')
+        self.assertEqual((archive / 'manifest.json').read_bytes(),
+                         manifest_bytes)
+        self.assertEqual(self.read_json(archive / 'manifest.json')
+                         ['fingerprint'], first)
+
+        self.archive_static(record_id='STATIC-002')
+        manifest2 = self.read_json(
+            run_dir / 'evidence/STATIC-002/manifest.json')
+        self.assertEqual(manifest2['fingerprint'], second)
+        self.archive_dynamic()
+        self.assertEqual(self.call('verdict', 'FIND-001')['data']['status'],
+                         'FINAL')
+        self.assertTrue(self.call('report')['data']['complete'])
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_resume_refreshes_before_adopting_old_baseline_orphan_verdict(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        run_dir = self.init_with_finding()
+        self.assertTrue(self.call('fingerprint', 'bind')['data']['bound'])
+        first = self.read_state()['fingerprint']
+        self.archive_static()
+        self.archive_dynamic()
+        script = self.die_on_state_save(name='orphan-verdict-bound.py')
+        self.crash_invoke(script, 'verdict', 'FIND-001')
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        self.assertTrue(verdict_path.is_file())
+        self.assertEqual(self.read_state()['findings']['FIND-001']['stages']
+                         ['judge']['status'], 'PENDING')
+        old_verdict_sha = sha256_hex(verdict_path.read_bytes())
+        (self.project / 'src/example.c').write_text(
+            'int synthetic_source_v2;\n', encoding='utf-8')
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertNotIn('judge_adopt',
+                         [item['kind'] for item in resumed['data']['repairs']])
+        saved = self.read_state()
+        self.assertNotEqual(saved['fingerprint'], first)
+        self.assertEqual(saved['findings']['FIND-001']['stages']['judge']
+                         ['status'], 'PENDING')
+        self.assertFalse(verdict_path.exists())
+        self.assertTrue(
+            (run_dir
+             / f'findings/FIND-001/history/verdict-{old_verdict_sha}.json')
+            .is_file())
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_bound_orphan_judge_verdict_at_current_baseline_is_adopted(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        run_dir = self.init_with_finding()
+        self.assertTrue(self.call('fingerprint', 'bind')['data']['bound'])
+        self.archive_static()
+        self.archive_dynamic()
+        script = self.die_on_state_save(name='orphan-verdict-current.py')
+        self.crash_invoke(script, 'verdict', 'FIND-001')
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertIn('judge_adopt',
+                      [item['kind'] for item in resumed['data']['repairs']])
+        self.assertEqual(self.read_state()['findings']['FIND-001']['stages']
+                         ['judge']['status'], 'COMPLETED')
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_legacy_archive_without_recorded_baseline_is_never_adopted(self):
+        self.make_git_repo()
+        self.inputs = self.root / 'fingerprint-inputs'
+        run_dir = self.init_with_finding()
+        self.assertTrue(self.call('fingerprint', 'bind')['data']['bound'])
+        self.archive_static('FIND-001')
+        archive_dir = run_dir / 'evidence/STATIC-LEGACY'
+        archive_dir.mkdir()
+        record = self.read_json(run_dir / 'evidence/STATIC-001/record.json')
+        record['id'] = 'STATIC-LEGACY'
+        record_bytes = state._serialize(record)
+        (archive_dir / 'record.json').write_bytes(record_bytes)
+        manifest = self.read_json(run_dir / 'evidence/STATIC-001/manifest.json')
+        manifest['record_id'] = 'STATIC-LEGACY'
+        manifest['record_sha256'] = sha256_hex(record_bytes)
+        manifest['record_size'] = len(record_bytes)
+        manifest['record_ref'] = 'evidence/STATIC-LEGACY/record.json'
+        refs = []
+        for item in manifest['refs']:
+            item = dict(item)
+            item['blob_ref'] = item['blob_ref'].replace(
+                'STATIC-001', 'STATIC-LEGACY')
+            refs.append(item)
+        manifest['refs'] = refs
+        (archive_dir / 'blobs').mkdir()
+        for blob in (run_dir / 'evidence/STATIC-001/blobs').iterdir():
+            (archive_dir / 'blobs' / blob.name).write_bytes(blob.read_bytes())
+        # Legacy manifests have neither baseline key.
+        manifest.pop('fingerprint_mode')
+        manifest.pop('fingerprint')
+        (archive_dir / 'manifest.json').write_bytes(state._serialize(manifest))
+        # Keep only the legacy orphan so adoption cannot pick the original
+        # current-baseline archive instead.
+        shutil.rmtree(run_dir / 'evidence/STATIC-001')
+        # Put the stage back to the pristine pre-commit shape.
+        state_path = run_dir / 'state.json'
+        doc = self.read_state()
+        doc['findings']['FIND-001']['stages']['static'] = {
+            'status': 'PENDING', 'attempt': 0, 'evidence_version': 0,
+            'fingerprint': None, 'evidence': None, 'error': None,
+            'history': []}
+        state.save(state_path, doc)
+        self.assertTrue(cli_review._inspect_archive(
+            run_dir, 'STATIC-LEGACY')['valid'])
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertNotIn('evidence_adopt',
+                         [item['kind'] for item in resumed['data']['repairs']])
+        self.assertEqual(self.read_state()['findings']['FIND-001']['stages']
+                         ['static']['status'], 'PENDING')
+        self.assertTrue(archive_dir.is_dir())

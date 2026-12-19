@@ -147,9 +147,12 @@ def decide(static, dynamic):
 创建 `$P/report.py`、`tests/test_report.py`。运行 `python3 -m unittest discover -s tests -p test_report.py -v`。
 
 ```python
+import json
 from report import render
 out = render([{'id':'FIND-001', 'title':'<script>alert(1)</script>'}])
 assert set(out) == {'json', 'md', 'html'}
+assert set(json.loads(out['json'])) == {'summary', 'rows'}
+assert json.loads(out['json'])['rows'][0]['id'] == 'FIND-001'
 assert '<script>' not in out['html'] and '<script>' not in out['md']
 ```
 
@@ -158,15 +161,18 @@ import html
 import json
 
 def render(rows):
-    raw = json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False)
+    payload = {'summary': {'total_records': len(rows)}, 'rows': rows}
+    raw = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
     safe = html.escape(raw)
     return {'json': raw, 'md': '# Summary\n\n<pre>' + safe + '</pre>\n',
             'html': '<!doctype html><meta charset="utf-8"><pre>' + safe + '</pre>'}
 ```
 
-这是安全降级视图，不是最终 UI。增加测试：同源 ID 顺序、重复项不计入五分类、未完成数单列、敏感日志仅保留脱敏引用。阶段验收：用三条合成主张串联 Task 1–4，检查一条重复、一条待复核、一条已完成，三种格式计数一致。
+这是降级展示视图，不是最终 UI，也不是自动秘密扫描器。`render(rows)` 必须接收完整、已校验的公开展示行列表并返回 `{'json','md','html'}`；`json` 解析后是 `{'summary','rows'}` 信封，三种格式都由同一份 canonical rows 生成。`duplicate_of` 必须在完整列表内引用一个存在且自身不是重复项的主记录；自引、悬空、重复项指向重复项（链或环）均须 `ValueError` 并指明行号。不得把筛选/导出的子集再次传入 `render`；筛选导出只能从完整 render 的 `rows`/JSON 或浏览器端 JS 筛选生成。调用方必须先脱敏，只传可公开的展示行；渲染器仅按已知字段名对原始日志做有限的结构化占位（覆盖 `rawLog`、`log_data`、`logData`、`trace`、`stdout`、`stderr` 等大小写/分隔符别名），并原样保留/显示 `log_ref`、`log_refs`、`source_ref` 等引用；标题、说明等任意自由文本不会自动脱敏，`[redacted raw log]` 占位不等于完整清理。含糊但合法的结构化 `output`/`outputs` 字段应保留并由调用方确保已脱敏。Markdown 必须中和 GFM 裸自动链接（`https://`、`www.`、email），用动态反引号代码围栏等方式显示原文，同时保证 HTML/MD/JSON 数据一致；极端嵌套、孤立代理项和序列化失败须为带行号的 `ValueError`。增加测试：同源 ID 顺序、信封与摘要、完整列表重复引用校验（悬空/环/链/有效单层重复/过滤后缺失主记录）、重复项不计入五分类、未完成数单列、原始日志别名字段占位与引用保留、调用方脱敏文档契约、GFM 自动链接中和、Unicode 与边界错误。阶段验收：用三条合成主张串联 Task 1–4，检查一条重复、一条待复核、一条已完成，三种格式计数一致。
 
 `git add "$P/report.py" tests/test_report.py && git diff --cached --check && git commit -m 'feat: render safe offline evidence summaries'`
+
+复审修复另提交（TDD：先加失败测试）：`git add "$P/report.py" tests/test_report.py docs/plans/2026-12-19-report-to-crash-verify.md docs/design.md && git diff --cached --check && git commit -m 'fix: harden report rendering boundaries'`
 
 ## 里程碑 B：持久化与输入契约
 
@@ -295,7 +301,9 @@ import json
 from report import render
 rows = [{'id':'FIND-001','title':'</script><img src=x>'}]
 out = render(rows)
-assert json.loads(out['json']) == rows
+payload = json.loads(out['json'])
+assert set(payload) == {'summary', 'rows'}
+assert payload['rows'] == rows
 assert '<img src=x>' not in out['html']
 assert 'data-rows' in out['html']
 ```
@@ -310,7 +318,9 @@ def embed(template, raw):
     return template.replace('<!--DATA-->', '<script type="application/json" data-rows>' + data + '</script>')
 ```
 
-逐项增加离线手工验收：禁网打开，图表和列表一致；多条件筛选、搜索、排序、详情、双方比对、导出子集、清空筛选；注入字符串仅显示为文字。用临时目录跑完整合成流程，检查中断恢复后 ID、版本、证据引用及三种计数；记录没有实际运行的 UI 检查。使用说明列出批准范围、两种模式、恢复方式、已支持的记录格式和不支持的实时集成。
+`render` 只接受完整且已由调用方脱敏的公开展示行。UI 的多条件筛选、搜索和导出 JSON 都必须基于完整 render 产出的 `rows`（浏览器端过滤，或从 `json.loads(out['json'])['rows']` 过滤），绝不能把筛选结果当新的 `rows` 传回 `render`；否则主记录缺失会让 `duplicate_of` 悬空并被拒绝。导出时保留原 summary 或明确标记为子集，不能重新丢弃唯一主记录。展示前由调用方完成脱敏：日志字段占位只是有限的结构化守卫，标题/说明等自由文本和 `log_ref` 引用不会自动清理，占位不证明内容可公开。使用说明必须写明这两条契约以及离线 UI 的脱敏责任。
+
+逐项增加离线手工验收：禁网打开，图表和列表一致；多条件筛选、搜索、排序、详情、双方比对、从完整 render 的 rows 导出子集（不再次调用 render）、清空筛选；注入字符串仅显示为文字，GFM 不产生自动链接。用临时目录跑完整合成流程，检查中断恢复后 ID、版本、证据引用及三种计数；记录没有实际运行的 UI 检查。使用说明列出批准范围、两种模式、恢复方式、已支持的记录格式和不支持的实时集成。
 
 `git add "$P/report.py" "$S/templates" tests/test_end_to_end.py examples/review.json README.md docs/usage.md && git diff --cached --check && git commit -m 'feat: deliver offline reports and documented review example'`
 

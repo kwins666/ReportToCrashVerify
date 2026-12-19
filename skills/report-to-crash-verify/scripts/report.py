@@ -1,9 +1,16 @@
-"""Render deterministic, safe offline evidence summaries from review rows.
+"""Render deterministic offline evidence views from review rows.
 
-``render(rows)`` accepts one list of record mappings and returns a dict with
-exactly the keys ``json``, ``md`` and ``html``.  The three strings are
-generated from the same validated, canonical list of rows.  Rendering never
-executes anything, reads external resources or infers verdicts.
+``render(rows)`` accepts one complete list of record mappings and returns a
+dict with exactly the keys ``json``, ``md`` and ``html``.  The three strings
+are generated from the same validated, canonical list of rows.  Rendering
+never executes anything, reads external resources or infers verdicts.
+
+Rendering is a presentation layer, not an automatic secret sanitizer.  Callers
+must pass already-redacted public display rows.  Arbitrary free text and prose
+(titles, descriptions, notes, verdict text, reference paths and so on) is
+never scanned or sanitized by this module; the fixed raw-log placeholders
+described below are only a narrow structural guard and are not complete
+sanitization.
 
 Input contract
 --------------
@@ -12,9 +19,16 @@ Input contract
   modified or aliased into the result.
 * Each row needs a unique, non-blank string ``id`` and a non-blank string
   ``title``.  ``duplicate_of`` is optional: it must be ``None`` or a
-  non-blank string other than the row's own id.  A duplicate reference may
-  point outside a partial or filtered render; it is not required to resolve
-  to another row.  References are not followed transitively.
+  non-blank string.  After all ids have been collected, every non-``None``
+  ``duplicate_of`` must resolve to an existing row in the same full list
+  whose own ``duplicate_of`` is ``None``.  Dangling targets, self-references
+  and references to another duplicate (chains or cycles) raise
+  ``ValueError`` naming the offending row index.  ``render`` therefore
+  requires the complete validated row list.  Do not filter rows and pass the
+  subset to ``render``: its primary may be absent, leaving a dangling
+  reference.  Build filtered exports from the validated full render payload
+  (``json.loads(out['json'])['rows']``) or filter in browser JavaScript.
+  References are not followed transitively.
 * ``final_verdict`` and ``confirmation_type`` are optional and are never
   validated as a condition of rendering: a missing, ``None``, unknown or
   wrongly typed final verdict is simply counted as incomplete.  No verdict is
@@ -23,17 +37,37 @@ Input contract
   booleans, ``None``, mappings with string keys, and lists/tuples.  Tuples
   are normalized to lists and mappings are copied to plain dicts.  Circular
   references, non-finite numbers, non-string mapping keys and values such as
-  sets, bytes, objects or complex numbers raise ``ValueError``.  Every error
-  names the offending row index.  Invalid top-level containers and rows also
-  raise ``ValueError``.
-* Raw captured logs are not report data.  Fields named like ``log``, ``logs``,
-  ``raw_log``, ``stdout``, ``stderr``, ``output`` or ``test_output`` (at any
-  nesting depth, case-insensitive) are replaced with the fixed string
-  ``[redacted raw log]``; their original content is never rendered.  Reference
-  fields such as ``log_ref``, ``log_refs``, ``source_ref`` and
-  ``evidence_refs`` are kept verbatim and shown in the per-row view.  Report
-  and reference text must therefore be redacted by the caller before it is
-  passed in; row data is not a place for raw log bodies.
+  sets, bytes, objects or complex numbers raise ``ValueError``.  Nesting is
+  limited to 100 nested container levels; deeper input raises ``ValueError``
+  naming the row index instead of leaking ``RecursionError``.  Strings must
+  be valid Unicode encodable as UTF-8; lone surrogate code points raise
+  ``ValueError`` naming the row index.  Valid Unicode, including Chinese text
+  and U+2028/U+2029, is preserved.  Every error names the offending row
+  index.  Invalid top-level containers and rows also raise ``ValueError``.
+
+Redaction contract
+------------------
+* The renderer is a presentation layer, not an automatic secret sanitizer.
+  Callers must pass already-redacted public display rows.  Arbitrary free text
+  or prose (for example titles, notes, descriptions, explanations and
+  reference paths) is the caller's responsibility: it is rendered as supplied
+  and is never scanned for secrets.  Placeholders are a convenience guard and
+  are not complete sanitization.
+* As a narrow structural guard, mapping keys at any depth are normalized
+  case-insensitively by removing spaces, hyphens and underscores.  Keys that
+  match a known raw-log name are replaced with the fixed string
+  ``[redacted raw log]``.  This includes ``log``, ``logs``, ``raw_log``,
+  ``rawLog``, ``log_data``, ``logData``, ``log_text``, ``log_output``,
+  ``raw_output``, ``test_log``, ``command_output``, ``console_output``,
+  ``stdout``, ``stderr``, ``trace``, ``stackTrace``, ``traceback`` and their
+  plural and compound forms.  This is key-name detection, not content
+  scanning.
+* Generic ambiguous fields named ``output`` or ``outputs`` are preserved
+  rather than silently destroyed; callers must ensure any raw log or secret
+  in them has already been redacted.  Reference fields such as ``log_ref``,
+  ``log_refs``, ``logRef``, ``logRefs``, ``source_ref``, ``evidence_refs``
+  and ``trace_ref`` are kept verbatim and shown in the per-row view; their
+  text must also be safe to publish.
 
 JSON payload and summary schema
 ------------------------------
@@ -73,11 +107,16 @@ newline) with exactly two top-level keys:
 Markdown output
 ---------------
 ``md`` is a readable summary and per-row view (id, title, state, duplicate
-reference, final verdict, confirmation type and evidence references).  Every
-dynamic text value is HTML-escaped and inline markdown punctuation is
-backslash-escaped, and newlines become character references, so hostile
-report text cannot become HTML, links, images, emphasis or code spans.  It
-contains no raw HTML and no remote resources.
+reference, final verdict, confirmation type and evidence references).  Plain
+dynamic text is HTML-escaped and inline markdown punctuation is
+backslash-escaped; newlines become character references.  Bare GFM autolink
+candidates (``http://``, ``https://``, ``www.`` and email patterns) are
+wrapped in renderer-created code spans using a dynamically sized backtick
+fence, so GFM cannot turn row data into links.  Text inside those code spans
+is literal and compliant Markdown renderers HTML-escape code span content.
+Apart from those autolink-neutralizing code spans, hostile report text cannot
+become raw HTML, links, images, emphasis or code spans.  The output contains
+no raw HTML and no remote resources.
 
 HTML output
 -----------
@@ -92,6 +131,7 @@ or inject markup.  There is no executable JavaScript and no network access.
 import html
 import json
 import math
+import re
 from collections.abc import Mapping
 
 
@@ -109,15 +149,45 @@ SCRIPT_START = '<script type="application/json" data-rows>'
 
 REDACTED_LOG = '[redacted raw log]'
 
+_MAX_NESTING_DEPTH = 100
+
 _RAW_LOG_KEYS = frozenset({
-    'log', 'logs', 'raw_log', 'raw_logs', 'log_text', 'log_texts',
-    'log_content', 'log_contents', 'log_excerpt', 'log_excerpts',
-    'log_snippet', 'log_snippets', 'log_output', 'log_outputs',
-    'raw_output', 'raw_outputs', 'output', 'outputs',
-    'stdout', 'stderr', 'stdout_text', 'stderr_text',
-    'test_output', 'test_outputs', 'test_log', 'test_logs',
-    'command_output', 'command_outputs', 'console_output',
+    'log', 'logs', 'logline', 'loglines',
+    'rawlog', 'rawlogs',
+    'logtext', 'logtexts',
+    'logdata', 'logdatas', 'logsdata',
+    'logcontent', 'logcontents',
+    'logexcerpt', 'logexcerpts',
+    'logsnippet', 'logsnippets',
+    'logentry', 'logentries',
+    'logoutput', 'logoutputs',
+    'rawoutput', 'rawoutputs',
+    'stdout', 'stderr', 'stdoutlines', 'stderrlines',
+    'stdouttext', 'stderrtext', 'stdoutdata', 'stderrdata',
+    'rawstdout', 'rawstderr', 'rawstdouttext', 'rawstderrtext',
+    'testoutput', 'testoutputs', 'testlog', 'testlogs',
+    'commandoutput', 'commandoutputs',
+    'commandstdout', 'commandstderr',
+    'cmdoutput', 'cmdoutputs', 'cmdstdout', 'cmdstderr',
+    'consoleoutput', 'consoleoutputs',
+    'consolelog', 'consolelogs',
+    'trace', 'traces', 'tracetext', 'tracetexts',
+    'traceoutput', 'traceoutputs', 'tracelog', 'tracelogs',
+    'traceback', 'tracebacks',
+    'stacktrace', 'stacktraces',
+    'rawtrace', 'rawtraces',
+    'runlog', 'runlogs',
+    'executionlog', 'executionlogs',
+    'buildlog', 'buildlogs',
+    'errorlog', 'errorlogs',
+    'rawlogdata',
 })
+
+_AUTOLINK_RE = re.compile(
+    r"(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+"
+    r"|(?:https?://|www\.)[^\s<>]+)",
+    re.IGNORECASE,
+)
 
 
 def _summary(rows):
@@ -145,14 +215,29 @@ def _summary(rows):
     }
 
 
-def _copy_json(value, path, active):
-    if value is None or isinstance(value, (bool, int, str)):
+def _check_utf8(value, path):
+    try:
+        str.encode(value, 'utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(
+            f'{path} contains a lone surrogate code point') from None
+
+
+def _copy_json(value, path, active, depth=0):
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, str):
+        _check_utf8(value, path)
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f'{path} contains a non-finite number')
         return value
     if isinstance(value, (Mapping, list, tuple)):
+        if depth >= _MAX_NESTING_DEPTH:
+            raise ValueError(
+                f'{path} has nesting deeper than '
+                f'{_MAX_NESTING_DEPTH} container levels')
         marker = id(value)
         if marker in active:
             raise ValueError(f'{path} contains a circular reference')
@@ -163,19 +248,26 @@ def _copy_json(value, path, active):
                 for key, item in value.items():
                     if not isinstance(key, str):
                         raise ValueError(f'{path} has a non-string mapping key')
-                    result[key] = _copy_json(item, path, active)
+                    _check_utf8(key, path)
+                    result[key] = _copy_json(item, path, active, depth + 1)
                 return result
-            return [_copy_json(item, path, active) for item in value]
+            return [_copy_json(item, path, active, depth + 1)
+                    for item in value]
         finally:
             active.remove(marker)
     raise ValueError(f'{path} contains a non-JSON-safe value')
+
+
+def _normalize_log_key(key):
+    return ''.join(character for character in key.casefold()
+                   if character not in '_-' and not character.isspace())
 
 
 def _redact_raw_logs(value):
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            if key.strip().lower() in _RAW_LOG_KEYS:
+            if _normalize_log_key(key) in _RAW_LOG_KEYS:
                 result[key] = REDACTED_LOG
             else:
                 result[key] = _redact_raw_logs(item)
@@ -193,7 +285,10 @@ def _validated_rows(rows):
         path = f'row {index}'
         if not isinstance(row, Mapping):
             raise ValueError(f'{path} must be a mapping')
-        copied = _copy_json(row, path, set())
+        try:
+            copied = _copy_json(row, path, set())
+        except RecursionError:
+            raise ValueError(f'{path} has excessive nesting') from None
         record_id = copied.get('id')
         if not isinstance(record_id, str) or not record_id.strip():
             raise ValueError(f'{path} needs a non-empty string id')
@@ -212,6 +307,23 @@ def _validated_rows(rows):
         if duplicate_of == record_id:
             raise ValueError(f'{path} duplicate_of must not reference itself')
         canonical.append(_redact_raw_logs(copied))
+
+    by_id = {row['id']: index for index, row in enumerate(canonical)}
+    for index, row in enumerate(canonical):
+        duplicate_of = row.get('duplicate_of')
+        if duplicate_of is None:
+            continue
+        target_index = by_id.get(duplicate_of)
+        if target_index is None:
+            raise ValueError(
+                f'row {index} duplicate_of references missing id '
+                f'{duplicate_of!r}')
+        target = canonical[target_index]
+        if target.get('duplicate_of') is not None:
+            raise ValueError(
+                f'row {index} duplicate_of {duplicate_of!r} references '
+                f'duplicate row {target_index}; chains and cycles are not '
+                'allowed')
     return canonical
 
 
@@ -238,10 +350,10 @@ def _row_state(row):
 
 
 def _is_reference_key(key):
-    lower = key.lower()
-    return (lower in {'ref', 'refs', 'reference', 'references',
-                      'evidence_index'}
-            or lower.endswith('_ref') or lower.endswith('_refs'))
+    normalized = _normalize_log_key(key)
+    return (normalized in {'ref', 'refs', 'reference', 'references',
+                           'evidenceindex'}
+            or normalized.endswith('ref') or normalized.endswith('refs'))
 
 
 def _reference_fields(row):
@@ -266,8 +378,7 @@ def _html_references(row):
         key + ': ' + _display(value) for key, value in references)
 
 
-def _md_text(value):
-    text = value if isinstance(value, str) else _display(value)
+def _md_escape(text):
     text = text.replace('\\', '\\\\')
     for character in '`*_{}[]~$':
         text = text.replace(character, '\\' + character)
@@ -275,6 +386,28 @@ def _md_text(value):
     return (text.replace('\r\n', '&#10;')
                 .replace('\r', '&#13;')
                 .replace('\n', '&#10;'))
+
+
+def _md_code_span(text):
+    longest_run = max((len(match.group(0))
+                       for match in re.finditer(r'`+', text)), default=0)
+    fence = '`' * (longest_run + 1)
+    if text.startswith(('`', ' ')) or text.endswith(('`', ' ')):
+        return f'{fence} {text} {fence}'
+    return f'{fence}{text}{fence}'
+
+
+def _md_text(value):
+    text = value if isinstance(value, str) else _display(value)
+    pieces = []
+    cursor = 0
+    for match in _AUTOLINK_RE.finditer(text):
+        if match.start() > cursor:
+            pieces.append(_md_escape(text[cursor:match.start()]))
+        pieces.append(_md_code_span(match.group(0)))
+        cursor = match.end()
+    pieces.append(_md_escape(text[cursor:]))
+    return ''.join(pieces)
 
 
 def _markdown(payload):
@@ -444,18 +577,31 @@ def _html(payload, raw):
 
 
 def render(rows):
-    """Return ``{'json': ..., 'md': ..., 'html': ...}`` for canonical rows.
+    """Return ``{'json': ..., 'md': ..., 'html': ...}`` for a complete row list.
 
-    Validation, summary semantics and output guarantees are documented in the
-    module docstring.  Invalid input raises ``ValueError`` naming the row.
+    Rendering is presentation only.  The caller must pass already-redacted
+    public display rows; arbitrary free text is not sanitized and the fixed
+    raw-log placeholders are not complete sanitization.  Duplicate references
+    require the complete list, so filtered exports must be derived from a
+    full render rather than passed back as partial rows.  Validation, summary
+    semantics and output guarantees are documented in the module docstring.
+    Invalid input raises ``ValueError`` naming the row.
     """
     canonical = _validated_rows(rows)
+    for index, row in enumerate(canonical):
+        try:
+            json.dumps(row, ensure_ascii=False, allow_nan=False,
+                       sort_keys=True)
+        except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+            raise ValueError(
+                f'row {index} cannot be serialized as JSON: {exc}') from None
     payload = {'summary': _summary(canonical), 'rows': canonical}
     try:
         raw = json.dumps(payload, ensure_ascii=False, indent=2,
                          allow_nan=False, sort_keys=True) + '\n'
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f'report data is not JSON-safe: {exc}') from None
+    except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+        raise ValueError(
+            f'report data cannot be serialized as JSON: {exc}') from None
     return {
         'json': raw,
         'md': _markdown(payload),

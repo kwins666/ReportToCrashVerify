@@ -1,8 +1,10 @@
 import json
+import sys
 import unittest
 from copy import deepcopy
 from types import MappingProxyType
 
+import report as report_module
 from observations import assess
 from records import register
 from report import render
@@ -108,6 +110,65 @@ class ReportValidationTests(unittest.TestCase):
             render([{'id': 'FIND-001', 'title': 'A',
                      'duplicate_of': 'FIND-001'}])
 
+    def test_rejects_dangling_duplicate_reference_with_row_index(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'A'},
+            {'id': 'FIND-002', 'title': 'copy',
+             'duplicate_of': 'FIND-999'},
+        ]
+        with self.assertRaisesRegex(ValueError, 'row 1'):
+            render(rows)
+
+    def test_rejects_mutual_duplicate_cycle_with_row_indices(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'A',
+             'duplicate_of': 'FIND-002'},
+            {'id': 'FIND-002', 'title': 'B',
+             'duplicate_of': 'FIND-001'},
+        ]
+        with self.assertRaises(ValueError) as caught:
+            render(rows)
+        message = str(caught.exception)
+        self.assertIn('row 0', message)
+        self.assertIn('row 1', message)
+
+    def test_rejects_duplicate_to_duplicate_chains_with_row_index(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'A'},
+            {'id': 'FIND-002', 'title': 'copy',
+             'duplicate_of': 'FIND-001'},
+            {'id': 'FIND-003', 'title': 'copy of copy',
+             'duplicate_of': 'FIND-002'},
+        ]
+        with self.assertRaisesRegex(ValueError, 'row 2'):
+            render(rows)
+
+    def test_rejects_filtered_rows_whose_primary_is_absent(self):
+        with self.assertRaisesRegex(ValueError, 'row 0'):
+            render([{'id': 'FIND-002', 'title': 'filtered copy',
+                     'duplicate_of': 'FIND-001'}])
+
+    def test_accepts_single_level_duplicates_resolved_after_collecting_ids(self):
+        rows = [
+            {'id': 'FIND-002', 'title': 'copy B',
+             'duplicate_of': 'FIND-001',
+             'final_verdict': 'FALSE_POSITIVE'},
+            {'id': 'FIND-001', 'title': 'A',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH'},
+            {'id': 'FIND-003', 'title': 'copy C',
+             'duplicate_of': 'FIND-001'},
+            {'id': 'FIND-004', 'title': 'D'},
+        ]
+        payload = json.loads(render(rows)['json'])
+        self.assertEqual(payload['rows'], rows)
+        self.assertEqual(payload['summary']['total_records'], 4)
+        self.assertEqual(payload['summary']['unique_primaries'], 2)
+        self.assertEqual(payload['summary']['duplicates'], 2)
+        self.assertEqual(payload['summary']['incomplete'], 1)
+        self.assertEqual(
+            payload['summary']['verdict_distribution']['CONFIRMED'], 1)
+        self.assertEqual(payload['summary']['confirmation_types']['BOTH'], 1)
+
     def test_rejects_non_json_safe_nested_data(self):
         extras = (
             {'bad': {1: 'int key'}},
@@ -134,6 +195,50 @@ class ReportValidationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'row 0'):
                     render([{'id': 'FIND-001', 'title': 'A',
                              'extra': extra}])
+
+    def test_rejects_extreme_nesting_with_row_index(self):
+        deep_list = 'leaf'
+        for _ in range(2000):
+            deep_list = [deep_list]
+        with self.assertRaisesRegex(ValueError, 'row 0.*nesting'):
+            render([{'id': 'FIND-001', 'title': 'A',
+                     'extra': deep_list}])
+
+        deep_mapping = 'leaf'
+        for _ in range(2000):
+            deep_mapping = {'next': deep_mapping}
+        with self.assertRaisesRegex(ValueError, 'row 0.*nesting'):
+            render([{'id': 'FIND-001', 'title': 'A',
+                     'extra': deep_mapping}])
+
+    def test_rejects_lone_surrogates_with_row_index(self):
+        primary = {'id': 'FIND-001', 'title': 'A'}
+        cases = [
+            {'id': 'FIND-002', 'title': 'bad \ud800'},
+            {'id': 'FIND-002', 'title': 'B', 'meta': '\udfff'},
+            {'id': 'FIND-002', 'title': 'B',
+             'meta': {'bad\ud800': 'value'}},
+        ]
+        for bad_row in cases:
+            with self.subTest(bad_row=bad_row):
+                with self.assertRaisesRegex(ValueError, 'row 1'):
+                    render([primary, bad_row])
+
+    @unittest.skipUnless(hasattr(sys, 'set_int_max_str_digits'),
+                         'requires Python integer string digit limit')
+    def test_json_serialization_failure_reports_row_index(self):
+        previous = sys.get_int_max_str_digits()
+        try:
+            sys.set_int_max_str_digits(640)
+            huge = 10 ** 1000
+            rows = [
+                {'id': 'FIND-001', 'title': 'A'},
+                {'id': 'FIND-002', 'title': 'B', 'huge': huge},
+            ]
+            with self.assertRaisesRegex(ValueError, 'row 1'):
+                render(rows)
+        finally:
+            sys.set_int_max_str_digits(previous)
 
     def test_accepts_mapping_records_and_normalizes_tuples(self):
         row = {'id': 'FIND-001', 'title': 'A',
@@ -287,6 +392,18 @@ class ReportSummaryTests(unittest.TestCase):
         ]
         reordered[0]['meta'] = {'a': 2, 'z': 1}
         self.assertEqual(render(reordered), first)
+
+    def test_valid_unicode_including_line_separators_is_preserved(self):
+        title = '中文 😀 \u2028 \u2029 text'
+        out = render([{'id': 'FIND-001', 'title': title}])
+        payload = json.loads(out['json'])
+        self.assertEqual(payload['rows'][0]['title'], title)
+        self.assertIn('中文', out['json'])
+        self.assertIn('\u2028', out['json'])
+        self.assertIn('\u2029', out['json'])
+        self.assertEqual(embedded_payload(out['html']), payload)
+        self.assertIn('\u2028', out['md'])
+        self.assertIn('\u2029', out['md'])
 
 
 class ReportTaskIntegrationTests(unittest.TestCase):
@@ -464,6 +581,21 @@ class ReportRenderingTests(unittest.TestCase):
         self.assertIn('&#x27;s&#x27;', markdown)
         self.assertIn('中文', markdown)
 
+    def test_markdown_neutralizes_bare_autolinks_with_dynamic_code_fences(self):
+        title = ('https://example.com/a`b www.example.org/c``d '
+                 'person`tag@example.com www.example.net '
+                 'user@example_site.com')
+        rows = [{'id': 'FIND-001', 'title': title}]
+        out = render(rows)
+        markdown = out['md']
+        self.assertIn('``https://example.com/a`b``', markdown)
+        self.assertIn('```www.example.org/c``d```', markdown)
+        self.assertIn('``person`tag@example.com``', markdown)
+        self.assertIn('`www.example.net`', markdown)
+        self.assertIn('`user@example_site.com`', markdown)
+        self.assertEqual(json.loads(out['json'])['rows'], rows)
+        self.assertIn(title, out['html'])
+
     def test_markdown_and_html_show_summary_and_per_row_duplicate_view(self):
         rows = [
             {'id': 'FIND-001', 'title': 'Primary',
@@ -510,6 +642,66 @@ class ReportRenderingTests(unittest.TestCase):
 
 
 class ReportLogRedactionTests(unittest.TestCase):
+    def test_common_raw_log_aliases_are_redacted_at_any_depth(self):
+        aliases = (
+            'rawLog', 'RawLog', 'raw_log', 'log_data', 'logData',
+            'log-data', 'trace', 'stackTrace', 'stack_trace',
+            'stdout', 'stderr', 'stdout_text', 'trace_output',
+            'testOutput', 'command_output', 'run_log', 'errorLog',
+            'traceback',
+        )
+        row = {'id': 'FIND-001', 'title': 'A'}
+        for index, key in enumerate(aliases):
+            row[key] = f'SECRET-{index}'
+        row['nested'] = [
+            {'log_data': 'NESTED-SECRET', 'note': 'visible'},
+            {'logData': 'NESTED-SECRET-TOO'},
+        ]
+        row['output'] = {'exit_code': 1, 'result': 'legitimate output'}
+        row['outputs'] = [{'name': 'legitimate output list'}]
+        row['log_ref'] = 'logs/run-1.txt#L2'
+        row['trace_ref'] = 'traces/trace-1.json'
+        row['logRef'] = 'logs/run-1.txt#L3'
+        row['traceRefs'] = ['traces/trace-1.json#L2']
+        row['source_ref'] = 'sec-1'
+        out = render([row])
+        for output in out.values():
+            self.assertNotIn('SECRET', output)
+        payload = json.loads(out['json'])
+        rendered = payload['rows'][0]
+        for key in aliases:
+            self.assertEqual(rendered[key], '[redacted raw log]')
+        self.assertEqual(rendered['nested'][0]['log_data'],
+                         '[redacted raw log]')
+        self.assertEqual(rendered['nested'][0]['note'], 'visible')
+        self.assertEqual(rendered['nested'][1]['logData'],
+                         '[redacted raw log]')
+        self.assertEqual(rendered['output'], row['output'])
+        self.assertEqual(rendered['outputs'], row['outputs'])
+        self.assertEqual(rendered['log_ref'], 'logs/run-1.txt#L2')
+        self.assertEqual(rendered['trace_ref'], 'traces/trace-1.json')
+        self.assertEqual(rendered['logRef'], 'logs/run-1.txt#L3')
+        self.assertEqual(rendered['traceRefs'],
+                         ['traces/trace-1.json#L2'])
+        self.assertEqual(rendered['source_ref'], 'sec-1')
+        self.assertEqual(payload['summary']['total_records'], 1)
+        for name in ('md', 'html'):
+            self.assertIn('logs/run-1.txt#L3', out[name])
+            self.assertIn('traces/trace-1.json#L2', out[name])
+
+    def test_redaction_contract_is_documented_in_module_and_render_docstrings(self):
+        module_doc = ' '.join((report_module.__doc__ or '').lower().split())
+        render_doc = ' '.join(
+            (report_module.render.__doc__ or '').lower().split())
+        for phrase in ('already-redacted public display rows',
+                       'not an automatic secret sanitizer',
+                       'arbitrary free text',
+                       'not complete sanitization'):
+            self.assertIn(phrase, module_doc)
+        self.assertIn('already-redacted public display rows', render_doc)
+        self.assertIn('presentation only', render_doc)
+        self.assertIn('caller', render_doc)
+
     def test_raw_log_fields_are_redacted_and_references_are_kept(self):
         rows = [{
             'id': 'FIND-001', 'title': 'A',

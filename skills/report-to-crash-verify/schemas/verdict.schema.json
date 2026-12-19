@@ -241,6 +241,18 @@
         "properties": {
           "static_verdict": {"const": "CONFIRMED"},
           "dynamic_verdict": {"const": "REPRODUCED"}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": ["evidence_conflict"],
+              "properties": {"evidence_conflict": {"const": true}}
+            },
+            {
+              "required": ["review_reasons"],
+              "properties": {"review_reasons": {"minItems": 1}}
+            }
+          ]
         }
       },
       "then": {

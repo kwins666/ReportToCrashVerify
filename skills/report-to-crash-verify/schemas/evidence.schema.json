@@ -184,6 +184,58 @@
       "allOf": [
         {
           "if": {
+            "required": ["coverage"],
+            "properties": {
+              "coverage": {
+                "required": ["level"],
+                "properties": {
+                  "level": {
+                    "enum": ["full", "fully_covered", "target_covered"]
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {"covered": {"const": true}}
+          }
+        },
+        {
+          "if": {
+            "required": ["coverage"],
+            "properties": {
+              "coverage": {
+                "required": ["level"],
+                "properties": {
+                  "level": {"enum": ["uncovered", "none"]}
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {"covered": {"const": false}}
+          }
+        },
+        {
+          "if": {
+            "required": ["coverage"],
+            "properties": {
+              "coverage": {
+                "required": ["level"],
+                "properties": {
+                  "level": {
+                    "enum": ["function_only", "partial", "unknown"]
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {"covered": {"type": "null"}}
+          }
+        },
+        {
+          "if": {
             "required": ["related", "covered"],
             "properties": {
               "related": {"const": true},

@@ -15,7 +15,10 @@ Keep the run layout under
 ID, source/report version, environment, duration, and evidence versions so
 each conclusion is traceable.
 
-Version constants are separate: state schema `state.STATE_VERSION == 1`,
+The state and report helpers do not auto-write `manifest.json`,
+`config.yaml`, or `environment.json`; these are caller-owned files in the
+documented artifact layout. Version constants are separate: state schema
+`state.STATE_VERSION == 1`,
 fingerprint version `state.FINGERPRINT_VERSION == 1`, policy config
 `policy.CONFIG_VERSION == 1`, budget ledger `policy.LEDGER_VERSION == 1`, and
 scheduler retry ledger `scheduler.RETRY_LEDGER_VERSION == 1`. Schemas declare
@@ -71,9 +74,12 @@ counted separately over unique primaries: only an exact recognized string is
 counted, and missing/unrecognized/mistyped values are ignored there without
 changing `incomplete`. Only the top-level `confirmation_type` is counted; a
 `basis` field is never a fallback for counts, filters or the confirmation
-label. `basis` may still be shown as its own detail-view field. Missing, null
-and empty field values display as the literal text `missing` in the Python
-and browser views.
+label. `basis` may still be shown as its own detail-view field. `report.render`
+does not read `verdict.json`: the caller projects a recorded verdict into
+display rows by setting `final_verdict` from `verdict` and `confirmation_type`
+from `basis`; counts and filters never fall back from `basis` to
+`confirmation_type`. Missing, null and empty field values display as the
+literal text `missing` in the Python and browser views.
 
 The Markdown output is human-readable summary plus per-row detail, including
 metadata/stat tables when metadata is supplied. Plain dynamic text is
@@ -123,7 +129,8 @@ rather than recounting the subset, and appends a primary row when a selected
 duplicate would otherwise leave its reference unresolved (`reference_closure_ids`).
 Do not recompute counts from a filtered subset as if it were the full report.
 The UI is statically tested; a manual browser acceptance run must be recorded
-separately before claiming browser verification.
+separately before claiming browser verification. No headless Chrome smoke run
+is recorded either: the automated suite does not launch a browser.
 
 ## Redaction is the caller's responsibility
 

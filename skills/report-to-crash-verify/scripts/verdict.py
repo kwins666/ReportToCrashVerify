@@ -93,7 +93,8 @@ missing_info=())``
     validates the assessment and ``review_reasons`` through
     ``decide_assessment`` and returns a fresh dict with exactly the keys
     ``verdict``, ``basis``, ``review_required``, ``review_reasons`` and
-    ``missing_info``.  The first unresolved review returns
+    ``missing_info``.  ``review_reasons`` and ``missing_info`` are fresh
+    JSON-safe lists.  The first unresolved review returns
     ``verdict='REVIEW'``, ``basis='NONE'`` and ``review_required=True`` with
     the validated ``review_reasons``.  With ``independent_review_done=True``
     an unresolved review returns ``verdict='INCONCLUSIVE'``, ``basis='NONE'``
@@ -260,8 +261,9 @@ def resolve_assessment(static, assessment, *, independent_review_done=False,
     ``review_required=False``.  In both cases the validated reasons and a
     copy of the validated ``missing_info`` list are preserved, and repeated
     post-review calls are idempotent.  Already-decided paths keep their
-    verdict and basis while preserving both fields.  ``missing_info`` is
-    ``None`` or a list/tuple of non-blank strings.  See the module docstring
+    verdict and basis while preserving both fields.  ``review_reasons`` is
+    returned as a fresh list independent of the assessment; ``missing_info``
+    is ``None`` or a list/tuple of non-blank strings.  See the module docstring
     for the full contract.
     """
     dynamic, evidence_conflict, review_reasons = _read_assessment(assessment)
@@ -282,6 +284,6 @@ def resolve_assessment(static, assessment, *, independent_review_done=False,
         'verdict': verdict,
         'basis': basis,
         'review_required': review_required,
-        'review_reasons': review_reasons,
+        'review_reasons': list(review_reasons),
         'missing_info': gaps,
     }

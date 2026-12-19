@@ -23,6 +23,7 @@ from intake import (
     validate_verdict,
 )
 from observations import record_observation
+import scheduler
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1006,6 +1007,23 @@ class JsonClaimTests(unittest.TestCase):
                           'https://example.invalid/report#x'])
         self.assertIsNone(validate_document('finding', finding))
 
+    def test_report_cited_evidence_is_deduplicated_in_first_seen_order(self):
+        context = full_context()
+        context['report_evidence'] = [
+            'attachments/trace.txt#L1-L4', 'https://example.invalid/report#x',
+            'attachments/trace.txt#L1-L4', 'attachments/other.txt#L2',
+            'https://example.invalid/report#x',
+        ]
+        finding = normalize_json(
+            {'claim': 'A'}, ('/claim', context),
+        ).findings[0]
+        self.assertEqual(finding['report_evidence'], [
+            'attachments/trace.txt#L1-L4',
+            'https://example.invalid/report#x',
+            'attachments/other.txt#L2',
+        ])
+        self.assertIsNone(validate_document('finding', finding))
+
     def test_unknown_context_fields_are_preserved_in_extensions(self):
         context = full_context()
         context['customField'] = {'nested': [1, 2]}
@@ -1188,10 +1206,12 @@ def static_evidence():
 
 
 def dynamic_evidence(observation=None):
+    default = observation is None
     value = (record_observation('COMPLETED', 7, 'COMPLETED', True, False)
-             if observation is None else observation)
+             if default else observation)
     value = dict(value)
-    value['coverage'] = {'level': 'full', 'refs': ['logs/run-1.txt']}
+    if default:
+        value['coverage'] = {'level': 'full', 'refs': ['logs/run-1.txt']}
     value['duration_ms'] = 1234
     value['stop_reason'] = 'completed'
     value['log_refs'] = ['logs/run-1.txt']
@@ -1533,6 +1553,63 @@ class EvidenceSchemaTests(unittest.TestCase):
         self.assertEqual(count, 3 * 11 * 3 * 3)
         self.assertEqual(count, 297)
 
+    def test_missing_coverage_does_not_constrain_the_covered_flag(self):
+        for covered in (True, False, None):
+            with self.subTest(covered=covered):
+                observation = record_observation(
+                    'COMPLETED', 0, 'COMPLETED', covered, False)
+                document = evidence_document(
+                    dynamic=True, observation=observation)
+                self.assertNotIn('coverage', document['dynamic'])
+                self.assertIsNone(validate_document('evidence', document))
+
+    def test_coverage_level_must_match_the_covered_flag(self):
+        expected = {
+            'full': True,
+            'fully_covered': True,
+            'target_covered': True,
+            'uncovered': False,
+            'none': False,
+            'function_only': None,
+            'partial': None,
+            'unknown': None,
+        }
+        for level, covered in expected.items():
+            with self.subTest(level=level, covered=covered):
+                observation = record_observation(
+                    'COMPLETED', 0, 'COMPLETED', covered, False)
+                document = evidence_document(
+                    dynamic=True, observation=observation)
+                document['dynamic']['coverage'] = {'level': level}
+                self.assertIsNone(validate_document('evidence', document))
+                nested_document = copy.deepcopy(document)
+                nested_observation = copy.deepcopy(observation)
+                nested_observation['coverage'] = {'level': level}
+                nested_document['dynamic'].pop('coverage')
+                nested_document['dynamic']['observations'] = [
+                    nested_observation]
+                self.assertIsNone(
+                    validate_document('evidence', nested_document))
+            for contradicted in (True, False, None):
+                if contradicted is covered:
+                    continue
+                with self.subTest(level=level, contradicted=contradicted):
+                    observation = record_observation(
+                        'COMPLETED', 0, 'COMPLETED', contradicted, False)
+                    document = evidence_document(
+                        dynamic=True, observation=observation)
+                    document['dynamic']['coverage'] = {'level': level}
+                    with self.assertRaises(ValidationError):
+                        validate_document('evidence', document)
+                    nested_document = copy.deepcopy(document)
+                    nested_observation = copy.deepcopy(observation)
+                    nested_observation['coverage'] = {'level': level}
+                    nested_document['dynamic'].pop('coverage')
+                    nested_document['dynamic']['observations'] = [
+                        nested_observation]
+                    with self.assertRaises(ValidationError):
+                        validate_document('evidence', nested_document)
+
     def test_dynamic_evidence_rejects_overwritten_reproduced_verdict(self):
         cases = {
             'unrelated': record_observation(
@@ -1849,6 +1926,56 @@ class VerdictSchemaTests(unittest.TestCase):
                               dynamic=document['dynamic_verdict']):
                 with self.assertRaises(ValidationError):
                     validate_verdict(document)
+
+    def test_post_review_triggers_override_unconditional_confirmation(self):
+        for trigger in (
+            {'evidence_conflict': True},
+            {'review_reasons': ['VERSION_MISMATCH']},
+        ):
+            with self.subTest(trigger=trigger):
+                document = verdict_document(
+                    verdict='INCONCLUSIVE', basis='NONE',
+                    static_verdict='CONFIRMED',
+                    dynamic_verdict='REPRODUCED')
+                document.update(trigger)
+                self.assertIsNone(validate_verdict(document))
+
+    def test_review_triggers_keep_confirmed_both_invalid(self):
+        for trigger in (
+            {'evidence_conflict': True},
+            {'review_reasons': ['VERSION_MISMATCH']},
+        ):
+            with self.subTest(trigger=trigger):
+                document = verdict_document()
+                document.update(trigger)
+                with self.assertRaises(ValidationError):
+                    validate_verdict(document)
+
+    def test_final_decision_artifacts_validate_with_list_review_reasons(self):
+        cases = (
+            ('evidence_conflict',
+             {'verdict': 'REPRODUCED', 'evidence_conflict': True}, True),
+            ('review_reason',
+             {'verdict': 'REPRODUCED', 'evidence_conflict': False,
+              'review_reasons': ['VERSION_MISMATCH']}, False),
+        )
+        for label, assessment, conflict in cases:
+            with self.subTest(label=label):
+                result = scheduler.final_decision(
+                    'CONFIRMED', assessment, reviews=1)
+                self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+                self.assertEqual(result['basis'], 'NONE')
+                self.assertIsInstance(result['review_reasons'], list)
+                document = verdict_document(
+                    verdict=result['verdict'], basis=result['basis'],
+                    static_verdict='CONFIRMED',
+                    dynamic_verdict='REPRODUCED',
+                    evidence_conflict=conflict)
+                document['review_required'] = result['review_required']
+                document['review_reasons'] = result['review_reasons']
+                document['missing_info'] = result['missing_info']
+                document = json.loads(json.dumps(document))
+                self.assertIsNone(validate_verdict(document))
 
     def test_conflict_and_review_reasons_cannot_be_saved_as_confirmed(self):
         for change in (

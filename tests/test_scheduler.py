@@ -357,7 +357,8 @@ class NextActionTests(unittest.TestCase):
                 self.assertEqual(result['basis'], 'NONE')
                 self.assertFalse(result['review_required'])
                 self.assertEqual(result['review_reasons'],
-                                 ('EVIDENCE_CONFLICT',))
+                                 ['EVIDENCE_CONFLICT'])
+                self.assertIsInstance(result['review_reasons'], list)
                 self.assertIn('missing counter-evidence review',
                               result['missing_info'])
                 self.assertIn('INDEPENDENT_REVIEW_UNAVAILABLE',

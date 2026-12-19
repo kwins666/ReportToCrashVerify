@@ -1,6 +1,7 @@
 """Tests for conservative verdicts and bounded independent review routing."""
 
 import inspect
+import json
 import types
 import unittest
 
@@ -520,7 +521,10 @@ class ResolveAssessmentTests(unittest.TestCase):
         self.assertEqual(result['basis'], 'NONE')
         self.assertIs(result['review_required'], True)
         self.assertEqual(result['review_reasons'],
-                         ('INVALID_EVIDENCE_REFERENCE', 'VERSION_MISMATCH'))
+                         ['INVALID_EVIDENCE_REFERENCE', 'VERSION_MISMATCH'])
+        self.assertIsInstance(result['review_reasons'], list)
+        self.assertEqual(json.loads(json.dumps(result))['review_reasons'],
+                         ['INVALID_EVIDENCE_REFERENCE', 'VERSION_MISMATCH'])
         self.assertEqual(result['missing_info'], gaps)
         self.assertIsNot(result['missing_info'], gaps)
 
@@ -540,7 +544,7 @@ class ResolveAssessmentTests(unittest.TestCase):
             (after['verdict'], after['basis'], after['review_required']),
             ('INCONCLUSIVE', 'NONE', False))
         self.assertEqual(after['review_reasons'],
-                         ('INVALID_EVIDENCE_REFERENCE', 'VERSION_MISMATCH'))
+                         ['INVALID_EVIDENCE_REFERENCE', 'VERSION_MISMATCH'])
         self.assertEqual(after['missing_info'], gaps)
         self.assertIsNot(after['missing_info'], gaps)
         self.assertIsNot(after['missing_info'], first['missing_info'])
@@ -565,7 +569,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                     (first['verdict'], first['basis'],
                      first['review_required']),
                     ('REVIEW', 'NONE', True))
-                self.assertEqual(first['review_reasons'], (reason,))
+                self.assertEqual(first['review_reasons'], [reason])
                 after = resolve_assessment(
                     'CONFIRMED', assessment, independent_review_done=True,
                     missing_info=['gap'])
@@ -573,7 +577,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                     (after['verdict'], after['basis'],
                      after['review_required']),
                     ('INCONCLUSIVE', 'NONE', False))
-                self.assertEqual(after['review_reasons'], (reason,))
+                self.assertEqual(after['review_reasons'], [reason])
                 self.assertEqual(after['missing_info'], ['gap'])
 
     def test_conflict_alone_forces_structured_review_and_preserves_gaps(self):
@@ -586,7 +590,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                     (first['verdict'], first['basis'],
                      first['review_required']),
                     ('REVIEW', 'NONE', True))
-                self.assertEqual(first['review_reasons'], ())
+                self.assertEqual(first['review_reasons'], [])
                 self.assertEqual(first['missing_info'],
                                  ['conflict needs independent review'])
                 after = resolve_assessment(
@@ -597,7 +601,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                     (after['verdict'], after['basis'],
                      after['review_required']),
                     ('INCONCLUSIVE', 'NONE', False))
-                self.assertEqual(after['review_reasons'], ())
+                self.assertEqual(after['review_reasons'], [])
                 self.assertEqual(after['missing_info'],
                                  ['conflict needs independent review'])
 
@@ -618,7 +622,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                         (expected_verdict, expected_basis))
                     self.assertIs(first['review_required'],
                                   expected_verdict == 'REVIEW')
-                    self.assertEqual(first['review_reasons'], ())
+                    self.assertEqual(first['review_reasons'], [])
                     self.assertEqual(first['missing_info'], [])
                     self.assertIsInstance(first['missing_info'], list)
                     after = resolve_assessment(
@@ -630,7 +634,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                     self.assertEqual(
                         (after['verdict'], after['basis']), expected_after)
                     self.assertIs(after['review_required'], False)
-                    self.assertEqual(after['review_reasons'], ())
+                    self.assertEqual(after['review_reasons'], [])
                     self.assertEqual(after['missing_info'], [])
                     # Repeating after review is idempotent for every cell.
                     self.assertEqual(
@@ -656,7 +660,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                     self.assertEqual(
                         (result['verdict'], result['basis']), expected)
                     self.assertIs(result['review_required'], False)
-                    self.assertEqual(result['review_reasons'], ())
+                    self.assertEqual(result['review_reasons'], [])
                     self.assertEqual(result['missing_info'], gaps)
                     self.assertIsNot(result['missing_info'], gaps)
         non_reproduced = {
@@ -671,7 +675,7 @@ class ResolveAssessmentTests(unittest.TestCase):
                 (result['verdict'], result['basis']),
                 ('LIKELY_TRUE', 'NONE'))
             self.assertIs(result['review_required'], False)
-            self.assertEqual(result['review_reasons'], ())
+            self.assertEqual(result['review_reasons'], [])
             self.assertEqual(result['missing_info'], gaps)
             self.assertIsNot(result['missing_info'], gaps)
 

@@ -677,7 +677,7 @@ def _build_candidate(*, text, source_ref, source, context, default_version=None,
         raw_evidence = ctx.get('report_evidence')
         if (isinstance(raw_evidence, (list, tuple))
                 and all(_nonblank(item) for item in raw_evidence)):
-            report_evidence = list(raw_evidence)
+            report_evidence = _dedupe_strings(raw_evidence)
 
     supplement_items = []
     if supplements is not None:

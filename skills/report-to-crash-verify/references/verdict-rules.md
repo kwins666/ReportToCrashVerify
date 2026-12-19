@@ -49,8 +49,9 @@ Do not strip the conflict flag by reading only `assessment["verdict"]`.
 
 `verdict.resolve_assessment(static, assessment, *, independent_review_done=False,
 missing_info=())` returns a fresh mapping with exactly `verdict`, `basis`,
-`review_required`, `review_reasons`, and `missing_info`. Before the one
-permitted review, an unresolved trigger yields `verdict='REVIEW'`,
+`review_required`, `review_reasons`, and `missing_info`; `review_reasons` and
+`missing_info` are JSON-safe lists. Before the one permitted review, an
+unresolved trigger yields `verdict='REVIEW'`,
 `basis='NONE'`, `review_required=True`; after the review it yields
 `verdict='INCONCLUSIVE'`, `basis='NONE'`, `review_required=False` with reasons
 and gaps preserved. Repeating the post-review call is idempotent. `missing_info`

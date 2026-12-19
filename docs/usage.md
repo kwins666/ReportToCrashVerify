@@ -136,8 +136,9 @@ Verdict helpers:
   the conflict flag.
 - `verdict.resolve_assessment(static, assessment, *,
   independent_review_done=False, missing_info=())` returns `verdict`, `basis`,
-  `review_required`, `review_reasons`, and `missing_info`. A first unresolved
-  review is `REVIEW`/`NONE`; after the single independent review it is
+  `review_required`, `review_reasons` (a JSON-safe list), and `missing_info`.
+  A first unresolved review is `REVIEW`/`NONE`; after the single independent
+  review it is
   `INCONCLUSIVE`/`NONE`, preserving reasons and gaps. It never promotes an
   unresolved conflict to a confirmed result.
 - `scheduler.final_decision(static_verdict, assessment, *, reviews=0,
@@ -466,6 +467,11 @@ filters and sorting change only the table rows. Features:
   Do not use the subset envelope as a new full report without explicitly
   handling the fact that its summary intentionally describes the full report.
 
+`report.render` does not read `verdict.json`: the caller projects a recorded
+verdict into display rows by setting `final_verdict` from `verdict` and
+`confirmation_type` from `basis`; counts and filters never fall back from
+`basis` to `confirmation_type`.
+
 Category derivation precedence is shared by the browser and Python summaries:
 `category`, `type`, `vulnerability_type`, `vulnerabilityType`, string
 `classification`, `classification.type`, `classification.category`,
@@ -497,7 +503,9 @@ Automated tests check the embedded data, escaping, offline resource markers,
 control hooks and static assertions about the JavaScript; the automated suite
 does not require Node. The inline script was manually syntax-checked with
 `node --check` during development, not by the test suite. A **manual browser
-run is not recorded in this revision**. Before claiming UI acceptance, perform
+run is not recorded in this revision**, and no headless Chrome smoke run is
+recorded either: the automated suite does not launch a browser. Before
+claiming UI acceptance, perform
 the separate offline acceptance: open the file with networking disabled,
 compare bars and list counts, exercise combined filters, search, sort, detail
 comparison (including detail focus after filtering/sorting), reset, and the
@@ -526,9 +534,11 @@ reports/summary.md
 reports/summary.html
 ```
 
-`create_run` creates the directories and initial state. The caller writes the
-artifact files and passes relative references to `complete_stage`. A compact
-offline sequence is:
+`create_run` creates the directories and initial state but does not auto-write
+`manifest.json`, `config.yaml`, or `environment.json`; those are caller-owned
+files in the documented artifact layout. The caller writes the artifact files
+and passes relative references to `complete_stage`. A compact offline sequence
+is:
 
 1. Normalize claims (`intake`) → validate findings → keep stable IDs.
 2. Create a fingerprinted run and add primary findings.

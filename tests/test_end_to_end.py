@@ -624,7 +624,8 @@ class OfflinePipelineTests(unittest.TestCase):
                 self.assertEqual(final['basis'], 'NONE')
                 self.assertFalse(final['review_required'])
                 self.assertEqual(final['review_reasons'],
-                                 ('EVIDENCE_CONFLICT',))
+                                 ['EVIDENCE_CONFLICT'])
+                self.assertIsInstance(final['review_reasons'], list)
             else:
                 self.assertEqual(
                     scheduler.next_action('COMPLETED', 'COMPLETED', False, 0,

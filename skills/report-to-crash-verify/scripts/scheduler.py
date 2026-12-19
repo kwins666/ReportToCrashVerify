@@ -49,7 +49,8 @@ independent_review_available=True)``
     Delegate a final combined verdict to ``verdict.resolve_assessment`` with
     ``independent_review_done=(reviews == 1)``.  The result has exactly
     ``verdict``, ``basis``, ``review_required``, ``review_reasons`` and
-    ``missing_info``.  A first unresolved review is ``REVIEW`` (internal
+    ``missing_info``; ``review_reasons`` and ``missing_info`` are fresh
+    JSON-safe lists.  A first unresolved review is ``REVIEW`` (internal
     action, never a final five-way category); the second call with
     ``reviews=1`` is ``INCONCLUSIVE`` and preserves the reasons and gaps.
     Never use it to upgrade an explicit ``INCONCLUSIVE`` action.
@@ -527,7 +528,7 @@ def final_decision(static_verdict, assessment, *, reviews=0, missing_info=(),
             'verdict': INCONCLUSIVE,
             'basis': 'NONE',
             'review_required': False,
-            'review_reasons': tuple(review_reasons),
+            'review_reasons': list(review_reasons),
             'missing_info': gaps,
         }
 

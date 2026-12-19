@@ -2,6 +2,7 @@
 
 import copy
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -116,6 +117,23 @@ class StopTests(unittest.TestCase):
             with self.subTest(position='idle', value=repr(bad)):
                 with self.assertRaises(ValueError):
                     stop(0, 0, bad)
+
+    def test_unsafe_number_magnitudes_are_rejected_as_value_error(self):
+        for value in (1e308, sys.float_info.max, 10 ** 400):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(ValueError):
+                    stop(value, 0, None)
+                with self.assertRaises(ValueError):
+                    stop(0, value, None)
+                with self.assertRaises(ValueError):
+                    stop(0, 0, value)
+                with self.assertRaises(ValueError):
+                    stop(0, 0, None, budgets={
+                        'min_duration': 300,
+                        'coverage_stagnation': 600,
+                        'max_duration': 1800,
+                        'max_total_duration': value,
+                    })
 
     def test_custom_budgets_are_validated_and_used(self):
         budgets = {
@@ -281,7 +299,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_invalid_retry_values_are_rejected(self):
         bad_values = (-1, 1.5, '2', True, False, None,
-                      float('nan'), float('inf'))
+                      float('nan'), float('inf'), 10 ** 400)
         for field in ('parse', 'agent', 'schema', 'build', 'execution',
                       'judge_rounds'):
             for bad in bad_values:
@@ -342,6 +360,63 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_config(path)
 
+    def test_duplicate_mapping_keys_are_rejected_at_every_level(self):
+        base = yaml.safe_dump(valid_config(), sort_keys=False)
+        variants = {
+            'version': base.replace(
+                'version: 1\n', 'version: 1\nversion: 1\n', 1),
+            'budgets': base.replace(
+                '  max_duration: 1800\n',
+                '  max_duration: 1800\n  max_duration: 1800\n', 1),
+            'retries': base.replace(
+                '  execution: 1\n',
+                '  execution: 1\n  execution: 1\n', 1),
+            'equivalent-value': base.replace(
+                '  max_duration: 1800\n',
+                '  max_duration: 1800\n  max_duration: 1800.0\n', 1),
+        }
+        for name, text in variants.items():
+            with self.subTest(location=name):
+                self.assertNotEqual(text, base)
+                path = self.root / f'duplicate-{name}.yaml'
+                path.write_text(text, encoding='utf-8')
+                with self.assertRaises(ValueError):
+                    load_config(path)
+
+    def test_yaml_merge_keys_are_rejected(self):
+        text = (
+            'version: 1\n'
+            'budgets:\n'
+            '  min_duration: 300\n'
+            '  coverage_stagnation: 600\n'
+            '  max_duration: 1800\n'
+            '  max_total_duration: 7200\n'
+            'retries:\n'
+            '  <<: {parse: 2, agent: 2, schema: 2, build: 2, '
+            'execution: 1, judge_rounds: 2}\n'
+        )
+        path = self.root / 'merge.yaml'
+        path.write_text(text, encoding='utf-8')
+        with self.assertRaises(ValueError):
+            load_config(path)
+
+    def test_deeply_nested_yaml_is_a_value_error(self):
+        text = (
+            'version: 1\n'
+            'budgets: ' + '[' * 2000 + ']' * 2000 + '\n'
+            'retries: {}\n'
+        )
+        path = self.root / 'deep.yaml'
+        path.write_text(text, encoding='utf-8')
+        with self.assertRaises(ValueError):
+            load_config(path)
+
+    def test_oversized_yaml_config_is_a_value_error(self):
+        path = self.root / 'oversized.yaml'
+        path.write_text('#' + 'x' * 1_100_000 + '\n', encoding='utf-8')
+        with self.assertRaises(ValueError):
+            load_config(path)
+
 
 class FakeClock:
     """Deterministic clock: tests advance it, nothing sleeps."""
@@ -398,6 +473,16 @@ class BudgetLedgerTests(unittest.TestCase):
                 self.assertEqual(ledger.charges, {'record-1': 100})
         self.assertEqual(ledger.charge('record-2', 100), 200)
         self.assertEqual(ledger.total, 200)
+
+    def test_partial_interval_and_retry_records_are_each_charged_once(self):
+        ledger = BudgetLedger()
+        self.assertEqual(ledger.charge('attempt-1-partial', 400), 400)
+        self.assertEqual(ledger.charge('attempt-2-retry', 250), 650)
+        self.assertEqual(ledger.charge('attempt-1-partial', 400), 650)
+        self.assertEqual(ledger.charge('attempt-2-retry', 250), 650)
+        self.assertEqual(ledger.charges, {
+            'attempt-1-partial': 400, 'attempt-2-retry': 250})
+        self.assertEqual(ledger.total, 650)
 
     def test_invalid_record_ids_and_durations_are_rejected_atomically(self):
         ledger = BudgetLedger()
@@ -490,20 +575,130 @@ class BudgetLedgerTests(unittest.TestCase):
         self.assertEqual(restored.budgets['max_duration'], 1800)
         self.assertIsNot(restored.budgets, snapshot['budgets'])
 
-    def test_restore_replaces_ledger_contents_and_returns_self(self):
+    def test_restore_accepts_forward_snapshot_and_is_idempotent(self):
         ledger = BudgetLedger()
         ledger.charge('old-record', 100)
-        source = BudgetLedger()
-        source.charge('new-record', 500)
-        snapshot = source.snapshot()
+        ledger.charge('shared-record', 200)
+        snapshot = ledger.snapshot()
+        snapshot['charges']['new-record'] = 500
         self.assertIs(ledger.restore(snapshot), ledger)
-        self.assertEqual(ledger.total, 500)
-        self.assertEqual(ledger.charges, {'new-record': 500})
-        self.assertEqual(ledger.charge('new-record', 500), 500)
+        self.assertEqual(ledger.total, 800)
+        self.assertEqual(ledger.charges, {
+            'old-record': 100, 'shared-record': 200, 'new-record': 500})
+        self.assertIs(ledger.restore(ledger.snapshot()), ledger)
+        self.assertEqual(ledger.total, 800)
+        self.assertEqual(ledger.charges, {
+            'old-record': 100, 'shared-record': 200, 'new-record': 500})
+        self.assertEqual(ledger.charge('new-record', 500), 800)
+        self.assertEqual(ledger.charge('retry-record', 10), 810)
+
+    def test_restore_rejects_stale_or_rewritten_snapshots_without_mutating(self):
+        ledger = BudgetLedger()
+        ledger.charge('record-1', 100)
+        previous = ledger.snapshot()
+        ledger.charge('record-2', 200)
+        current = ledger.snapshot()
+
+        missing_latest = copy.deepcopy(previous)
+        missing_prior = copy.deepcopy(current)
+        del missing_prior['charges']['record-1']
+        edited_duration = copy.deepcopy(current)
+        edited_duration['charges']['record-2'] = 199.999
+        empty_charges = copy.deepcopy(current)
+        empty_charges['charges'] = {}
+        lowered_budget = copy.deepcopy(current)
+        lowered_budget['budgets']['max_total_duration'] = 7000
+        raised_budget = copy.deepcopy(current)
+        raised_budget['budgets']['max_total_duration'] = 8000
+        forward_with_lowered_budget = copy.deepcopy(current)
+        forward_with_lowered_budget['charges']['new-record'] = 5
+        forward_with_lowered_budget['budgets']['max_duration'] = 1700
+
+        for name, snapshot in (
+                ('previous', missing_latest),
+                ('missing-prior', missing_prior),
+                ('edited-duration', edited_duration),
+                ('empty-charges', empty_charges),
+                ('lowered-budget', lowered_budget),
+                ('raised-budget', raised_budget),
+                ('forward-lowered-budget', forward_with_lowered_budget)):
+            with self.subTest(snapshot=name):
+                with self.assertRaises(ValueError):
+                    ledger.restore(snapshot)
+                self.assertEqual(ledger.snapshot(), current)
+                self.assertEqual(ledger.total, 300)
+
+    def test_restore_adopts_snapshot_into_ledger_without_charges(self):
+        budgets = {'min_duration': 1, 'coverage_stagnation': 2,
+                   'max_duration': 5, 'max_total_duration': 6}
+        source = BudgetLedger(budgets=budgets)
+        source.charge('record-1', 3)
+        source.charge('record-2', 1)
+        ledger = BudgetLedger()
+        self.assertIs(ledger.restore(source.snapshot()), ledger)
+        self.assertEqual(ledger.budgets, budgets)
+        self.assertEqual(ledger.charges, {'record-1': 3, 'record-2': 1})
+        self.assertEqual(ledger.total, 4)
+
+        empty_snapshot = BudgetLedger().snapshot()
+        empty_snapshot['budgets'] = budgets
+        empty_ledger = BudgetLedger()
+        empty_ledger.restore(empty_snapshot)
+        self.assertEqual(empty_ledger.budgets, budgets)
+        self.assertEqual(empty_ledger.charges, {})
+        self.assertIs(empty_ledger.restore(empty_snapshot), empty_ledger)
+
+    def test_zero_duration_charge_is_accounting_history(self):
+        ledger = BudgetLedger()
+        ledger.charge('zero-record', 0)
+        snapshot = ledger.snapshot()
+        snapshot['budgets']['max_total_duration'] = 8000
+        with self.assertRaises(ValueError):
+            ledger.restore(snapshot)
+        self.assertEqual(ledger.budgets['max_total_duration'], 7200)
+
+    def test_unsafe_charge_magnitudes_leave_the_ledger_unchanged(self):
+        ledger = BudgetLedger()
+        ledger.charge('kept-record', 10)
+        before = ledger.snapshot()
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                with self.assertRaises(ValueError):
+                    ledger.charge('huge-record', 1e308)
+                self.assertEqual(ledger.snapshot(), before)
+        for value in (1e308, sys.float_info.max, 10 ** 400):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(ValueError):
+                    ledger.charge('huge-record', value)
+                self.assertEqual(ledger.snapshot(), before)
+
+    def test_charge_rejects_non_finite_prospective_total_atomically(self):
+        half = sys.float_info.max / 2
+        ledger = BudgetLedger()
+        self.assertEqual(ledger.charge('first', half), half)
+        self.assertEqual(ledger.charge('second', half), sys.float_info.max)
+        before = ledger.snapshot()
+        with self.assertRaises(ValueError):
+            ledger.charge('third', half)
+        self.assertEqual(ledger.snapshot(), before)
+        self.assertEqual(ledger.total, sys.float_info.max)
+
+    def test_restore_rejects_non_finite_prospective_total_atomically(self):
+        half = sys.float_info.max / 2
+        ledger = BudgetLedger()
+        ledger.charge('first', half)
+        ledger.charge('second', half)
+        before = ledger.snapshot()
+        snapshot = copy.deepcopy(before)
+        snapshot['charges']['third'] = half
+        with self.assertRaises(ValueError):
+            ledger.restore(snapshot)
+        self.assertEqual(ledger.snapshot(), before)
+        with self.assertRaises(ValueError):
+            BudgetLedger.from_snapshot(snapshot)
 
     def test_malformed_snapshots_are_rejected_without_changing_the_ledger(self):
         ledger = BudgetLedger()
-        ledger.charge('kept-record', 100)
         before = ledger.snapshot()
         source = BudgetLedger()
         source.charge('record-1', 500)
@@ -526,7 +721,8 @@ class BudgetLedgerTests(unittest.TestCase):
         snapshot['charges'] = []
         bad_snapshots.append(snapshot)
         for bad_charge in (-1, True, False, '10', None, float('nan'),
-                           float('inf')):
+                           float('inf'), 1e308, sys.float_info.max,
+                           10 ** 400):
             snapshot = copy.deepcopy(good)
             snapshot['charges']['record-1'] = bad_charge
             bad_snapshots.append(snapshot)
@@ -535,7 +731,7 @@ class BudgetLedgerTests(unittest.TestCase):
             snapshot['charges'] = {bad_id: 10}
             bad_snapshots.append(snapshot)
         for bad_budget in (-1, True, '300', None, float('nan'),
-                           float('inf')):
+                           float('inf'), 1e308, 10 ** 400):
             snapshot = copy.deepcopy(good)
             snapshot['budgets']['max_duration'] = bad_budget
             bad_snapshots.append(snapshot)
@@ -856,7 +1052,7 @@ class RetryPolicyTests(unittest.TestCase):
                     retry_limit(kind)
                 with self.assertRaises(ValueError):
                     can_retry(kind, 0)
-        for attempts in (-1, True, False, 1.0, '1', None):
+        for attempts in (-1, True, False, 1.0, '1', None, 10 ** 400):
             with self.subTest(attempts=repr(attempts)):
                 with self.assertRaises(ValueError):
                     can_retry('parse', attempts)

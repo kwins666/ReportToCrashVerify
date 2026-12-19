@@ -17,13 +17,20 @@ Task 7 API for Tasks 8-9
     TASK_LIMIT (``elapsed >= max_duration``), then STAGNATION
     (``elapsed >= min_duration`` and ``idle is not None`` and
     ``idle >= coverage_stagnation``), else ``None``.  Values must be finite,
-    non-negative numbers (booleans and other types raise ``ValueError``).
+    non-negative numbers no larger than half the largest finite float;
+    larger values, booleans and other types raise ``ValueError`` before any
+    arithmetic.
     ``idle=None`` can never trigger stagnation.  ``budgets`` defaults to the
     bundled config; when given it must be a complete valid budget mapping.
 
 ``load_config(path=None)`` and ``validate_config(value)``
-    Load YAML with ``yaml.safe_load`` only and validate the complete document
-    (no partial overrides).  The document has exactly three required keys:
+    Load YAML with a ``yaml.SafeLoader`` subclass and validate the complete
+    document (no partial overrides).  Duplicate mapping keys at every nesting
+    level, YAML merge keys (``<<``) and arbitrary YAML object tags raise
+    ``ValueError``; duplicate keys are checked on the composed nodes before
+    construction (equivalent constructed keys are also refused).  Documents
+    over 1 MiB and excessively deep YAML fail with ``ValueError`` rather than
+    a raw parser recursion error.  The document has exactly three required keys:
     ``version`` (exactly 1), ``budgets`` and ``retries``; each section has
     exactly the keys listed in the bundled ``config/defaults.yaml``.
     Missing/unknown keys, bools, wrong types, non-finite or negative numbers
@@ -48,11 +55,16 @@ Task 7 API for Tasks 8-9
     the caller supplies elapsed/idle (fake clock), this module never sleeps.
     ``snapshot()`` returns a JSON-safe ``{'version': 1, 'budgets': {...},
     'charges': {record_id: duration}}`` mapping.  ``restore(snapshot)``
-    validates and atomically replaces the ledger's budgets and charges and
-    returns ``self``; ``from_snapshot(snapshot)`` returns a new ledger.
-    ``save(path)`` atomically writes JSON via ``state.save``; ``load(path)``
-    uses ``state.load`` and returns a new ledger.  Restoring never resets
-    prior charges, and a malformed snapshot leaves the ledger unchanged.
+    validates and monotonically merges the snapshot, returning ``self``.  A
+    fresh ledger with no charge history may adopt the snapshot's budgets and
+    charges; after any charge history the budgets must be exactly equal, every
+    previously charged record must remain with the same duration, and the
+    snapshot may only add new record IDs.  Stale, rewritten, missing-record,
+    re-budgeted or overflowing snapshots raise ``ValueError`` without
+    changing the ledger; replaying the same snapshot is idempotent.
+    ``from_snapshot(snapshot)`` returns a new ledger, and ``load(path)`` reads
+    the latest authoritative checkpoint via ``state.load`` into a new ledger.
+    ``save(path)`` atomically writes JSON via ``state.save``.
 
 ``execution_gate(request)``
     Return ``{'decision': ..., 'reason': ...}`` for a pure authorization and
@@ -83,7 +95,9 @@ Task 7 API for Tasks 8-9
     missing environment is ``BLOCKED``/``UNKNOWN_ENVIRONMENT``; invalid mode
     is ``BLOCKED``/``INVALID_MODE``.  Mode and environment are normalized for
     surrounding whitespace and case.  This gate is a decision helper only: it
-    never constructs commands and its request has no field for one.
+    never constructs commands and its request has no field for one.  Only
+    ``ALLOW`` permits execution; ``NEED_AUTHORIZATION`` requests permission
+    and every non-ALLOW decision is non-executable.
 
 ``can_retry(kind, attempts, last_error=None, previous_error=None, *,
 new_evidence=False, config=None)`` and ``retry_limit(kind, *, config=None)``
@@ -100,15 +114,23 @@ new_evidence=False, config=None)`` and ``retry_limit(kind, *, config=None)``
 """
 
 import math
-from collections.abc import Mapping
+import sys
+from collections.abc import Hashable, Mapping
 from pathlib import Path
 
 import yaml
+from yaml.constructor import ConstructorError
 
 
 DEFAULT_CONFIG_PATH = (
     Path(__file__).resolve().parent.parent / 'config' / 'defaults.yaml')
 CONFIG_VERSION = 1
+
+# Reject numbers whose pairwise sum could overflow a finite float before any
+# budget/charge arithmetic.  Larger integers are refused before conversion to
+# float (``math.isfinite`` would raise a raw OverflowError for those).
+_MAX_SAFE_NUMBER = sys.float_info.max / 2
+_MAX_CONFIG_BYTES = 1_048_576
 
 TOTAL_LIMIT = 'TOTAL_LIMIT'
 TASK_LIMIT = 'TASK_LIMIT'
@@ -201,10 +223,12 @@ _RETRY_CONFIG_KEY = {
 def _nonnegative_number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f'{label} must be a number')
-    if not math.isfinite(value):
-        raise ValueError(f'{label} must be finite')
     if value < 0:
         raise ValueError(f'{label} must be non-negative')
+    if value > _MAX_SAFE_NUMBER:
+        raise ValueError(f'{label} must be within the safe numeric range')
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f'{label} must be finite')
     return value
 
 
@@ -213,6 +237,8 @@ def _nonnegative_int(value, label):
         raise ValueError(f'{label} must be an integer')
     if value < 0:
         raise ValueError(f'{label} must be non-negative')
+    if value > _MAX_SAFE_NUMBER:
+        raise ValueError(f'{label} must be within the safe numeric range')
     return value
 
 
@@ -264,18 +290,93 @@ def validate_config(value):
     }
 
 
+def _reject_duplicate_yaml_keys(root):
+    """Inspect composed nodes before construction for duplicate/merge keys."""
+    seen = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        marker = id(node)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        if isinstance(node, yaml.MappingNode):
+            keys = set()
+            for key_node, value_node in node.value:
+                if key_node.tag == 'tag:yaml.org,2002:merge':
+                    raise ValueError('YAML merge keys are not supported')
+                if not isinstance(key_node, yaml.ScalarNode):
+                    raise ValueError('YAML mapping keys must be scalars')
+                token = (key_node.tag, key_node.value)
+                if token in keys:
+                    raise ValueError(
+                        f'duplicate YAML mapping key: {key_node.value!r}')
+                keys.add(token)
+                stack.append(value_node)
+        elif isinstance(node, yaml.SequenceNode):
+            stack.extend(node.value)
+
+
+class _UniqueKeySafeLoader(yaml.SafeLoader):
+    """SafeLoader that refuses duplicate and merge keys before construction."""
+
+    def construct_document(self, node):
+        if node is not None:
+            _reject_duplicate_yaml_keys(node)
+        return super().construct_document(node)
+
+    def construct_mapping(self, node, deep=False):
+        # The composed-node check above catches literal duplicates first.
+        # This second check refuses keys that become equal after safe scalar
+        # resolution (for example ``1`` and ``true``, or ``1800`` and
+        # ``1800.0``), which PyYAML would otherwise silently overwrite.
+        if not isinstance(node, yaml.MappingNode):
+            raise ConstructorError(
+                None, None,
+                'expected a mapping node, but found %s' % node.id,
+                node.start_mark)
+        mapping = {}
+        for key_node, value_node in node.value:
+            if key_node.tag == 'tag:yaml.org,2002:merge':
+                raise ConstructorError(
+                    'while constructing a mapping', node.start_mark,
+                    'YAML merge keys are not supported', key_node.start_mark)
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise ConstructorError(
+                    'while constructing a mapping', node.start_mark,
+                    'found an unhashable key', key_node.start_mark)
+            if key in mapping:
+                raise ConstructorError(
+                    'while constructing a mapping', node.start_mark,
+                    f'found duplicate key {key!r}', key_node.start_mark)
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
 def load_config(path=None):
-    """Load a YAML policy with ``yaml.safe_load`` and validate every field.
+    """Load a YAML policy with a safe loader and validate every field.
 
     ``path=None`` loads the bundled defaults.  Unknown or missing keys,
     invalid numbers, and contradictory bounds raise ``ValueError``.  The
     returned plain dict is a fresh copy and cannot affect a later load.
+    Duplicate mapping keys at every nesting level, YAML merge keys (``<<``)
+    and arbitrary YAML object tags raise ``ValueError``.  Duplicate keys are
+    checked on the composed nodes before construction, and keys that become
+    equal after scalar resolution are refused during mapping construction.
+    Documents larger than 1 MiB and excessively deep YAML also fail with
+    ``ValueError`` instead of leaking parser recursion errors.
     """
     target = DEFAULT_CONFIG_PATH if path is None else Path(path)
     text = target.read_text(encoding='utf-8')
+    if len(text.encode('utf-8')) > _MAX_CONFIG_BYTES:
+        raise ValueError(
+            f'YAML config exceeds {_MAX_CONFIG_BYTES} bytes')
     try:
-        value = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+        value = yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except ValueError:
+        raise
+    except (yaml.YAMLError, RecursionError, OverflowError) as exc:
         raise ValueError(f'invalid YAML config: {exc}') from None
     return validate_config(value)
 
@@ -467,6 +568,17 @@ def _check_record_id(record_id):
     return record_id
 
 
+def _checked_total(charges):
+    """Return a finite float total, or ``ValueError`` without overflow."""
+    try:
+        total = math.fsum(charges)
+    except (OverflowError, ValueError):
+        raise ValueError('cumulative budget total is not finite') from None
+    if not math.isfinite(total):
+        raise ValueError('cumulative budget total is not finite')
+    return total
+
+
 def _parse_snapshot(snapshot):
     """Validate a ledger snapshot and return ``(budgets, charges)`` copies."""
     if not isinstance(snapshot, Mapping):
@@ -486,6 +598,7 @@ def _parse_snapshot(snapshot):
     for record_id, duration in raw_charges.items():
         record_id = _check_record_id(record_id)
         charges[record_id] = _nonnegative_number(duration, 'charge duration')
+    _checked_total(charges.values())
     return budgets, charges
 
 
@@ -507,10 +620,17 @@ class BudgetLedger:
     used here.  ``remaining`` is the total budget still available.
 
     ``snapshot()`` returns a JSON-safe ``{'version', 'budgets', 'charges'}``
-    mapping.  ``restore(snapshot)`` validates it and replaces every field of
-    this ledger atomically; ``from_snapshot`` returns a fresh ledger.
-    ``save(path)`` / ``load(path)`` use the workspace module's atomic JSON
-    writer and strict loader.  Restoring never resets prior charges.
+    mapping.  ``restore(snapshot)`` validates it and merges it monotonically:
+    a fresh ledger with no charge history may adopt its budgets and charges,
+    while a ledger with any charge history accepts only the same budgets,
+    every previously charged record with an unchanged duration, and new
+    record IDs added on top.  Stale, rewritten, missing-record or re-budgeted
+    snapshots raise ``ValueError`` and leave the ledger unchanged; replaying
+    the same snapshot is idempotent.  ``from_snapshot`` and ``load(path)``
+    build a new ledger from a snapshot (``load`` reads the latest
+    authoritative checkpoint through the workspace module's strict JSON
+    loader); they never downgrade an existing ledger.  ``save(path)`` uses
+    that module's atomic writer.  Restoring never resets prior charges.
     """
 
     def __init__(self, budgets=None, *, config=None):
@@ -524,6 +644,7 @@ class BudgetLedger:
             budgets = _validate_budgets(budgets)
         self._budgets = budgets
         self._charges = {}
+        self._has_history = False
 
     @property
     def budgets(self):
@@ -538,7 +659,7 @@ class BudgetLedger:
     @property
     def total(self):
         """Return the cumulative charged duration across the whole run."""
-        return math.fsum(self._charges.values())
+        return _checked_total(self._charges.values())
 
     @property
     def remaining(self):
@@ -555,8 +676,10 @@ class BudgetLedger:
                 raise ValueError(
                     'record id was already charged with a different duration')
             return self.total
+        new_total = _checked_total((*self._charges.values(), duration))
         self._charges[record_id] = duration
-        return self.total
+        self._has_history = True
+        return new_total
 
     def evaluate(self, elapsed, idle=None):
         """Return :func:`stop` for this ledger's cumulative total."""
@@ -571,10 +694,33 @@ class BudgetLedger:
         }
 
     def restore(self, snapshot):
-        """Validate ``snapshot`` and replace this ledger's state with it."""
+        """Validate ``snapshot`` and monotonically merge it into this ledger.
+
+        A fresh ledger with no charge history adopts the snapshot.  After any
+        charge history, budgets must be exactly equal, every previously
+        charged record must still be present with its original duration, and
+        the snapshot may only add new record IDs.  Rejected snapshots and
+        non-finite prospective totals leave every field unchanged.
+        """
         budgets, charges = _parse_snapshot(snapshot)
+        if self._has_history:
+            if budgets != self._budgets:
+                raise ValueError(
+                    'cannot change budgets after charge history')
+            for record_id, duration in self._charges.items():
+                candidate = charges.get(record_id, _MISSING)
+                if candidate is _MISSING:
+                    raise ValueError(
+                        'snapshot is missing previously charged record '
+                        f'{record_id!r}')
+                if candidate != duration:
+                    raise ValueError(
+                        'snapshot changed the duration of previously charged '
+                        f'record {record_id!r}')
+        _checked_total(charges.values())
         self._budgets = budgets
         self._charges = charges
+        self._has_history = True
         return self
 
     @classmethod
@@ -583,6 +729,7 @@ class BudgetLedger:
         budgets, charges = _parse_snapshot(snapshot)
         ledger = cls(budgets=budgets)
         ledger._charges = charges
+        ledger._has_history = bool(charges)
         return ledger
 
     def save(self, path):

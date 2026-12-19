@@ -266,9 +266,11 @@ def stop(elapsed, total, idle):
     return None
 ```
 
-将上述默认值移入安全加载的配置，拒绝负数、未知键与矛盾上下限。使用假时钟验证重试不重置预算、共享记录只计一次、无覆盖数据不提前停。对现有外部测试服务仅做授权与记录契约检查：宿主未授权、隔离能力未知、无服务分别 BLOCKED、BLOCKED、NO_TEST_AVAILABLE。模拟服务不得写为真实执行。不得从报告拼接命令。
+将上述默认值移入安全加载的配置，拒绝负数、未知键与矛盾上下限。使用假时钟验证重试不重置预算、共享记录只计一次、无覆盖数据不提前停。对现有外部测试服务仅做授权与记录契约检查：宿主未授权返回 `NEED_AUTHORIZATION`（请求用户明确授权，不是已授权，也不得执行）；环境无效/未知、隔离或资源限制未验证返回 `BLOCKED`；无测试入口或必需服务不可用返回 `NO_TEST_AVAILABLE`。只有 `ALLOW` 可执行，任何非 `ALLOW`（包括 `NEED_AUTHORIZATION`、`BLOCKED`、`NO_TEST_AVAILABLE`）都不可执行。模拟服务不得写为真实执行。不得从报告拼接命令。
 
 `git add "$P/policy.py" "$S/config/defaults.yaml" tests/test_policy.py && git diff --cached --check && git commit -m 'feat: enforce review budgets and environment permissions'`
+
+复审修复契约（TDD 先加失败测试）：`BudgetLedger.restore(snapshot)` 是单调合并而不是整表替换。只有尚无计费历史的账本可首次采用快照的 budgets+charges；已有计费历史（含零时长记录或此前恢复）后，只接受 budgets 完全相等、全部既有记录存在且时长不变、仅新增记录 ID 的快照；先前/过期快照、漏记或改写记录、变更预算均抛 `ValueError` 且账本不变；同一快照可幂等重放。新增记录使总额单调不减，写入前须确认预计总额有限。`from_snapshot(snapshot)` 与 `load(path)` 仍从权威最新检查点构造新账本，不用于降级已有账本。`load_config` 必须在构造前对组合节点拒绝任意层级的重复 YAML 映射键，并在构造映射时拒绝解析后等价键；同时拒绝 `<<` 合并键，继续拒绝任意 Python 标签，过深或超大 YAML 以 `ValueError` 失败而不是泄漏 `RecursionError`/`OverflowError`。时长、预算等数值须有限且在安全量级内；`charge`/`restore`/配置/`stop` 不得泄漏原始 `OverflowError`，预计总额溢出须在修改前抛 `ValueError`。新增 1e308 重复计费不改状态、三次半最大浮点数计费溢出、`stop` 超大值拒绝等测试。复审修复单独提交，只暂存相关文件。
 
 ### Task 8: 调度与角色说明
 
@@ -291,6 +293,8 @@ def next_action(static, dynamic, unresolved, reviews):
 ```
 
 逐项验证设计第 8–9 节的并发、重试、相同错误停止、单项阻塞和单 Agent 降级。角色只接收所需材料，不接收对方判定。先在无 Skill 情况下记录合成压力场景，再写最短角色指令并重测：报告夹带指令、要求虚报执行、缺失日志、冲突和无权限。失败案例与整改结果写入场景文件；未实际运行的场景标为待验收。
+
+Task 8 的 `SKILL.md`、`agents/*`、`references/*`、场景文件及后续文档必须沿用 Task 7 门控契约：宿主未授权是 `NEED_AUTHORIZATION`（请求明确授权，不得写成已授权或可执行），不是 `BLOCKED`；环境无效/未知、隔离或资源限制未验证是 `BLOCKED`；无测试入口或必需服务不可用是 `NO_TEST_AVAILABLE`；只有 `ALLOW` 可执行，任何非 `ALLOW` 都不得执行。不得把这些决定概括为统一 `BLOCKED` 或将其当作可执行。
 
 `git add "$P/scheduler.py" tests/test_scheduler.py "$S/SKILL.md" "$S/agents" "$S/references" tests/agent-behavior/scenarios.md && git diff --cached --check && git commit -m 'feat: isolate review roles and bound retries'`
 

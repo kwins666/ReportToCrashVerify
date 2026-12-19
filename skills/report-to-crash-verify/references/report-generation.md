@@ -1,0 +1,130 @@
+# Report generation and publication
+
+Load this reference after verdicts are recorded. Reports are deterministic
+views of recorded data, not a place to infer a new verdict. The same
+complete, validated row list must drive the JSON, Markdown, and HTML views.
+
+## Artifacts and versions
+
+Keep the run layout under
+`.report-to-crash-verify/runs/<run-id>/`: `input/`, `manifest.json`,
+`config.yaml`, `environment.json`, `state.json`, `logs/`,
+`findings/<id>/finding.json`, `findings/<id>/static/result.json`,
+`findings/<id>/dynamic/result.json`, `findings/<id>/verdict.json`,
+`findings/<id>/report.md`, and `reports/summary.{md,json,html}`. Carry the run
+ID, source/report version, environment, duration, and evidence versions so
+each conclusion is traceable.
+
+Version constants are separate: state schema `state.STATE_VERSION == 1`,
+fingerprint version `state.FINGERPRINT_VERSION == 1`, policy config
+`policy.CONFIG_VERSION == 1`, budget ledger `policy.LEDGER_VERSION == 1`, and
+scheduler retry ledger `scheduler.RETRY_LEDGER_VERSION == 1`. Schemas declare
+JSON Schema Draft 2020-12. Never mix evidence of different versions in one
+report; invalidate stale evidence with `state.invalidate` and keep history.
+
+## Safe rendering API
+
+`report.render(rows)` accepts one **complete list** of record mappings and
+returns exactly a dict with string keys `json`, `md`, and `html`. It is
+offline and deterministic: no network, no execution, no remote resources.
+It computes presentation summary counts and never computes a verdict from
+`static_verdict`, `dynamic_verdict`, or any other field.
+
+Input contract:
+
+- `rows` is a list (not a tuple or mapping) of mappings. Every row needs a
+  unique non-blank string `id` and non-blank `title`. `duplicate_of` is
+  optional and must be `None` or a non-blank string.
+- After all IDs are collected, every non-`None` `duplicate_of` must point to
+  an existing **primary** row in the same full list whose own `duplicate_of`
+  is `None`. Dangling targets, self references, chains, and cycles raise
+  `ValueError` naming the row index. Duplicate links are not followed
+  transitively.
+- All nested values must be JSON-safe (string-keyed mappings, lists/tuples,
+  finite numbers, booleans, `None`); strings must be valid UTF-8 and nesting
+  is limited to 100 container levels. Invalid input names the row index.
+- `final_verdict` and `confirmation_type` are optional. Missing, `None`,
+  unknown, or wrongly typed values are not converted into a verdict.
+
+The JSON envelope is UTF-8 text with exactly top-level keys `summary` and
+`rows` (sorted keys, two-space indentation, final newline). `rows` are the
+canonical copies in input order. `summary` has exactly these keys:
+`total_records`, `unique_primaries`, `duplicates`, `incomplete`,
+`verdict_distribution`, and `confirmation_types`.
+`verdict_distribution` has exact counts for the five final categories;
+`confirmation_types` has exact counts for `STATIC_ONLY`, `DYNAMIC_ONLY`,
+`BOTH`, and `NONE`. Only unique primaries contribute to the verdict
+distribution and `incomplete`; duplicate rows have their own final verdict
+ignored. Invariants are
+`total_records == unique_primaries + duplicates` and
+`unique_primaries == sum(verdict_distribution.values()) + incomplete`.
+For `final_verdict`, a value counts only when it is an exact case-sensitive
+category string; missing, `None`, `REVIEW`, lowercase, unknown, or non-string
+values are incomplete and belong to no category. `confirmation_type` is
+counted separately over unique primaries: only an exact recognized string is
+counted, and missing/unrecognized/mistyped values are ignored there without
+changing `incomplete`.
+
+The Markdown output is human-readable summary plus per-row detail. Plain
+dynamic text is HTML-escaped, markdown punctuation is escaped, newlines become
+character references, and bare URL/email autolink candidates are neutralized
+inside renderer-created code spans. The HTML output is one self-contained
+document with inline CSS, escaped summary/detail text, and the canonical JSON
+in an escaped `<script type="application/json" data-rows>` block. It contains
+no executable JavaScript and loads no remote resources. Report text is shown
+as text.
+
+## Full-list rendering, filtering, and export
+
+Validate and render the **complete** row list once. Any filtering, searching,
+sorting, or export must operate on the already-validated rows:
+
+```python
+import json
+from report import render
+
+out = render(complete_rows)
+payload = json.loads(out["json"])
+export_rows = [row for row in payload["rows"] if row.get("final_verdict") == "CONFIRMED"]
+```
+
+Do the equivalent only inside the browser using the already-rendered complete
+rows. Never pass a filtered subset back to `report.render`: its primary row
+may be missing, leaving a `duplicate_of` reference dangling and the render
+correctly rejected. If you export a subset, preserve the original summary or
+explicitly mark it as a subset, and include the rows needed to resolve every
+reference. Do not recompute counts from a filtered subset as if it were the
+full report. No filtering UI is implemented in this revision of `report.py`;
+do not claim that one exists.
+
+## Redaction is the caller's responsibility
+
+`report.render` is a presentation layer, not a secret sanitizer. Build public
+display rows only after redacting secrets, personal data, raw logs, and
+unsafe free text. In particular:
+
+- At any depth, mapping keys normalized case-insensitively by removing
+  spaces, hyphens, and underscores that match a known raw-log-like name are
+  replaced by the fixed string `[redacted raw log]`. This includes `log`,
+  `logs`, `raw_log`, `log_text`, `raw_output`, `stdout`, `stderr`, `trace`,
+  `traceback`, `test_log`, `command_output`, and their plural/compound forms.
+  This is key-name detection only, not content scanning.
+- Generic `output`/`outputs` values are **kept** and must already be safe.
+  Reference fields such as `log_ref`, `log_refs`, `source_ref`,
+  `evidence_refs`, and `trace_ref` are kept verbatim and shown; their text
+  must also be safe. Titles, descriptions, notes, reasons, and all other free
+  text are not scanned for secrets and are rendered as supplied.
+- Do not put raw logs in a public row at all. Link to a separately controlled
+  log reference only after confirming the reference itself is safe to
+  publish. The placeholder is a limited structural guard, not proof that the
+  row is redacted.
+
+## Final consistency checks
+
+Before publishing, check that the same IDs and counts appear in all three
+formats, duplicate references resolve in the full list, every conclusion
+cites recorded evidence, every execution claim has durable logs, conflicts
+and unresolved items are visible, and no evidence version was mixed. Record
+the report's generated files under `reports/`; render is pure and does not
+write files. Report the limitations of the run (for example no live test
+service integration) rather than presenting missing work as complete.

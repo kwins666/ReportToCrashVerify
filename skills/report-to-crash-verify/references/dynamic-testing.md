@@ -1,0 +1,170 @@
+# Dynamic testing and execution records
+
+Load this reference before any dynamic phase. Dynamic work here is
+**authorized engineering robustness testing**, not exploit development.
+Never derive a command string, arguments, input file, or payload from report
+text. Never write a targeted crash trigger or exploit. Use only an approved
+existing fuzz/robustness suite or benign public-API robustness tests whose
+selection follows the public API contract and project test rules. Any
+execution must be authorized and use recorded evidence.
+
+## Current implementation boundary
+
+The offline MVP has **no live runner, fuzzing engine, sandbox controller, or
+general command-execution interface**. `policy`, `observations`, `state`, and
+`scheduler` provide gates, budget accounting, record shapes, status rules, and
+ORCHESTRATION ONLY. They do not run a build, test, fuzz target, or service.
+Do not describe a fuzz campaign or test run as done because a design document
+or report says so. If the approved service integration is missing, report that
+gap and leave the dynamic result as a limitation; do not simulate logs or
+execution. Live running requires a separately confirmed environment and
+service contract.
+
+## Authorization and environment gate
+
+Before scheduling or running any dynamic step, call
+`policy.execution_gate(request)` with exactly these fields (unknown fields,
+including any `command`, fail closed as `BLOCKED`/`INVALID_REQUEST`):
+
+```python
+decision = policy.execution_gate({
+    "mode": "AUTO",                    # or "INTERACTIVE"
+    "environment": "specified_isolated",  # existing_isolated | host | unknown
+    "authorized": False,               # explicit user/interactive confirmation
+    "isolation_verified": True,        # reliable capability evidence
+    "test_available": True,            # approved compliant entry exists
+    "service_required": False,
+    "service_available": None,
+})
+```
+
+`ALLOW` is the only executable decision. Keep the non-allow decisions
+distinct: `NEED_AUTHORIZATION` asks for explicit permission (including any
+host execution; never call it already authorized); `BLOCKED` covers an
+unknown/invalid environment or unverified isolation/resource limits, and
+must not be executed; `NO_TEST_AVAILABLE` means no approved test entry or a
+required service is unavailable/unknown. Auto mode still asks for host use,
+missing authorization, ambiguity, and out-of-scope actions. Host execution is
+forbidden by default in both modes and requires explicit host authorization.
+Preferred order is user-specified isolated, existing isolated, then host only
+with explicit authorization. If isolation or CPU/memory/time controls cannot
+be established, report the gap and pause; do not silently fall back. The
+gate never constructs or accepts a command.
+
+In interactive mode, an isolated environment also needs explicit confirmation
+in `authorized`. In auto mode, a verified user-specified or existing isolated
+environment may proceed without a new confirmation. A missing test entry or
+unavailable required service is `NO_TEST_AVAILABLE`. Only `ALLOW` permits
+proceeding; otherwise checkpoint the dynamic stage as a limitation (for
+example `BLOCKED` with a limitation for an unverified environment, or
+`SKIPPED`/`FAILED` with the reason when the gap is terminal). A branch
+`BLOCKED` awaits the user; it is not a verdict and not evidence of success.
+
+## Budgets and retries
+
+Defaults from `config/defaults.yaml` are at least 300 s before stagnation may
+stop, 600 s of no new coverage, 1800 s per task, and 7200 s cumulative per
+report run; ASan/UBSan are requested by default, LSan when available, MSan/TSan
+only as a separate configuration. Network is off by default; enforce CPU,
+memory, and time limits and use independent build/log directories.
+
+`policy.stop(elapsed, total, idle=None)` returns `TOTAL_LIMIT`, `TASK_LIMIT`,
+`STAGNATION`, or `None`, in that priority. `idle=None` (no reliable coverage
+data) cannot trigger stagnation. Use `policy.BudgetLedger` for the cumulative
+run budget: `charge(record_id, duration)` is idempotent for the same record,
+rejects a changed duration, and has no reset; retries and recovery add new
+record IDs (shared records are charged once). `evaluate(elapsed, idle)` uses
+the ledger total. `snapshot()`/`restore()` preserve a monotonic history;
+never reset or decrement it. Retries never reset elapsed budget. Do not sleep
+or invent a clock in these helpers; callers supply actual elapsed/idle values.
+
+Retry limits are enforced through `scheduler.record_attempt` /
+`retry_allowed` / `policy.can_retry`: parse/build/agent/schema each allow two
+retries, execution allows one retry, and judge is limited to two rounds total.
+Two consecutive equal non-blank errors with no new evidence stop retrying even
+if numeric budget remains; new evidence lifts only that repeated-error stop,
+never the numeric limit. Use `scheduler.new_retry_ledger()` and persist its
+JSON-safe result.
+
+## Scheduling build and test
+
+`scheduler.schedule(state, running=..., completed=..., rotation=...,
+platform_limits=..., global_limits=...)` returns `{"start", "rotation",
+"limits"}`. It maps `state.ready_actions` to jobs: a `build` job precedes the
+`test` job (the test's dependency is build completion, not mere selection).
+Defaults cap 4 agent jobs (static/test/judge), 3 active findings, 1 build, 1
+test, and 2 judges; platform/global limits can only lower these. Zero caps
+are valid. Persist `rotation` for round-robin fairness. `jobs_for_state`/
+`schedule` must not yield a judge while a branch is PENDING, RUNNING, or
+INTERRUPTED; a BLOCKED branch awaits the user. `state.ready_actions` is
+structural readiness, not proof that logs or results are reusable.
+
+## Recording an execution honestly
+
+`observations.record_observation(collection_status, process_exit_code,
+target_status, covered, related)` returns keys `collection_status`,
+`process_exit_code`, `target_status`, `covered`, `related`,
+`dynamic_verdict`, and `evidence_conflict`. It never executes anything.
+`collection_status` is `COMPLETED`, `FAILED`, or `INTERRUPTED`;
+`process_exit_code` is `None` or an exact integer and is preserved separately
+from collection and target status. `target_status` is normalized from the
+execution statuses. Flags are exact `True`/`False`/`None`:
+
+- `covered=True` only with reliable evidence that the **target line/logic was
+  covered**. A function hit, partial coverage, or unknown line coverage is
+  not reliable target coverage (`None`); reliable non-coverage is `False`.
+  `observations.coverage_flag(level)` maps `full`, `fully_covered`,
+  `target_covered` to `True`; `uncovered`, `none` to `False`; and
+  `function_only`, `partial`, `unknown` to `None`.
+- `related` is the independently reviewed judgement that an observed anomaly
+  is this finding's target. Unrelated anomalies are not confirmation.
+
+`observations.classify(status, covered, related)` and
+`observations.assess(...)` implement the conservative rules:
+`BUILD_FAILED`, `EXECUTION_FAILED`, and `NO_TEST_AVAILABLE` propagate; other
+non-`COMPLETED` statuses yield `INCONCLUSIVE`. Only a completed run with a
+related anomaly can be `REPRODUCED`. `NOT_REPRODUCED` requires reliable target
+coverage and no related anomaly; `COVERAGE_UNKNOWN` is not
+`NOT_REPRODUCED`. When `related=True` and reliable coverage is `False`, the
+result is `INCONCLUSIVE` with `evidence_conflict=True`; route it to review.
+Do not look at the static verdict before deciding the dynamic result; the test
+reviewer must not receive the static verdict.
+
+## Evidence document and checkpoints
+
+Save the dynamic evidence document at
+`findings/<finding-id>/dynamic/result.json` and validate it with
+`intake.validate_document("evidence", document)`. It must include a
+`dynamic` review conforming to `schemas/evidence.schema.json`: an observation
+with the required keys above (plus optional `coverage`), and optional
+`duration_ms`, `stop_reason`, `log_refs`, `limitations`, `environment`,
+`configuration`, `observations`, and `extensions`. `log_refs` must point to
+durable, non-empty log artifacts actually produced; a list alone is not proof.
+Record actual sanitizer/config settings, effective limitations, covered
+functions/lines/unknown, duration, stop reason, and raw exit code.
+
+As with static evidence, the schema document's string source `version` and
+its citation `refs` are distinct from the `state` stage checkpoint envelope.
+Call `state.complete_stage(run_state, finding_id, "dynamic",
+refs=["findings/<id>/dynamic/result.json", "logs/<actual-log>"],
+evidence={...}, path=state_path)`; state stamps its numeric version and stage
+fingerprint and requires a non-empty ref list. Before reusing, call
+`state.stage_is_reusable` with a validator that checks the schema document,
+finding/version, and log files. Never claim execution without those durable
+logs and records. Missing logs mean the execution claim is unsupported.
+
+Redaction is the caller's responsibility: logs, source excerpts, paths, and
+free text may contain secrets or personal data. Redact before any public
+display row. The renderer's raw-log key placeholders are only a narrow
+structural guard; `log_ref` and other reference text are not sanitized.
+
+## Failure isolation
+
+One blocked, skipped, or failed finding does not block independent findings.
+Record a non-blank limitation in the stage error (or leave BLOCKED for a user
+decision); a terminal limitation resolves judge readiness structurally but is
+never reusable evidence and never confirmation. A failed build or collection
+is a recorded gap, not a reproduced vulnerability. Preserve the exact error
+for retry decisions: use `scheduler.record_attempt` before another attempt,
+and stop on the same error twice without new evidence. Any schema error is
+isolated to that record; never silently rewrite or fabricate it.

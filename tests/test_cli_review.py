@@ -8,7 +8,8 @@ import unittest
 from pathlib import Path
 
 from cli_support import SCRIPTS, call, call_script, invoke, reply_from
-from intake import validate_verdict
+import state
+from intake import validate_document, validate_verdict
 from observations import record_observation
 
 
@@ -271,6 +272,66 @@ class ReviewCliTestCase(unittest.TestCase):
         script.write_text('\n'.join(body) + '\n', encoding='utf-8')
         return script
 
+    def death_script(self, *, after=False):
+        body = [
+            'import os',
+            'import sys',
+            f'sys.path.insert(0, {str(SCRIPTS)!r})',
+            'import rtc',
+            'import state',
+            '_real_save = state.save',
+            'def _dying_save(path, value):',
+            '    if str(path).replace("\\\\", "/").endswith("/state.json"):',
+        ]
+        if after:
+            body += [
+                '        _real_save(path, value)',
+                '        os._exit(9)',
+            ]
+        else:
+            body += [
+                '        os._exit(9)',
+            ]
+        body += [
+            '    return _real_save(path, value)',
+            'state.save = _dying_save',
+            'raise SystemExit(rtc.main(sys.argv[1:]))',
+        ]
+        script = self.root / ('dying-after.py' if after else 'dying.py')
+        script.write_text('\n'.join(body) + '\n', encoding='utf-8')
+        return script
+
+    def rewrite_archive_record(self, run_dir, record_id, record):
+        archive = run_dir / 'evidence' / record_id
+        record_bytes = state._serialize(record)
+        (archive / 'record.json').write_bytes(record_bytes)
+        manifest = self.read_json(archive / 'manifest.json')
+        manifest['record_sha256'] = sha256_hex(record_bytes)
+        manifest['record_size'] = len(record_bytes)
+        manifest_bytes = state._serialize(manifest)
+        (archive / 'manifest.json').write_bytes(manifest_bytes)
+        return record_bytes, manifest_bytes
+
+    def set_finding_version(self, run_dir, version):
+        path = run_dir / 'findings/FIND-001/finding.json'
+        finding = self.read_json(path)
+        finding['version'] = version
+        path.write_text(
+            json.dumps(finding, ensure_ascii=False, sort_keys=True, indent=2)
+            + '\n', encoding='utf-8')
+
+    def bind_fingerprint(self, run_dir):
+        path = run_dir / 'state.json'
+        doc = self.read_json(path)
+        digest = 'sha256:' + 'a' * 64
+        doc['fingerprint'] = state.fingerprint(
+            input_report_digest=digest, source_revision='source-v1',
+            working_tree_digest=digest, build_config_digest=digest,
+            environment_digest=digest, skill_version='v0.2-test',
+            config_version='v0.2-test')
+        state.save(path, doc)
+        return doc['fingerprint']
+
 
 class EvidenceArchiveTests(ReviewCliTestCase):
     def test_static_archive_is_canonical_content_addressed_and_updates_state(self):
@@ -332,6 +393,20 @@ class EvidenceArchiveTests(ReviewCliTestCase):
                          stage['fingerprint'])
         self.assertEqual(saved['findings']['FIND-001']['stages']['judge']['status'],
                          'PENDING')
+
+    def test_own_stale_staging_directory_is_cleaned_but_links_are_left(self):
+        run_dir = self.init_with_finding()
+        stale = run_dir / '.evidence-stale'
+        stale.mkdir()
+        (stale / 'partial').write_text('partial staging\n', encoding='utf-8')
+        outside = self.root / 'outside-staging-target'
+        outside.mkdir()
+        link = run_dir / '.evidence-link'
+        link.symlink_to(outside)
+        self.archive_static()
+        self.assertFalse(stale.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.is_dir())
 
     def test_static_schema_record_without_optional_kind_is_inferred(self):
         run_dir = self.init_with_finding()
@@ -868,15 +943,529 @@ class EvidenceRollbackTests(ReviewCliTestCase):
         self.assertEqual(retry['data']['verdict'], 'CONFIRMED')
 
         replacement = self.static_record(record_id='STATIC-002')
+        old_bytes = verdict_path.read_bytes()
+        old_hash = sha256_hex(old_bytes)
         self.archive_static(replacement)
+        history = (run_dir / 'findings/FIND-001/history'
+                   / f'verdict-{old_hash}.json')
+        self.assertEqual(history.read_bytes(), old_bytes)
+        self.assertFalse(verdict_path.exists())
         before = self.tree_hashes(self.workspace)
         script = self.failure_script(after=True)
         out = self.call_script(script, 'verdict', 'FIND-001', code=4)
         self.assertEqual(out['errors'][0]['code'], 'IO_ERROR')
         self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertFalse(verdict_path.exists())
+        self.assertEqual(history.read_bytes(), old_bytes)
+        saved = self.read_json(run_dir / 'state.json')
+        self.assertEqual(
+            saved['findings']['FIND-001']['stages']['judge']['status'],
+            'PENDING')
+        retry = self.call('verdict', 'FIND-001')
+        self.assertTrue(retry['data']['changed'])
         doc = self.read_json(verdict_path)
         validate_verdict(doc)
-        self.assertIn('evidence/STATIC-001/record.json', doc['refs'])
+        self.assertIn('evidence/STATIC-002/record.json', doc['refs'])
+        self.assertNotIn('evidence/STATIC-001/record.json', doc['refs'])
+
+
+class VerdictTrustTests(ReviewCliTestCase):
+    def test_state_pin_mismatch_rejects_self_consistent_tampered_archive(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair(
+            static=self.static_record(verdict='LIKELY_TRUE'),
+            dynamic=self.dynamic_record(record_observation(
+                'COMPLETED', 1, 'COMPLETED', True, True)))
+        first = self.call('verdict', 'FIND-001')
+        self.assertEqual(first['data']['verdict'], 'CONFIRMED')
+        self.assertEqual(first['data']['basis'], 'DYNAMIC_ONLY')
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        old_bytes = verdict_path.read_bytes()
+        old_hash = sha256_hex(old_bytes)
+
+        archive = run_dir / 'evidence/STATIC-001'
+        record = self.read_json(archive / 'record.json')
+        record['static']['verdict'] = 'CONFIRMED'
+        record_bytes, manifest_bytes = self.rewrite_archive_record(
+            run_dir, 'STATIC-001', record)
+        manifest = self.read_json(archive / 'manifest.json')
+        self.assertEqual(manifest['record_sha256'], sha256_hex(record_bytes))
+        saved = self.read_json(run_dir / 'state.json')
+        pinned = saved['findings']['FIND-001']['stages']['static']['evidence']
+        self.assertNotEqual(pinned['record_sha256'], manifest['record_sha256'])
+        self.assertNotEqual(
+            pinned['manifest_sha256'], sha256_hex(manifest_bytes))
+
+        from cli_review import load_archived_record
+        self.assertEqual(
+            load_archived_record(run_dir, 'STATIC-001')['record'][
+                'static']['verdict'], 'CONFIRMED')
+
+        pending = self.call('verdict', 'FIND-001')
+        self.assertTrue(pending['success'])
+        self.assertEqual(pending['data']['status'], 'REVIEW_REQUIRED')
+        self.assertNotEqual(pending['data']['status'], 'FINAL')
+        self.assertIn('INVALID_EVIDENCE_REFERENCE',
+                      pending['data']['review_reasons'])
+        self.assertFalse(verdict_path.exists())
+        history = (run_dir / 'findings/FIND-001/history'
+                   / f'verdict-{old_hash}.json')
+        self.assertEqual(history.read_bytes(), old_bytes)
+
+        gap = 'The static archive did not match the state-pinned digest.'
+        self.evidence(self.review_record(gaps=[gap]))
+        after_review = self.call('verdict', 'FIND-001')
+        self.assertTrue(after_review['success'])
+        self.assertNotEqual(after_review['data']['status'], 'FINAL')
+        self.assertNotEqual(after_review['data'].get('verdict'), 'CONFIRMED')
+        self.assertIn('INVALID_EVIDENCE_REFERENCE',
+                      after_review['data']['review_reasons'])
+        self.assertIn(gap, after_review['data']['missing_info'])
+        self.assertFalse(verdict_path.exists())
+
+        self.archive_static(self.static_record(record_id='STATIC-002'))
+        recovered = self.call('verdict', 'FIND-001')
+        self.assertEqual(recovered['data']['status'], 'FINAL')
+        self.assertEqual(recovered['data']['verdict'], 'CONFIRMED')
+        self.assertEqual(recovered['data']['static_verdict'], 'CONFIRMED')
+        self.assertEqual(recovered['data']['record_ids']['static'],
+                         'STATIC-002')
+        doc = self.read_json(verdict_path)
+        validate_verdict(doc)
+        self.assertIn('evidence/STATIC-002/record.json', doc['refs'])
+        self.assertNotIn('evidence/STATIC-001/record.json', doc['refs'])
+
+
+class IndependentReviewBindingTests(ReviewCliTestCase):
+    def test_version_bump_gets_one_new_review_and_resubmit_count_is_actual(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair()
+        self.assertEqual(
+            self.evidence(self.review_record())['data']['review_count'], 1)
+        self.set_finding_version(run_dir, 'v2')
+
+        wrong_version = self.call('verdict', 'FIND-001')
+        self.assertEqual(wrong_version['data']['status'], 'REVIEW_REQUIRED')
+        self.assertEqual(wrong_version['data']['reviews'], 0)
+        self.assertIn('VERSION_MISMATCH',
+                      wrong_version['data']['review_reasons'])
+
+        gap = 'The v2 independent review found an unresolved gap.'
+        second = self.review_record(
+            record_id='REVIEW-002', version='v2', gaps=[gap])
+        archived = self.evidence(second)
+        self.assertEqual(archived['data']['id'], 'REVIEW-002')
+        self.assertEqual(archived['data']['review_count'], 1)
+        before = self.tree_hashes(self.workspace)
+        third = self.review_record(record_id='REVIEW-003', version='v2')
+        blocked = self.evidence(third, code=3)
+        self.assertEqual(blocked['errors'][0]['code'], 'STATE_CONFLICT')
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+        again = self.evidence(second)
+        self.assertTrue(again['data']['idempotent'])
+        self.assertFalse(again['data']['changed'])
+        self.assertEqual(again['data']['review_count'], 1)
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+        final = self.call('verdict', 'FIND-001')
+        self.assertEqual(final['data']['status'], 'FINAL')
+        self.assertEqual(final['data']['reviews'], 1)
+        self.assertEqual(final['data']['record_ids']['reviews'],
+                         ['REVIEW-002'])
+        self.assertIn(gap, final['data']['missing_info'])
+        self.assertIn('VERSION_MISMATCH', final['data']['review_reasons'])
+        doc = self.read_json(run_dir / 'findings/FIND-001/verdict.json')
+        validate_verdict(doc)
+        self.assertEqual(doc['extensions']['review_record_ids'],
+                         ['REVIEW-002'])
+
+    def test_invalid_review_archive_neither_counts_nor_blocks_a_valid_review(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair()
+        self.evidence(self.review_record())
+        manifest = self.read_json(
+            run_dir / 'evidence/REVIEW-001/manifest.json')
+        (run_dir / manifest['refs'][0]['blob_ref']).unlink()
+
+        gap = 'A valid v1 review replaces the damaged review archive.'
+        replacement = self.review_record(
+            record_id='REVIEW-002', gaps=[gap])
+        archived = self.evidence(replacement)
+        self.assertEqual(archived['data']['id'], 'REVIEW-002')
+        self.assertEqual(archived['data']['review_count'], 1)
+
+        final = self.call('verdict', 'FIND-001')
+        self.assertEqual(final['data']['status'], 'FINAL')
+        self.assertEqual(final['data']['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(final['data']['reviews'], 1)
+        self.assertIn('INVALID_EVIDENCE_REFERENCE',
+                      final['data']['review_reasons'])
+        self.assertIn(gap, final['data']['missing_info'])
+        doc = self.read_json(run_dir / 'findings/FIND-001/verdict.json')
+        validate_verdict(doc)
+        self.assertEqual(doc['extensions']['review_record_ids'],
+                         ['REVIEW-002'])
+
+        before = self.tree_hashes(self.workspace)
+        again = self.evidence(replacement)
+        self.assertTrue(again['data']['idempotent'])
+        self.assertEqual(again['data']['review_count'], 1)
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+
+class EvidenceConflictAndLimitationTests(ReviewCliTestCase):
+    def test_dynamic_conflict_survives_a_static_limitation(self):
+        run_dir = self.init_with_finding()
+        conflict = record_observation(
+            'COMPLETED', 0, 'COMPLETED', False, True)
+        self.archive_dynamic(
+            None, record=self.dynamic_record(conflict, coverage='uncovered'))
+        reason = 'No authorized static source snapshot was available.'
+        gap = 'The static branch is an explicit limitation.'
+        self.evidence(self.limitation_record(
+            branch='static', status='SKIPPED', reason=reason, gaps=[gap]))
+        final = self.call('verdict', 'FIND-001')
+        data = final['data']
+        self.assertEqual(data['status'], 'FINAL')
+        self.assertEqual(data['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(data['basis'], 'NONE')
+        self.assertTrue(data['evidence_conflict'])
+        self.assertIn('EVIDENCE_CONFLICT', data['review_reasons'])
+        self.assertIn(reason, data['missing_info'])
+        self.assertIn(gap, data['missing_info'])
+        doc = self.read_json(run_dir / 'findings/FIND-001/verdict.json')
+        validate_verdict(doc)
+        self.assertTrue(doc['evidence_conflict'])
+        self.assertIn('EVIDENCE_CONFLICT', doc['review_reasons'])
+        self.assertEqual(doc['static_status'], 'SKIPPED')
+        self.assertIsNone(doc['static_verdict'])
+        self.assertEqual(doc['dynamic_verdict'], 'INCONCLUSIVE')
+        self.assertEqual(doc['static_limitation'], reason)
+
+    def test_bound_limitation_records_error_for_branch_resolved(self):
+        run_dir = self.init_with_finding()
+        self.bind_fingerprint(run_dir)
+        self.archive_dynamic(None, record=self.dynamic_record(
+            record_observation('COMPLETED', 1, 'COMPLETED', True, True)))
+        reason = 'The authorized static source snapshot was unavailable.'
+        gap = 'No source snapshot was supplied for static review.'
+        archived = self.evidence(self.limitation_record(
+            gaps=[gap], reason=reason))
+        self.assertEqual(archived['data']['stage'], 'static')
+        self.assertEqual(archived['data']['stage_status'], 'SKIPPED')
+        saved = self.read_json(run_dir / 'state.json')
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['error'], reason)
+        self.assertEqual(static['evidence']['record_kind'], 'limitation')
+        loaded = state.load_state(run_dir / 'state.json')
+        self.assertTrue(state.branch_resolved(loaded, 'FIND-001', 'static'))
+        self.assertFalse(state.stage_is_current(loaded, 'FIND-001', 'static'))
+        self.assertFalse(state.stage_is_reusable(
+            loaded, run_dir, 'FIND-001', 'static'))
+        self.assertIn(('FIND-001', 'judge'), state.ready_actions(loaded))
+        final = self.call('verdict', 'FIND-001')
+        self.assertEqual(final['data']['status'], 'FINAL')
+        self.assertEqual(final['data']['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(final['data']['static_limitation'], reason)
+        self.assertIn(gap, final['data']['missing_info'])
+        validate_verdict(self.read_json(
+            run_dir / 'findings/FIND-001/verdict.json'))
+
+    def test_unbound_cli_limitation_is_not_current_or_reusable(self):
+        run_dir = self.init_with_finding()
+        self.archive_dynamic(None, record=self.dynamic_record(
+            record_observation('COMPLETED', 1, 'COMPLETED', True, True)))
+        reason = 'Static review was explicitly skipped.'
+        self.evidence(self.limitation_record(reason=reason))
+        saved = self.read_json(run_dir / 'state.json')
+        self.assertIsNone(saved['fingerprint'])
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['error'], reason)
+        loaded = state.load_state(run_dir / 'state.json')
+        self.assertFalse(state.branch_resolved(loaded, 'FIND-001', 'static'))
+        self.assertFalse(state.stage_is_current(loaded, 'FIND-001', 'static'))
+        self.assertFalse(state.stage_is_reusable(
+            loaded, run_dir, 'FIND-001', 'static'))
+        self.assertFalse(state.stage_is_current(loaded, 'FIND-001', 'dynamic'))
+        self.assertFalse(state.stage_is_reusable(
+            loaded, run_dir, 'FIND-001', 'dynamic'))
+
+
+class VerdictRetractionTests(ReviewCliTestCase):
+    def test_new_branch_evidence_moves_current_verdict_to_history(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair()
+        first = self.call('verdict', 'FIND-001')
+        self.assertEqual(first['data']['status'], 'FINAL')
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        old_bytes = verdict_path.read_bytes()
+        old_hash = sha256_hex(old_bytes)
+
+        replaced = self.archive_static(
+            self.static_record(record_id='STATIC-002'))
+        self.assertTrue(replaced['data']['changed'])
+        self.assertFalse(verdict_path.exists())
+        history = (run_dir / 'findings/FIND-001/history'
+                   / f'verdict-{old_hash}.json')
+        self.assertTrue(history.is_file())
+        self.assertEqual(history.read_bytes(), old_bytes)
+        saved = self.read_json(run_dir / 'state.json')
+        stages = saved['findings']['FIND-001']['stages']
+        self.assertEqual(stages['judge']['status'], 'PENDING')
+        self.assertEqual(stages['report']['status'], 'PENDING')
+        self.assertEqual(len(stages['judge']['history']), 1)
+        self.assertEqual(stages['judge']['history'][0]['verdict_sha256'],
+                         old_hash)
+
+        final = self.call('verdict', 'FIND-001')
+        self.assertTrue(final['data']['changed'])
+        self.assertFalse(final['data']['idempotent'])
+        self.assertEqual(final['data']['status'], 'FINAL')
+        doc = self.read_json(verdict_path)
+        validate_verdict(doc)
+        self.assertIn('evidence/STATIC-002/record.json', doc['refs'])
+        self.assertNotIn('evidence/STATIC-001/record.json', doc['refs'])
+        self.assertTrue(history.is_file())
+
+    def test_pending_verdict_after_version_change_retracts_and_resets_judge(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair()
+        self.call('verdict', 'FIND-001')
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        old_bytes = verdict_path.read_bytes()
+        old_hash = sha256_hex(old_bytes)
+        self.set_finding_version(run_dir, 'v2')
+
+        pending = self.call('verdict', 'FIND-001')
+        self.assertEqual(pending['data']['status'], 'REVIEW_REQUIRED')
+        self.assertIn('VERSION_MISMATCH', pending['data']['review_reasons'])
+        self.assertFalse(verdict_path.exists())
+        history = (run_dir / 'findings/FIND-001/history'
+                   / f'verdict-{old_hash}.json')
+        self.assertEqual(history.read_bytes(), old_bytes)
+        saved = self.read_json(run_dir / 'state.json')
+        stages = saved['findings']['FIND-001']['stages']
+        self.assertEqual(stages['judge']['status'], 'PENDING')
+        self.assertIsNone(stages['judge']['evidence'])
+        self.assertEqual(stages['judge']['history'][0]['verdict_sha256'],
+                         old_hash)
+        self.assertEqual(stages['report']['status'], 'PENDING')
+
+        before = self.tree_hashes(self.workspace)
+        again = self.call('verdict', 'FIND-001')
+        self.assertEqual(again['data']['status'], 'REVIEW_REQUIRED')
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+    def test_state_save_failure_keeps_previous_verdict_and_current_state(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair()
+        self.call('verdict', 'FIND-001')
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        old_bytes = verdict_path.read_bytes()
+        before = self.tree_hashes(self.workspace)
+        script = self.failure_script()
+        path = self.write_record(self.static_record(record_id='STATIC-002'))
+        out = self.call_script(
+            script, 'evidence', 'FIND-001', '--file',
+            str(path.relative_to(self.project)), code=4)
+        self.assertEqual(out['errors'][0]['code'], 'IO_ERROR')
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertEqual(verdict_path.read_bytes(), old_bytes)
+        saved = self.read_json(run_dir / 'state.json')
+        stages = saved['findings']['FIND-001']['stages']
+        self.assertEqual(stages['judge']['status'], 'COMPLETED')
+        self.assertEqual(stages['static']['evidence']['record_id'],
+                         'STATIC-001')
+
+    def test_retraction_failure_rolls_back_state_and_new_archive(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair()
+        self.call('verdict', 'FIND-001')
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        old_bytes = verdict_path.read_bytes()
+        history_dir = run_dir / 'findings/FIND-001/history'
+        history_dir.write_text('not a directory\n', encoding='utf-8')
+        before = self.tree_hashes(self.workspace)
+        out = self.evidence(
+            self.static_record(record_id='STATIC-002'), code=3)
+        self.assertEqual(out['errors'][0]['code'], 'STATE_CONFLICT')
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertEqual(verdict_path.read_bytes(), old_bytes)
+        self.assertFalse((run_dir / 'evidence/STATIC-002').exists())
+        saved = self.read_json(run_dir / 'state.json')
+        stages = saved['findings']['FIND-001']['stages']
+        self.assertEqual(stages['static']['evidence']['record_id'],
+                         'STATIC-001')
+        self.assertEqual(stages['judge']['status'], 'COMPLETED')
+
+
+class EvidenceCrashRecoveryTests(ReviewCliTestCase):
+    def test_retry_adopts_archive_after_state_save_death_before_commit(self):
+        run_dir = self.init_with_finding()
+        record = self.static_record()
+        path = self.write_record(record)
+        process = invoke(
+            self.project, 'evidence', 'FIND-001', '--file',
+            str(path.relative_to(self.project)), env=self.env,
+            script=self.death_script())
+        self.assertEqual(process.returncode, 9)
+        self.assertTrue(
+            (run_dir / 'evidence/STATIC-001/record.json').is_file())
+        saved = self.read_json(run_dir / 'state.json')
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['status'], 'PENDING')
+        self.assertEqual(static['evidence_version'], 0)
+        self.assertIsNone(static['evidence'])
+
+        retry = self.evidence(record)
+        self.assertTrue(retry['data']['changed'])
+        self.assertFalse(retry['data']['idempotent'])
+        self.assertEqual(retry['data']['stage_status'], 'COMPLETED')
+        self.assertEqual(retry['data']['evidence_version'], 1)
+        saved = self.read_json(run_dir / 'state.json')
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['evidence_version'], 1)
+        self.assertEqual(static['evidence']['record_id'], 'STATIC-001')
+        self.assertEqual(static['history'], [])
+        self.assertEqual(
+            saved['findings']['FIND-001']['stages']['judge']['status'],
+            'PENDING')
+        before = self.tree_hashes(self.workspace)
+        again = self.evidence(record)
+        self.assertTrue(again['data']['idempotent'])
+        self.assertFalse(again['data']['changed'])
+        self.assertEqual(again['data']['evidence_version'], 1)
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+    def test_retry_after_state_commit_death_is_an_idempotent_noop(self):
+        run_dir = self.init_with_finding()
+        record = self.static_record()
+        path = self.write_record(record)
+        process = invoke(
+            self.project, 'evidence', 'FIND-001', '--file',
+            str(path.relative_to(self.project)), env=self.env,
+            script=self.death_script(after=True))
+        self.assertEqual(process.returncode, 9)
+        saved = self.read_json(run_dir / 'state.json')
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['status'], 'COMPLETED')
+        self.assertEqual(static['evidence_version'], 1)
+        before = self.tree_hashes(self.workspace)
+        retry = self.evidence(record)
+        self.assertTrue(retry['data']['idempotent'])
+        self.assertFalse(retry['data']['changed'])
+        self.assertEqual(retry['data']['evidence_version'], 1)
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+    def test_retry_adopts_limitation_archive_and_records_its_error(self):
+        run_dir = self.init_with_finding()
+        self.archive_dynamic(None, record=self.dynamic_record(
+            record_observation('COMPLETED', 1, 'COMPLETED', True, True)))
+        reason = 'Static source snapshot remained unavailable.'
+        gap = 'Static limitation recovery gap.'
+        record = self.limitation_record(reason=reason, gaps=[gap])
+        path = self.write_record(record)
+        process = invoke(
+            self.project, 'evidence', 'FIND-001', '--file',
+            str(path.relative_to(self.project)), env=self.env,
+            script=self.death_script())
+        self.assertEqual(process.returncode, 9)
+        saved = self.read_json(run_dir / 'state.json')
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['status'], 'PENDING')
+        self.assertEqual(static['evidence_version'], 0)
+
+        retry = self.evidence(record)
+        self.assertTrue(retry['data']['changed'])
+        self.assertEqual(retry['data']['stage'], 'static')
+        self.assertEqual(retry['data']['stage_status'], 'SKIPPED')
+        self.assertEqual(retry['data']['evidence_version'], 1)
+        saved = self.read_json(run_dir / 'state.json')
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['status'], 'SKIPPED')
+        self.assertEqual(static['error'], reason)
+        self.assertEqual(static['evidence']['record_kind'], 'limitation')
+        self.assertEqual(static['history'], [])
+
+    def test_superseded_archive_id_is_a_conflict_not_adopted(self):
+        run_dir = self.init_with_finding()
+        self.archive_static(self.static_record(record_id='STATIC-001'))
+        self.archive_static(self.static_record(record_id='STATIC-002'))
+        before = self.tree_hashes(self.workspace)
+        out = self.evidence(
+            self.static_record(record_id='STATIC-001'), code=3)
+        self.assertEqual(out['errors'][0]['code'], 'STATE_CONFLICT')
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        saved = self.read_json(run_dir / 'state.json')
+        static = saved['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['evidence']['record_id'], 'STATIC-002')
+        self.assertEqual(static['evidence_version'], 2)
+
+
+    def test_retry_repairs_a_verdict_body_left_by_death_after_state_commit(self):
+        run_dir = self.init_with_finding()
+        self.archive_pair()
+        self.call('verdict', 'FIND-001')
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        old_bytes = verdict_path.read_bytes()
+        old_hash = sha256_hex(old_bytes)
+        replacement = self.static_record(record_id='STATIC-002')
+        path = self.write_record(replacement)
+        process = invoke(
+            self.project, 'evidence', 'FIND-001', '--file',
+            str(path.relative_to(self.project)), env=self.env,
+            script=self.death_script(after=True))
+        self.assertEqual(process.returncode, 9)
+        saved = self.read_json(run_dir / 'state.json')
+        stages = saved['findings']['FIND-001']['stages']
+        self.assertEqual(stages['static']['evidence']['record_id'],
+                         'STATIC-002')
+        self.assertEqual(stages['static']['evidence_version'], 2)
+        self.assertEqual(stages['judge']['status'], 'PENDING')
+        self.assertEqual(verdict_path.read_bytes(), old_bytes)
+
+        repaired = self.evidence(replacement)
+        self.assertTrue(repaired['data']['changed'])
+        self.assertEqual(repaired['data']['evidence_version'], 2)
+        self.assertFalse(verdict_path.exists())
+        history = (run_dir / 'findings/FIND-001/history'
+                   / f'verdict-{old_hash}.json')
+        self.assertEqual(history.read_bytes(), old_bytes)
+        saved = self.read_json(run_dir / 'state.json')
+        stages = saved['findings']['FIND-001']['stages']
+        self.assertEqual(stages['static']['evidence_version'], 2)
+        self.assertEqual(stages['judge']['status'], 'PENDING')
+        self.assertEqual(len(stages['judge']['history']), 1)
+        before = self.tree_hashes(self.workspace)
+        again = self.evidence(replacement)
+        self.assertTrue(again['data']['idempotent'])
+        self.assertFalse(again['data']['changed'])
+        self.assertEqual(again['data']['evidence_version'], 2)
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        final = self.call('verdict', 'FIND-001')
+        self.assertEqual(final['data']['status'], 'FINAL')
+        self.assertEqual(final['data']['record_ids']['static'],
+                         'STATIC-002')
+        doc = self.read_json(verdict_path)
+        validate_verdict(doc)
+        self.assertIn('evidence/STATIC-002/record.json', doc['refs'])
+
+
+class CombinedRecordBoundaryTests(ReviewCliTestCase):
+    def test_schema_valid_combined_record_is_rejected_with_one_record_per_branch(self):
+        self.init_with_finding()
+        combined = self.static_record()
+        combined.pop('kind')
+        dynamic = self.dynamic_record(record_observation(
+            'COMPLETED', 1, 'COMPLETED', True, True))
+        combined['dynamic'] = dynamic['dynamic']
+        validate_document('evidence', combined)
+        before = self.tree_hashes(self.workspace)
+        out = self.evidence(combined, name='combined.json', code=2)
+        self.assertEqual(out['errors'][0]['code'], 'BAD_ARGUMENTS')
+        self.assertIn('one record per branch', out['errors'][0]['message'])
+        self.assertEqual(self.tree_hashes(self.workspace), before)
 
 
 if __name__ == '__main__':

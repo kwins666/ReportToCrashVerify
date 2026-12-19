@@ -13,9 +13,13 @@ output=None, run_id=None, cwd=None, environ=None) -> dict``
     archive it below ``run/evidence/<record-id>/`` and checkpoint state last.
     An identical resubmission is a byte-for-byte no-op.  The same record id
     with different canonical content or different artifact bytes raises
-    ``STATE_CONFLICT``.  Only one persisted independent review record per
-    finding is accepted.  The returned public data includes record/manifest
-    paths and SHA-256 digests and never includes raw record or log text.
+    ``STATE_CONFLICT``.  Only one valid persisted independent review record
+    per finding+version is accepted.  A retry after process death between
+    the archive rename and state.save adopts the already-valid archive when
+    state is still the untouched PENDING/evidence_version 0 shape (see
+    "Crash recovery and verdict history").  The returned public data includes
+    record/manifest paths and SHA-256 digests and never includes raw record
+    or log text.
 ``resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
 cwd=None, environ=None) -> dict``
     Read the archived branch records and independent reviews, call
@@ -24,7 +28,10 @@ cwd=None, environ=None) -> dict``
     pending decision is a successful (exit 0) business result with
     ``status`` equal to ``PENDING`` (a branch has no record yet) or
     ``REVIEW_REQUIRED`` (one independent review is needed).  Pending results
-    never write or advance the judge stage.
+    never persist REVIEW as a final verdict.  If an old final verdict body
+    survives a version change or invalidation, pending resolution resets the
+    stale judge/report stages and moves that body to verdict history; a
+    matching current verdict is left untouched by an idempotent rerun.
 ``load_archived_record(run_dir, record_id) -> dict``
     Fully re-validate one archive (record canonical bytes, manifest, every
     referenced blob digest) and return copies of its record and manifest.
@@ -73,12 +80,33 @@ single present variant:
     host's context boundary and records the declaration rather than
     pretending to test it.  Only a persisted, schema-valid record matching
     the finding's version with intact refs counts as the one permitted
-    independent review.  A report's prose or a CLI claim is never counted.
+    independent review.  The review lock is scoped to finding+version, so a
+    bumped v2 finding may archive one new review after a v1 review while a
+    second valid v2 review is still a conflict.  Damaged/partial review
+    archives are not counted and do not hold the lock; the returned
+    ``review_count`` is the actual version-valid count (0 or 1).  A report's
+    prose or a CLI claim is never counted.
 ``limitation``
     Requires ``kind == "limitation"`` and a ``limitation`` object with
     ``branch`` (static/dynamic), ``status`` (FAILED/SKIPPED/BLOCKED), a
     nonempty ``reason`` and a unique-string ``gaps`` list.  It marks that
-    branch unavailable and never supplies an invented branch verdict.
+    branch unavailable and never supplies an invented branch verdict.  The
+    checkpoint records the limitation ``reason`` in the stage's ``error``
+    field so ``state.branch_resolved`` recognises a terminal limitation when
+    a real baseline fingerprint is bound.  In the unbound CLI run the stage
+    content fingerprint is recorded, but ``state.stage_is_current`` and
+    ``state.stage_is_reusable`` remain false (Task 5 handles unbound
+    readiness with CLI-specific checks).
+
+Record boundary: one record per branch
+--------------------------------------
+The Draft 2020-12 evidence schema remains backward compatible and can
+validate a legacy *combined* record that holds both ``static`` and
+``dynamic`` variants.  The CLI deliberately accepts exactly one kind or
+variant per record and rejects such a combined document as
+``BAD_ARGUMENTS`` with the stable short message that records must use
+exactly one kind or variant (one record per branch).  Submit separate static
+and dynamic records; a record's ``kind`` must agree with its single variant.
 
 All ``refs`` are actual artifact files, not free prose citations.  Every
 top-level ref, static-entry ref, dynamic log/coverage ref and nested
@@ -111,6 +139,8 @@ Archive layout and fingerprints
     run/evidence/<record-id>/record.json
     run/evidence/<record-id>/manifest.json
     run/evidence/<record-id>/blobs/<sha256-hex>
+    run/findings/<finding-id>/verdict.json              # current final only
+    run/findings/<finding-id>/history/verdict-<sha256>.json  # retracted
 
 ``record.json`` and ``manifest.json`` are canonical deterministic UTF-8 JSON
 bytes (``state._serialize``).  Manifest version 1 is::
@@ -129,7 +159,41 @@ completed static/dynamic branch lists both ``record.json`` and
 ``manifest.json`` in ``refs`` and stores ``record_id``, ``record_kind``,
 ``record_version``, ``record_sha256`` and ``manifest_sha256`` as extra
 versioned metadata.  A limitation record stores the same metadata on its
-unavailable branch and sets that branch's status to the limitation status.
+unavailable branch, sets that branch's status to the limitation status and
+puts the limitation reason in the stage ``error``.
+
+Trust binding
+-------------
+Verdict collection trusts state, not the archive directory listing.  For
+each static/dynamic branch it compares the archive's ``record_sha256`` and
+``manifest_sha256`` with the digests in the state stage's ``evidence``
+mapping, and requires state ``record_kind``/``record_version`` to agree with
+the archive kind/record version and the record's ``finding_id`` to equal the
+finding being resolved.  A self-consistent rewrite of ``record.json`` plus
+``manifest.json`` (with recomputed record size/digest and unchanged blobs)
+therefore no longer matches state and is routed as invalid evidence with
+``INVALID_EVIDENCE_REFERENCE``: the unpinned record is not used for either
+branch field, no final confirmation can result, and the reason is preserved
+in pending results (including after a review archive is added).  Archiving a
+new record id for the branch recovers the finding.
+
+Review binding order and trust limit
+------------------------------------
+Verdict collection resolves each branch from its state ``record_id`` first,
+then validates the state pin before any branch field or explicit review
+reason is read.  Independent reviews are not a state branch field: they are
+bound by scanning archives in record-id order for ``independent_review``
+records whose ``finding_id`` and ``version`` equal the current finding and
+whose full archive validation passed.  A wrong-version review adds
+``VERSION_MISMATCH`` and is not counted; a damaged review adds
+``INVALID_EVIDENCE_REFERENCE`` and is not counted; the accepted review is at
+most one per finding+version.  Archiving a new review performs the same
+valid, version-scoped lock check before staging anything, so a locked second
+review is a ``STATE_CONFLICT`` with no write.  The lock is derived from
+archives, not from a report claim or a client counter.  Trust limit:
+``independent_review.context_isolation == "HOST_CONFIRMED"`` is only the
+invoking host's declaration; the CLI cannot verify the host's context
+boundary and must not present that declaration as a tested property.
 
 The initialized CLI run has no source/build/environment baseline fingerprint.
 The CLI never fabricates one.  In that case state uses a stage fingerprint
@@ -137,8 +201,47 @@ derived from the archive content through
 ``state.checkpoint(..., allow_unbound_fingerprint=True)``; local version and
 evidence/fingerprint equality still hold, while ``state.stage_is_current``
 is deliberately false so Task 5 never treats an unknown baseline as
-reusable.  Evidence updates still archive the old stage evidence in history
-and reset judge/report through the existing state dependency semantics.
+reusable.  The same is true for ``state.stage_is_reusable``.  A limitation
+branch has ``state.branch_resolved`` true only once a real fingerprint
+baseline is bound and its stage carries the limitation reason in ``error``;
+in an unbound CLI run Task 5 must use CLI-specific readiness.  Evidence
+updates still archive the old stage evidence in history and reset
+judge/report through the existing state dependency semantics.
+
+Crash recovery and verdict history
+----------------------------------
+The commit protocol is: validate and stage every byte, atomically rename the
+staged archive directory into place, update and save state last, then move
+any superseded final verdict body into history.  If the process dies after
+the archive rename but before state.save, retry finds an exact, fully valid
+archive for a record id that state never saw.  When the target stage is
+still pristine (``PENDING``, no evidence, ``evidence_version`` 0, empty
+history) and no current or historical state evidence anywhere references
+that record id or its archive refs, the retry adopts the archive without
+rewriting it and commits state exactly once (``changed=True``,
+``idempotent=False``).  A later identical retry is an idempotent no-op.  If
+state references the same record id with identical digests/kind/version it
+is an idempotent no-op; if state references a different/superseded id or is
+otherwise past its pre-commit shape, the retry is ``STATE_CONFLICT``.  A
+normal exception (including an injected state.save failure) still rolls
+back the archive this call installed; a failed adoption never deletes the
+pre-existing archive.  Review archives have no state commit and are simply
+idempotent on retry.
+
+When a branch checkpoint resets judge (new evidence, replacement record or
+limitation), the previous ``findings/<id>/verdict.json`` body is moved
+atomically after the state commit to the content-addressed history path
+``findings/<id>/history/verdict-<sha256>.json`` and the current
+``verdict.json`` is absent while judge is pending.  The old state evidence
+mapping is already archived in ``judge.history`` by ``state.checkpoint`` and
+retains the old ``verdict_ref``/``verdict_sha256``; Task 5 can validate the
+body by mapping that ``verdict_sha256`` to the history file.  If moving the
+body fails, state and the newly installed archive are rolled back and the
+old verdict is restored.  A pending/review ``resolve_verdict`` also
+retracts any verdict body (resetting a stale COMPLETED judge and report via
+``state.rerun`` when needed, with rollback) so pending cannot leave a file
+claiming the old CONFIRMED.  Idempotent reruns with a current judge keep
+the matching verdict untouched.
 
 Atomicity
 ---------
@@ -148,7 +251,9 @@ last.  On any exception (including an injected state write failure before or
 after replacement) the previous state bytes are restored, the new archive is
 removed and the stage is not advanced.  Verdict files follow the same
 validate-first, write-file, state-last protocol with rollback of both the
-previous verdict bytes and state bytes.
+previous verdict bytes and state bytes.  ``_read_bounded_regular`` opens
+the final component with ``O_NOFOLLOW`` where available and applies the size
+and regular-file checks to the opened descriptor via ``fstat``.
 
 The final verdict's ``confidence`` copies the archived static review's
 confidence when that branch exists and uses ``LOW`` when it does not; the CLI
@@ -161,6 +266,7 @@ gaps as JSON-safe unique-string lists.
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -386,7 +492,8 @@ def _validate_record(record, finding, expected_finding_id):
     try:
         kind = _kind_from_record(record)
     except ValueError:
-        _bad('evidence record kind is invalid')
+        _bad('evidence records must use exactly one kind or variant '
+             '(one record per branch)')
     record_id = record.get('id')
     if (not isinstance(record_id, str)
             or RECORD_ID_RE.fullmatch(record_id) is None):
@@ -434,12 +541,11 @@ def _read_record_input(file_path, cwd):
     if info.st_size > MAX_RECORD_BYTES:
         _bad('evidence record exceeds the size limit')
     try:
-        with open(path, 'rb') as handle:
-            raw = handle.read(MAX_RECORD_BYTES + 1)
+        raw = _read_bounded_regular(path, MAX_RECORD_BYTES)
     except (FileNotFoundError, NotADirectoryError):
         _missing('the evidence record was not found')
-    if len(raw) > MAX_RECORD_BYTES:
-        _bad('evidence record exceeds the size limit')
+    except ValueError:
+        _bad('evidence record must be a regular file within the size limit')
     try:
         record = _parse_json_bytes(raw)
     except ValueError:
@@ -490,12 +596,12 @@ def _read_artifacts(base, refs):
         if info.st_size > MAX_ARTIFACT_BYTES:
             _bad('an evidence artifact exceeds the size limit')
         try:
-            with open(probe, 'rb') as handle:
-                data = handle.read(MAX_ARTIFACT_BYTES + 1)
+            data = _read_bounded_regular(probe, MAX_ARTIFACT_BYTES)
         except (FileNotFoundError, NotADirectoryError):
             _bad('an evidence reference file is missing')
-        if len(data) > MAX_ARTIFACT_BYTES:
-            _bad('an evidence artifact exceeds the size limit')
+        except ValueError:
+            _bad('an evidence artifact must be a regular file within the '
+                 'size limit')
         total += len(data)
         if total > MAX_TOTAL_ARTIFACT_BYTES:
             _bad('evidence artifacts exceed the total size limit')
@@ -540,14 +646,33 @@ def _build_manifest(record_id, kind, record, record_bytes, artifacts):
 
 
 def _read_bounded_regular(path, limit):
-    """Read a regular non-symlink file, raising ValueError for any bad shape."""
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ValueError('not a regular file')
-    if info.st_size > limit:
-        raise ValueError('file is too large')
-    with open(path, 'rb') as handle:
-        raw = handle.read(limit + 1)
+    """Read a regular non-symlink file, raising ValueError for any bad shape.
+
+    The final component is opened with ``O_NOFOLLOW`` where available and the
+    opened descriptor is checked with ``fstat`` before any bytes are read, so
+    the size/type decision applies to the same inode that produced the data.
+    Missing paths still raise ``FileNotFoundError`` for callers that
+    distinguish them from unsafe content.
+    """
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError('not a regular file') from None
+        raise
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError('not a regular file')
+        if info.st_size > limit:
+            raise ValueError('file is too large')
+        with os.fdopen(descriptor, 'rb') as handle:
+            descriptor = None
+            raw = handle.read(limit + 1)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
     if len(raw) > limit:
         raise ValueError('file is too large')
     return raw
@@ -863,27 +988,83 @@ def _ensure_evidence_root(run_dir):
     return root, False
 
 
+def _cleanup_stale_staging(run_dir):
+    """Best-effort removal of abandoned ``.evidence-*`` staging dirs.
+
+    These directories are created by :func:`archive_evidence` under the
+    workspace lock and contain only staged copies of already-validated input.
+    Only names with our exact temporary prefix and real directories (never
+    symlinks) are removed; any error leaves them for a later retry.
+    """
+    try:
+        entries = list(os.scandir(run_dir))
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.name.startswith('.evidence-'):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+        except OSError:
+            continue
+
+
 def _state_stage(state_doc, finding_id, stage):
     return state_doc['findings'][finding_id]['stages'][stage]
 
 
 def _stage_has_record(state_doc, finding_id, stage, record_id,
-                      record_sha256, kind):
+                      record_sha256, manifest_sha256, kind, record_version):
     evidence = _state_stage(state_doc, finding_id, stage).get('evidence')
     return (isinstance(evidence, Mapping)
             and evidence.get('record_id') == record_id
             and evidence.get('record_sha256') == record_sha256
-            and evidence.get('record_kind') == kind)
+            and evidence.get('manifest_sha256') == manifest_sha256
+            and evidence.get('record_kind') == kind
+            and evidence.get('record_version') == record_version)
 
 
-def _other_review_record(run_dir, finding_id, record_id):
+def _state_pin_matches(evidence, archive, finding_id):
+    """Check that an archive is the exact document the state pinned.
+
+    The state-written digests, kind, version and record identity are the
+    authority.  A self-consistent archive with rewritten record.json and
+    manifest.json is still invalid evidence when it no longer matches these
+    fields.  ``finding_id`` is the finding currently being resolved; a
+    record claimed for another finding is never accepted through a crafted
+    archive id.
+    """
+    record = archive.get('record')
+    if not isinstance(evidence, Mapping) or not isinstance(record, Mapping):
+        return False
+    return (
+        evidence.get('record_id') == archive.get('id')
+        and evidence.get('record_kind') == archive.get('kind')
+        and evidence.get('record_version') == record.get('version')
+        and evidence.get('record_sha256') == archive.get('record_sha256')
+        and evidence.get('manifest_sha256') == archive.get('manifest_sha256')
+        and record.get('id') == archive.get('id')
+        and record.get('finding_id') == finding_id
+    )
+
+
+def _other_review_record(run_dir, finding_id, record_id, version):
+    """Return another *valid* review archive locked to finding+version.
+
+    Damaged archives never consume the one independent review.  Review locks
+    are version-scoped so a v2 finding may record one new review after a v1
+    review; a second valid v2 review is still a conflict.
+    """
     for other_id in _iter_archive_ids(run_dir):
         if other_id == record_id:
             continue
         archive = _inspect_archive(run_dir, other_id)
         record = archive.get('record')
-        if (record is not None and archive.get('kind') == 'independent_review'
-                and record.get('finding_id') == finding_id):
+        if (archive['valid'] and archive.get('kind') == 'independent_review'
+                and record.get('finding_id') == finding_id
+                and record.get('version') == version):
             return other_id
     return None
 
@@ -941,9 +1122,11 @@ def _evidence_state_values(record, kind, record_sha256, manifest_sha256):
 
 def _update_branch_state(state_doc, finding_id, record, kind,
                          record_sha256, manifest_sha256):
+    limitation = None
     if kind == 'limitation':
-        stage = record['limitation']['branch']
-        status = record['limitation']['status']
+        limitation = record['limitation']
+        stage = limitation['branch']
+        status = limitation['status']
     else:
         stage = kind
         status = 'COMPLETED'
@@ -952,11 +1135,62 @@ def _update_branch_state(state_doc, finding_id, record, kind,
     if _stage_unbound(state_doc, stage):
         evidence['fingerprint'] = _unbound_evidence_fingerprint(
             kind, record['id'], record_sha256, manifest_sha256)
+    checkpoint_args = {}
+    if limitation is not None:
+        # state.branch_resolved requires a terminal FAILED/SKIPPED/BLOCKED
+        # branch to carry a nonblank limitation in ``error``.  The evidence
+        # mapping alone is not enough for readiness.
+        checkpoint_args['error'] = limitation['reason']
     state.checkpoint(
         state_doc, finding_id, stage, status, evidence=evidence,
-        allow_unbound_fingerprint=True)
+        allow_unbound_fingerprint=True, **checkpoint_args)
     stage_record = _state_stage(state_doc, finding_id, stage)
     return stage, stage_record['status'], stage_record['evidence_version']
+
+
+def _state_record_references(state_doc, record_id):
+    """True when any current or historical state evidence names record_id."""
+    record_ref, manifest_ref = _record_paths(record_id)
+    for finding in state_doc.get('findings', {}).values():
+        for stage in finding.get('stages', {}).values():
+            candidates = [stage.get('evidence')]
+            history = stage.get('history')
+            if isinstance(history, list):
+                candidates.extend(history)
+            for item in candidates:
+                if not isinstance(item, Mapping):
+                    continue
+                if item.get('record_id') == record_id:
+                    return True
+                refs = item.get('refs')
+                if isinstance(refs, list) and (
+                        record_ref in refs or manifest_ref in refs):
+                    return True
+    return False
+
+
+def _can_adopt_existing_archive(state_doc, finding_id, stage, record_id):
+    """Whether state is still the pristine pre-commit shape for adoption.
+
+    A process death between the archive rename and state.save leaves a fully
+    valid final archive for a record id that state never saw.  Only the
+    untouched stage shape (PENDING, no evidence, evidence_version 0, empty
+    history) and a state that nowhere references the id is safe to adopt.
+    Any other shape, including a superseded old id, is a conflict.
+
+    Adoption is intentionally limited to the evidence commit; review archives
+    have no state commit and are an ordinary idempotent archive hit.
+    """
+    stage_record = _state_stage(state_doc, finding_id, stage)
+    if stage_record.get('status') != 'PENDING':
+        return False
+    if stage_record.get('evidence') is not None:
+        return False
+    if stage_record.get('evidence_version') != 0:
+        return False
+    if stage_record.get('history'):
+        return False
+    return not _state_record_references(state_doc, record_id)
 
 
 def _evidence_data(run_id, finding_id, record, kind, archive,
@@ -1007,6 +1241,122 @@ def _existing_archive_for_evidence(run_dir, record_id, expected_record,
     return archive
 
 
+def _verdict_ref(finding_id):
+    return f'findings/{finding_id}/verdict.json'
+
+
+def _verdict_history_ref(finding_id, verdict_sha256):
+    """Content-addressed path for a retracted final verdict body."""
+    return (f'findings/{finding_id}/history/'
+            f'verdict-{verdict_sha256}.json')
+
+
+def _verdict_is_current(state_doc, finding_id, verdict_sha256):
+    """True only when the current judge evidence pins these verdict bytes."""
+    judge = _state_stage(state_doc, finding_id, 'judge')
+    if judge.get('status') != 'COMPLETED':
+        return False
+    evidence = judge.get('evidence')
+    return (isinstance(evidence, Mapping)
+            and evidence.get('verdict_sha256') == verdict_sha256
+            and evidence.get('verdict_ref') == _verdict_ref(finding_id))
+
+
+def _undo_retraction(undo):
+    """Best-effort rollback of a successful retraction move."""
+    if not undo or not undo.get('moved'):
+        return
+    restored = False
+    try:
+        _replace_regular_file(undo['verdict_path'], undo['old_bytes'])
+        restored = True
+    except (OSError, ValueError):
+        restored = False
+    if restored and undo.get('created_history'):
+        try:
+            undo['history_path'].unlink(missing_ok=True)
+        except OSError:
+            pass
+    if undo.get('created_dir'):
+        try:
+            undo['history_path'].parent.rmdir()
+        except OSError:
+            pass
+
+
+def _retract_verdict(run_dir, finding_id, *, state_doc=None, force=False):
+    """Move a stale final verdict body into the documented history path.
+
+    ``state_doc`` authorises the current verdict body via the judge stage
+    digest; when it does not match, or ``force`` is true because verdict
+    resolution just routed to a pending decision, the body is atomically
+    renamed below ``findings/<id>/history/``.  Returns rollback information
+    for the caller (``None`` when there was nothing to retract).  Missing
+    verdict files are not errors; unsafe shapes are STATE_CONFLICT.
+    """
+    verdict_path = Path(run_dir) / _verdict_ref(finding_id)
+    try:
+        old_bytes = _read_bounded_regular(verdict_path, MAX_RECORD_BYTES)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        _conflict('the stored verdict path is unsafe')
+    digest = _sha256_hex(old_bytes)
+    if (not force and state_doc is not None
+            and _verdict_is_current(state_doc, finding_id, digest)):
+        return None
+    history_path = (Path(run_dir)
+                    / _verdict_history_ref(finding_id, digest))
+    history_dir = history_path.parent
+    undo = {
+        'moved': False,
+        'old_bytes': old_bytes,
+        'verdict_path': verdict_path,
+        'history_path': history_path,
+        'created_history': False,
+        'created_dir': False,
+    }
+    try:
+        try:
+            info = os.lstat(history_dir)
+        except FileNotFoundError:
+            info = None
+        except NotADirectoryError:
+            _conflict('the verdict history path is unsafe')
+        if info is not None and (stat.S_ISLNK(info.st_mode)
+                                 or not stat.S_ISDIR(info.st_mode)):
+            _conflict('the verdict history path is unsafe')
+        existing = None
+        try:
+            existing = _read_bounded_regular(history_path, MAX_RECORD_BYTES)
+        except FileNotFoundError:
+            existing = None
+        except (OSError, ValueError):
+            _conflict('the verdict history path is unsafe')
+        if existing is not None and existing != old_bytes:
+            _conflict('the verdict history path is unsafe')
+        try:
+            current = os.lstat(verdict_path)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(current.st_mode) or not stat.S_ISREG(current.st_mode):
+            _conflict('the stored verdict path is unsafe')
+        if info is None:
+            os.mkdir(history_dir, 0o700)
+            undo['created_dir'] = True
+        if existing is None:
+            os.replace(verdict_path, history_path)
+            undo['moved'] = True
+            undo['created_history'] = True
+        else:
+            os.unlink(verdict_path)
+            undo['moved'] = True
+    except BaseException:
+        _undo_retraction(undo)
+        raise
+    return undo
+
+
 def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                      output=None, run_id=None, cwd=None, environ=None):
     """Validate and archive one static, dynamic, review or limitation record."""
@@ -1033,6 +1383,7 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
             _missing('the requested finding was not found')
         from cli_intake import load_finding
         finding = load_finding(run_dir, finding_id)
+        _cleanup_stale_staging(run_dir)
         kind = _validate_record(record, finding, finding_id)
         record_id = record['id']
         refs = _normalized_refs(record, kind)
@@ -1055,33 +1406,86 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                 _conflict(
                     'evidence record id already exists with different content')
             if kind == 'independent_review':
-                other = _other_review_record(run_dir, finding_id, record_id)
+                other = _other_review_record(
+                    run_dir, finding_id, record_id, finding['version'])
                 if other is not None:
                     _conflict(
                         'another independent review record is already archived')
-                stage = None
-                stage_status = None
-                evidence_version = None
-                review_count = 1
-            else:
-                stage = (record['limitation']['branch']
-                         if kind == 'limitation' else kind)
-                if not _stage_has_record(
-                        state_doc, finding_id, stage, record_id,
-                        existing['record_sha256'], kind):
-                    _conflict('the archived evidence record is not current')
+                retraction = _retract_verdict(
+                    run_dir, finding_id, state_doc=state_doc)
+                review_count = _review_count_for(
+                    run_dir, finding_id, finding['version'])
+                return _evidence_data(
+                    context['run_id'], finding_id, record, kind, existing,
+                    manifest_bytes, None, None, None, review_count,
+                    changed=retraction is not None,
+                    idempotent=retraction is None)
+            stage = (record['limitation']['branch']
+                     if kind == 'limitation' else kind)
+            if _stage_has_record(
+                    state_doc, finding_id, stage, record_id,
+                    existing['record_sha256'], existing['manifest_sha256'],
+                    kind, record['version']):
+                # State already references this exact archive.  The only
+                # possible repair is a verdict body left behind by a death
+                # between state.save and retraction.
+                retraction = _retract_verdict(
+                    run_dir, finding_id, state_doc=state_doc)
                 stage_record = _state_stage(state_doc, finding_id, stage)
                 stage_status = stage_record['status']
                 evidence_version = stage_record['evidence_version']
                 review_count = _review_count_for(
                     run_dir, finding_id, finding['version'])
+                return _evidence_data(
+                    context['run_id'], finding_id, record, kind, existing,
+                    manifest_bytes, stage, stage_status, evidence_version,
+                    review_count, changed=retraction is not None,
+                    idempotent=retraction is None)
+            if not _can_adopt_existing_archive(
+                    state_doc, finding_id, stage, record_id):
+                _conflict('the archived evidence record is not current')
+
+            # A crash between the archive rename and state.save leaves a
+            # fully valid final archive for an untouched stage.  Adopt that
+            # archive (do not rewrite it) and commit the state once.  Never
+            # delete an archive this call did not install during rollback.
+            state_path = Path(context['state_path'])
+            try:
+                old_state_bytes = state_path.read_bytes()
+            except FileNotFoundError:
+                _conflict('run state is missing or invalid')
+            old_state = copy.deepcopy(state_doc)
+            retraction = None
+            try:
+                stage, stage_status, evidence_version = (
+                    _update_branch_state(
+                        state_doc, finding_id, record, kind,
+                        existing['record_sha256'],
+                        existing['manifest_sha256']))
+                review_count = _review_count_for(
+                    run_dir, finding_id, finding['version'])
+                state.validate_state(state_doc)
+                state.save(state_path, state_doc)
+                retraction = _retract_verdict(
+                    run_dir, finding_id, state_doc=state_doc)
+            except BaseException:
+                _undo_retraction(retraction)
+                state_doc.clear()
+                state_doc.update(old_state)
+                try:
+                    if state_path.read_bytes() != old_state_bytes:
+                        _replace_regular_file(state_path, old_state_bytes)
+                except (OSError, ValueError):
+                    pass
+                raise
             return _evidence_data(
                 context['run_id'], finding_id, record, kind, existing,
                 manifest_bytes, stage, stage_status, evidence_version,
-                review_count, changed=False, idempotent=True)
+                review_count, changed=True, idempotent=False)
 
         if kind == 'independent_review':
-            other = _other_review_record(run_dir, finding_id, record_id)
+            other = _other_review_record(
+                run_dir, finding_id, record_id, finding['version'])
             if other is not None:
                 _conflict('an independent review record is already archived')
 
@@ -1094,6 +1498,7 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
         evidence_root, created_root = _ensure_evidence_root(run_dir)
         staging = None
         installed = False
+        retraction = None
         try:
             staging = Path(tempfile.mkdtemp(
                 prefix='.evidence-', dir=str(run_dir)))
@@ -1118,7 +1523,8 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                 stage = None
                 stage_status = None
                 evidence_version = None
-                review_count = 1
+                review_count = _review_count_for(
+                    run_dir, finding_id, finding['version'])
             else:
                 stage, stage_status, evidence_version = (
                     _update_branch_state(
@@ -1129,7 +1535,12 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                     run_dir, finding_id, finding['version'])
             state.validate_state(state_doc)
             state.save(state_path, state_doc)
+            # Retraction happens after the state commit: a death before this
+            # leaves only a stale body that retry or pending resolution moves.
+            retraction = _retract_verdict(
+                run_dir, finding_id, state_doc=state_doc)
         except BaseException:
+            _undo_retraction(retraction)
             state_doc.clear()
             state_doc.update(old_state)
             try:
@@ -1204,6 +1615,18 @@ def _collect_verdict_inputs(run_dir, state_doc, finding, finding_id):
                 'archive': archive, 'invalid': True, 'record': None,
             }
             continue
+        if not _state_pin_matches(evidence, archive, finding_id):
+            # The archive may be self-consistent after rewriting record.json
+            # and manifest.json, but state is the authority for this branch.
+            # Do not use the unpinned record (not even for branch fields).
+            reasons.add('INVALID_EVIDENCE_REFERENCE')
+            if record.get('version') != finding.get('version'):
+                reasons.add('VERSION_MISMATCH')
+            branches[stage] = {
+                'mode': 'missing', 'stage': stage, 'record_id': record_id,
+                'archive': archive, 'invalid': True, 'record': None,
+            }
+            continue
         kind = archive.get('kind')
         if kind == stage:
             mode = 'evidence'
@@ -1249,13 +1672,13 @@ def _collect_verdict_inputs(run_dir, state_doc, finding, finding_id):
             'verdict': branch_verdict,
         }
 
-    if (branches['static']['mode'] == 'evidence'
-            and branches['dynamic']['mode'] == 'evidence'):
-        static_verdict = branches['static']['verdict']
+    if branches['dynamic']['mode'] == 'evidence':
         dynamic = branches['dynamic']['record']['dynamic']
         if dynamic.get('evidence_conflict') is True:
             reasons.add('EVIDENCE_CONFLICT')
-        if (static_verdict in {'LIKELY_FALSE', 'FALSE_POSITIVE'}
+        if (branches['static']['mode'] == 'evidence'
+                and branches['static']['verdict'] in {
+                    'LIKELY_FALSE', 'FALSE_POSITIVE'}
                 and branches['dynamic']['verdict'] == 'REPRODUCED'):
             reasons.add('EVIDENCE_CONFLICT')
 
@@ -1526,6 +1949,48 @@ def _save_final_verdict(context, state_doc, finding_id, doc, record_ids,
         record_ids=record_ids, verdict_sha256=verdict_sha256)
 
 
+def _retract_pending_verdict(context, state_doc, finding_id):
+    """Make a pending/review route leave no final-looking artifact behind.
+
+    A completed judge from an older version (or an invalid prior final) is
+    reset through ``state.rerun`` so its evidence moves to judge history and
+    report becomes pending.  The old verdict body is then moved to the
+    documented content-addressed history path.  All changes roll back on a
+    failure.  Returns True when a verdict body or state was changed.
+    """
+    run_dir = Path(context['run_dir'])
+    state_path = Path(context['state_path'])
+    judge = _state_stage(state_doc, finding_id, 'judge')
+    reset = (judge.get('status') != 'PENDING'
+             or judge.get('evidence') is not None)
+    if reset:
+        try:
+            old_state_bytes = state_path.read_bytes()
+        except FileNotFoundError:
+            _conflict('run state is missing or invalid')
+        old_state = copy.deepcopy(state_doc)
+        retraction = None
+        try:
+            state.rerun(state_doc, finding_id, 'judge')
+            state.validate_state(state_doc)
+            state.save(state_path, state_doc)
+            retraction = _retract_verdict(
+                run_dir, finding_id, state_doc=state_doc, force=True)
+        except BaseException:
+            _undo_retraction(retraction)
+            state_doc.clear()
+            state_doc.update(old_state)
+            try:
+                if state_path.read_bytes() != old_state_bytes:
+                    _replace_regular_file(state_path, old_state_bytes)
+            except (OSError, ValueError):
+                pass
+            raise
+        return True
+    return _retract_verdict(
+        run_dir, finding_id, state_doc=state_doc, force=True) is not None
+
+
 def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
                     cwd=None, environ=None):
     """Read archived evidence and finalize one finding when the gate allows."""
@@ -1559,6 +2024,7 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
 
         if missing_stages:
             if reasons and reviews == 0:
+                _retract_pending_verdict(context, state_doc, finding_id)
                 return _pending_result(
                     context['run_id'], finding_id, 'REVIEW_REQUIRED',
                     branches=branches, reasons=reasons, gaps=gaps,
@@ -1566,6 +2032,7 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
                     pending=[{'stage': stage, 'action': 'independent_review'}
                              for stage in missing_stages],
                     verdict='REVIEW')
+            _retract_pending_verdict(context, state_doc, finding_id)
             return _pending_result(
                 context['run_id'], finding_id, 'PENDING', branches=branches,
                 reasons=reasons, gaps=gaps, reviews=reviews,
@@ -1603,6 +2070,7 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
             branch_statuses=statuses)
 
         if result['verdict'] == 'REVIEW' or result['review_required']:
+            _retract_pending_verdict(context, state_doc, finding_id)
             return _pending_result(
                 context['run_id'], finding_id, 'REVIEW_REQUIRED',
                 branches=branches, reasons=result['review_reasons'],

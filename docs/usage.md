@@ -560,6 +560,62 @@ synthetic SARIF + Markdown, a duplicate, an interrupted RUNNING stage, a
 dynamic evidence conflict that stays unconcluded, a host gate denial, a budget
 ledger, all report views and rerender scope. It does not execute a target.
 
+### Offline CLI evidence and verdict records (v0.2 Task 4)
+
+The `cli_review` module is the CLI boundary for `evidence` and `verdict`.
+Its module docstring is the full record contract; the points Tasks 5 and 7
+need are:
+
+- **One record per branch.** The Draft 2020-12 evidence schema still
+  validates a legacy combined record carrying both `static` and `dynamic`,
+  but the CLI accepts exactly one `kind`/variant per record and rejects a
+  combined document as `BAD_ARGUMENTS` (`one record per branch`). Submit one
+  static record and one dynamic record.
+- **State pins branch evidence.** Verdict collection compares each referenced
+  archive's `record_sha256` and `manifest_sha256` with the state stage
+  evidence, and requires `record_kind`, `record_version` and the record's
+  `finding_id` to agree. A self-consistent rewrite of `record.json` plus
+  `manifest.json` that no longer matches state is invalid evidence
+  (`INVALID_EVIDENCE_REFERENCE`), is not used for branch fields, and cannot
+  produce a final confirmation. The finding recovers after a new record id is
+  archived for that branch.
+- **Version-scoped review lock.** Only fully valid independent-review
+  archives count, and the lock is keyed by finding + finding version. A v2
+  finding may archive one new review after its v1 review; a second valid v2
+  review is `STATE_CONFLICT`, and the v1 review does not count toward v2.
+  The returned `review_count` (including on resubmission) is the actual
+  version-valid count. A damaged review archive neither counts nor holds the
+  lock.
+- **Trust limit.** `context_isolation == "HOST_CONFIRMED"` is the invoking
+  host's recorded declaration; the CLI cannot verify the host's context
+  boundary. Review reasons come only from validated archive declarations or
+  detected conflict/version/integrity conditions. Evidence-conflict reasons
+  are collected from dynamic evidence even when the other branch is a
+  limitation.
+- **Limitation readiness.** A limitation checkpoint records the reason in
+  the stage `error` field, so `state.branch_resolved` recognises it once a
+  real baseline fingerprint is bound. The CLI starts unbound
+  (`state.fingerprint` is `None`) and never fabricates one: there
+  `stage_is_current`, `stage_is_reusable` and `branch_resolved` remain
+  false. Task 5 owns CLI-specific readiness for unbound runs.
+- **Verdict history layout.** A retracted final verdict body moves
+  atomically to `findings/<id>/history/verdict-<verdict_sha256>.json` and
+  `findings/<id>/verdict.json` is absent while pending. `judge.history`
+  keeps the previous evidence mapping (with its old `verdict_ref` and
+  `verdict_sha256`), so Task 5 can validate a history entry by matching
+  `verdict_sha256` to that history file. A move failure rolls back state and
+  the newly installed archive and restores the old verdict. A pending/review
+  `verdict` also retracts any surviving body and resets a stale completed
+  judge (with rollback); an idempotent rerun with a current judge keeps the
+  matching verdict.
+- **Crash between archive rename and state save.** Retry adopts an exact,
+  fully valid archive only when the target stage is pristine (`PENDING`, no
+  evidence, `evidence_version` 0, empty history) and no state evidence
+  references that record id or its refs; it commits state once. An already
+  referenced identical id is an idempotent no-op; a superseded old id or any
+  other state shape is `STATE_CONFLICT`. Review archives have no state
+  commit and are simply idempotent.
+
 ## 9. Limits and non-goals
 
 - No live runner, build driver, fuzzer, sandbox controller, Agent launcher,

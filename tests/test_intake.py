@@ -204,6 +204,151 @@ class SarifClaimTests(unittest.TestCase):
         self.assertEqual(finding['classification']['help_uri'],
                          'https://example.invalid/rules/R1')
 
+    def test_rule_id_only_result_uses_driver_rule_metadata_and_identity(self):
+        rules = [rule(
+            'R1', 'CWE-787',
+            helpUri='https://example.invalid/rules/R1',
+            properties={
+                'tags': ['security', 'external/cwe/CWE-787'],
+                'type': 'out-of-bounds',
+                'severity': 'HIGH',
+            },
+        )]
+        unindexed = result(
+            'A', rule_id='R1', locations=[location()],
+            rule={'id': 'R1', 'helpUri': 'https://example.invalid/inline'},
+        )
+        del unindexed['ruleIndex']
+        del unindexed['level']
+        indexed = copy.deepcopy(unindexed)
+        indexed['ruleIndex'] = 0
+
+        without_index = normalize_sarif(
+            sarif_doc([unindexed], rules), version='v1').findings[0]
+        with_index = normalize_sarif(
+            sarif_doc([indexed], rules), version='v1').findings[0]
+        classification = without_index['classification']
+        self.assertEqual(classification['rule_id'], 'R1')
+        self.assertEqual(classification['rule_index'], 0)
+        self.assertEqual(classification['type'], 'out-of-bounds')
+        self.assertEqual(classification['cwe'], ['CWE-787'])
+        self.assertEqual(classification['level'], 'warning')
+        self.assertEqual(classification['severity'], 'HIGH')
+        self.assertEqual(classification['help_uri'],
+                         'https://example.invalid/rules/R1')
+        self.assertEqual(without_index['classification'],
+                         with_index['classification'])
+        self.assertEqual(without_index['identity'], with_index['identity'])
+
+    def test_rule_id_only_results_merge_only_when_full_context_is_equal(self):
+        rules = [rule('R1'), rule('R2')]
+        same_rule = sarif_doc([
+            result('A', rule_id='R1', locations=[location()]),
+            result('A', rule_id='R1', locations=[location()]),
+        ], rules)
+        for item in same_rule['runs'][0]['results']:
+            del item['ruleIndex']
+        findings = normalize_sarif(same_rule, version='v1').findings
+        self.assertEqual([finding['duplicate_of'] for finding in findings],
+                         [None, 'FIND-001'])
+        self.assertEqual([finding['classification']['rule_index']
+                          for finding in findings], [0, 0])
+        self.assertEqual([finding['identity']['rule']['id']
+                          for finding in findings], ['R1', 'R1'])
+
+        different_rules = sarif_doc([
+            result('A', rule_id='R1', locations=[location()]),
+            result('A', rule_id='R2', locations=[location()]),
+        ], rules)
+        for item in different_rules['runs'][0]['results']:
+            del item['ruleIndex']
+        findings = normalize_sarif(different_rules, version='v1').findings
+        self.assertEqual([finding['duplicate_of'] for finding in findings],
+                         [None, None])
+        self.assertEqual([finding['classification']['rule_index']
+                          for finding in findings], [0, 1])
+        self.assertEqual([finding['identity']['rule']['id']
+                          for finding in findings], ['R1', 'R2'])
+
+    def test_invalid_rule_index_falls_back_to_matching_driver_rule_id(self):
+        rules = [rule('R1'), 'not-a-rule', rule('R2')]
+        unindexed = result('A', rule_id='R2', locations=[location()])
+        del unindexed['ruleIndex']
+        cases = {
+            'out of range': result(
+                'A', rule_id='R2', rule_index=99, locations=[location()]),
+            'not a mapping': result(
+                'A', rule_id='R2', rule_index=1, locations=[location()]),
+            'missing index': unindexed,
+        }
+        for label, item in cases.items():
+            with self.subTest(case=label):
+                finding = normalize_sarif(
+                    sarif_doc([item], rules), version='v1').findings[0]
+                self.assertEqual(finding['classification']['rule_index'], 2)
+                self.assertEqual(
+                    finding['classification']['help_uri'],
+                    'https://example.invalid/rules/R2')
+                self.assertEqual(finding['identity']['rule']['index'], 2)
+                self.assertEqual(finding['classification']['cwe'],
+                                 ['CWE-787'])
+
+    def test_explicit_valid_rule_index_precedes_a_different_rule_id(self):
+        rules = [
+            rule('R1', 'CWE-787', properties={
+                'tags': ['security', 'external/cwe/CWE-787'],
+                'type': 'indexed-type',
+            }),
+            rule('R2', 'CWE-416', properties={
+                'tags': ['security', 'external/cwe/CWE-416'],
+                'type': 'other-type',
+            }),
+        ]
+        item = result(
+            'A', rule_id='R2', rule_index=0, locations=[location()])
+        finding = normalize_sarif(
+            sarif_doc([item], rules), version='v1').findings[0]
+        self.assertEqual(finding['classification']['rule_index'], 0)
+        self.assertEqual(finding['classification']['type'], 'indexed-type')
+        self.assertEqual(finding['classification']['cwe'], ['CWE-787'])
+
+    def test_inline_result_rule_is_the_last_lookup_fallback(self):
+        item = result('A', rule_id='MISSING', locations=[location()])
+        del item['ruleIndex']
+        del item['level']
+        item['rule'] = {
+            'id': 'INLINE',
+            'helpUri': 'https://example.invalid/rules/INLINE',
+            'defaultConfiguration': {'level': 'note'},
+            'properties': {
+                'tags': ['external/cwe/CWE-476'],
+                'type': 'null-dereference',
+            },
+        }
+        finding = normalize_sarif(
+            sarif_doc([item], [rule('R1')]), version='v1').findings[0]
+        classification = finding['classification']
+        self.assertIsNone(classification['rule_index'])
+        self.assertEqual(classification['type'], 'null-dereference')
+        self.assertEqual(classification['cwe'], ['CWE-476'])
+        self.assertEqual(classification['level'], 'note')
+        self.assertEqual(classification['help_uri'],
+                         'https://example.invalid/rules/INLINE')
+        self.assertEqual(finding['identity']['type'], 'null-dereference')
+
+    def test_non_mapping_sarif_run_emits_unresolved_invalid_run(self):
+        doc = sarif_doc(None, runs=[
+            'not-a-run',
+            {'results': [result('A', locations=[location()])]},
+        ])
+        intake = normalize_sarif(doc, version='v1')
+        self.assertEqual([finding['text'] for finding in intake.findings], ['A'])
+        self.assertEqual(len(intake.unresolved), 1)
+        item = intake.unresolved[0]
+        self.assertEqual(item['reason'], 'INVALID_RUN')
+        self.assertEqual(item['readiness'], 'UNRESOLVED')
+        self.assertEqual(item['source_ref'], '/runs/0')
+
     def test_multiple_primary_and_related_locations_are_all_retained(self):
         item = result('A', locations=[
             location('src/a.c', 10, function='parse'),
@@ -557,6 +702,20 @@ class JsonClaimTests(unittest.TestCase):
                 self.assertEqual(intake.unresolved[0]['reason'],
                                  'INVALID_POINTER')
 
+    def test_json_pointer_array_indices_are_ascii_canonical_integers(self):
+        doc = {'items': ['A', 'B']}
+        for pointer in ('/items/\u0661', '/items/\u00b2', '/items/01',
+                        '/items/+1', '/items/-1', '/items/ 0'):
+            with self.subTest(pointer=pointer):
+                intake = normalize_json(doc, [(pointer, full_context())])
+                self.assertEqual(intake.findings, [])
+                self.assertEqual(intake.unresolved[0]['reason'],
+                                 'POINTER_NOT_FOUND')
+        finding = normalize_json(
+            doc, [('/items/1', full_context())],
+        ).findings[0]
+        self.assertEqual(finding['text'], 'B')
+
     def test_missing_context_is_unresolved_and_never_guesses_location(self):
         finding = normalize_json(
             {'claim': 'Null dereference in parse()'}, [('/claim', None)],
@@ -620,6 +779,89 @@ class JsonClaimTests(unittest.TestCase):
         self.assertEqual(finding['ambiguity'], ['AMBIGUOUS_CONTEXT'])
         self.assertNotIn('identity', finding)
 
+    def test_malformed_ambiguity_entries_cannot_silently_become_ready(self):
+        for ambiguous in ([None], [42], [{'why': 'unclear'}],
+                          ['valid reason', None], ['   ']):
+            with self.subTest(ambiguous=ambiguous):
+                context = full_context()
+                context['ambiguous'] = ambiguous
+                finding = normalize_json(
+                    {'claim': 'A'}, [('/claim', context)],
+                ).findings[0]
+                self.assertEqual(finding['readiness'], 'AMBIGUOUS')
+                self.assertIn('AMBIGUOUS_CONTEXT', finding['ambiguity'])
+                self.assertNotIn('identity', finding)
+
+    def test_zero_ambiguity_scalar_is_not_silently_treated_as_false(self):
+        for ambiguous in (0, 0.0):
+            with self.subTest(ambiguous=ambiguous):
+                context = full_context()
+                context['ambiguous'] = ambiguous
+                finding = normalize_json(
+                    {'claim': 'A'}, [('/claim', context)],
+                ).findings[0]
+                self.assertEqual(finding['readiness'], 'AMBIGUOUS')
+                self.assertIn('AMBIGUOUS_CONTEXT', finding['ambiguity'])
+                self.assertNotIn('identity', finding)
+
+    def test_candidate_role_is_ambiguous_and_never_has_identity(self):
+        contexts = []
+        candidate_role = full_context()
+        candidate_role['locations'] = [{
+            'path': 'src/a.py', 'start_line': 12, 'role': 'candidate',
+        }]
+        contexts.append(candidate_role)
+        candidate_list = full_context()
+        candidate_list['locations'] = []
+        candidate_list['candidates'] = [{
+            'path': 'src/a.py', 'start_line': 12,
+        }]
+        contexts.append(candidate_list)
+        for context in contexts:
+            with self.subTest(context=context):
+                finding = normalize_json(
+                    {'claim': 'A'}, [('/claim', context)],
+                ).findings[0]
+                self.assertEqual(finding['readiness'], 'AMBIGUOUS')
+                self.assertIn('CANDIDATE_LOCATION', finding['ambiguity'])
+                self.assertNotIn('identity', finding)
+
+    def test_caller_rejected_locations_mapping_is_one_rejected_entry(self):
+        context = full_context()
+        context['rejected_locations'] = {
+            'reason': 'CALLER_REJECTED',
+            'ref': 'src/b.py',
+            'detail': 'kept',
+        }
+        finding = normalize_json(
+            {'claim': 'A'}, [('/claim', context)],
+        ).findings[0]
+        self.assertEqual(finding['readiness'], 'PARTIAL')
+        self.assertIn('location.rejected', finding['missing_fields'])
+        self.assertNotIn('identity', finding)
+        self.assertEqual(finding['rejected_locations'], [{
+            'reason': 'CALLER_REJECTED',
+            'ref': 'src/b.py',
+            'detail': 'kept',
+        }])
+
+    def test_invalid_rejected_location_entries_cannot_silently_vanish(self):
+        for rejected in ({'ref': 'src/b.py'}, {'reason': ''},
+                         {'reason': '   '}, 'not-a-mapping', None):
+            with self.subTest(rejected=rejected):
+                context = full_context()
+                context['rejected_locations'] = [rejected]
+                finding = normalize_json(
+                    {'claim': 'A'}, [('/claim', context)],
+                ).findings[0]
+                self.assertTrue(finding['rejected_locations'])
+                for entry in finding['rejected_locations']:
+                    self.assertIsInstance(entry.get('reason'), str)
+                    self.assertTrue(entry['reason'].strip())
+                self.assertIn('location.rejected',
+                              finding['missing_fields'])
+                self.assertNotIn('identity', finding)
+
     def test_multiple_candidate_locations_are_retained_as_ambiguous(self):
         context = full_context()
         context['locations'] = []
@@ -663,6 +905,24 @@ class JsonClaimTests(unittest.TestCase):
             with self.subTest(path=bad):
                 with self.assertRaises(ValueError):
                     safe_relative_path(bad)
+
+    def test_path_lookalike_separators_match_state_rejection(self):
+        separators = ('\u2215', '\u2044', '\u29f5', '\uff0f', '\uff3c',
+                      '\uff5c', '\ufe68', '\u2216')
+        for separator in separators:
+            path = 'src' + separator + 'a.py'
+            with self.subTest(separator=separator):
+                with self.assertRaises(ValueError):
+                    safe_relative_path(path)
+                context = full_context()
+                context['locations'] = [{'path': path, 'start_line': 12}]
+                finding = normalize_json(
+                    {'claim': 'A'}, [('/claim', context)],
+                ).findings[0]
+                self.assertEqual(finding['locations'], [])
+                self.assertEqual(finding['readiness'], 'UNRESOLVED')
+                self.assertTrue(finding['rejected_locations'])
+                self.assertNotIn('identity', finding)
 
     def test_same_text_and_equal_context_merges_but_different_context_does_not(self):
         doc = {
@@ -1111,6 +1371,16 @@ class FindingSchemaTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             validate_document('finding', bad)
 
+    def test_finding_schema_rejects_unicode_separator_lookalikes(self):
+        good = self._finding()
+        for separator in ('\u2215', '\u2044', '\u29f5', '\uff0f',
+                          '\uff3c', '\uff5c', '\ufe68', '\u2216'):
+            with self.subTest(separator=separator):
+                bad = copy.deepcopy(good)
+                bad['locations'][0]['path'] = 'src' + separator + 'a.py'
+                with self.assertRaises(ValidationError):
+                    validate_document('finding', bad)
+
     def test_finding_readiness_conditions_reject_inconsistent_records(self):
         good = self._finding()
         # A null version must be explicitly recorded as missing.
@@ -1155,6 +1425,43 @@ class FindingSchemaTests(unittest.TestCase):
             validate_document('finding', unresolved)
         unresolved['locations'] = []
         self.assertIsNone(validate_document('finding', unresolved))
+
+    def test_ready_finding_schema_requires_type_or_cwe_and_positive_line(self):
+        good = self._finding()
+        no_kind = copy.deepcopy(good)
+        no_kind['classification']['type'] = None
+        no_kind['classification']['cwe'] = []
+        with self.assertRaises(ValidationError):
+            validate_document('finding', no_kind)
+
+        cwe_only = copy.deepcopy(good)
+        cwe_only['classification']['type'] = None
+        self.assertIsNone(validate_document('finding', cwe_only))
+        type_only = copy.deepcopy(good)
+        type_only['classification']['cwe'] = []
+        self.assertIsNone(validate_document('finding', type_only))
+
+        for value in (None, 0):
+            with self.subTest(start_line=value):
+                bad = copy.deepcopy(good)
+                bad['locations'][0]['start_line'] = value
+                with self.assertRaises(ValidationError):
+                    validate_document('finding', bad)
+        missing = copy.deepcopy(good)
+        del missing['locations'][0]['start_line']
+        with self.assertRaises(ValidationError):
+            validate_document('finding', missing)
+
+    def test_ambiguous_finding_schema_forbids_identity(self):
+        good = self._finding()
+        ambiguous = copy.deepcopy(good)
+        ambiguous['readiness'] = 'AMBIGUOUS'
+        ambiguous['ambiguity'] = ['AMBIGUOUS_CONTEXT']
+        del ambiguous['identity']
+        self.assertIsNone(validate_document('finding', ambiguous))
+        ambiguous['identity'] = copy.deepcopy(good['identity'])
+        with self.assertRaises(ValidationError):
+            validate_document('finding', ambiguous)
 
     def test_finding_schema_rejects_invalid_locations_and_cwe(self):
         good = self._finding()
@@ -1201,6 +1508,135 @@ class EvidenceSchemaTests(unittest.TestCase):
         failed_doc = evidence_document(
             dynamic=True, observation=failed_collection)
         self.assertIsNone(validate_document('evidence', failed_doc))
+
+    def test_every_record_observation_combination_validates(self):
+        collections = ('COMPLETED', 'FAILED', 'INTERRUPTED')
+        targets = ('COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED',
+                   'NO_TEST_AVAILABLE', 'INTERRUPTED', 'BLOCKED', 'FAILED',
+                   'SKIPPED', 'PENDING', 'RUNNING', 'INCONCLUSIVE')
+        flags = (True, False, None)
+        count = 0
+        for collection in collections:
+            for target in targets:
+                for covered in flags:
+                    for related in flags:
+                        observation = record_observation(
+                            collection, None, target, covered, related)
+                        document = evidence_document(
+                            dynamic=True, observation=observation)
+                        with self.subTest(
+                                collection=collection, target=target,
+                                covered=covered, related=related):
+                            self.assertIsNone(
+                                validate_document('evidence', document))
+                        count += 1
+        self.assertEqual(count, 3 * 11 * 3 * 3)
+        self.assertEqual(count, 297)
+
+    def test_dynamic_evidence_rejects_overwritten_reproduced_verdict(self):
+        cases = {
+            'unrelated': record_observation(
+                'COMPLETED', 0, 'COMPLETED', True, False),
+            'missing relation': record_observation(
+                'COMPLETED', 0, 'COMPLETED', True, None),
+            'conflict': record_observation(
+                'COMPLETED', 0, 'COMPLETED', False, True),
+            'collection failed': record_observation(
+                'FAILED', 0, 'COMPLETED', True, False),
+            'collection interrupted': record_observation(
+                'INTERRUPTED', 0, 'COMPLETED', True, False),
+            'build failed': record_observation(
+                'COMPLETED', 0, 'BUILD_FAILED', True, False),
+            'execution failed': record_observation(
+                'COMPLETED', 0, 'EXECUTION_FAILED', True, False),
+            'no test available': record_observation(
+                'COMPLETED', 0, 'NO_TEST_AVAILABLE', True, False),
+            'blocked target': record_observation(
+                'COMPLETED', 0, 'BLOCKED', True, False),
+            'interrupted target': record_observation(
+                'COMPLETED', 0, 'INTERRUPTED', True, False),
+        }
+        for label, observation in cases.items():
+            with self.subTest(case=label):
+                self.assertNotEqual(
+                    observation['dynamic_verdict'], 'REPRODUCED')
+                document = evidence_document(
+                    dynamic=True, observation=observation)
+                self.assertIsNone(validate_document('evidence', document))
+                bad = copy.deepcopy(document)
+                bad['dynamic']['dynamic_verdict'] = 'REPRODUCED'
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', bad)
+
+        reproduced = record_observation(
+            'COMPLETED', 0, 'COMPLETED', True, True)
+        good = evidence_document(dynamic=True, observation=reproduced)
+        self.assertIsNone(validate_document('evidence', good))
+        for verdict in ('INCONCLUSIVE', 'NOT_REPRODUCED', 'NOT_COVERED',
+                        'COVERAGE_UNKNOWN', 'BUILD_FAILED',
+                        'EXECUTION_FAILED', 'NO_TEST_AVAILABLE'):
+            with self.subTest(verdict=verdict):
+                bad = copy.deepcopy(good)
+                bad['dynamic']['dynamic_verdict'] = verdict
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', bad)
+
+    def test_every_recorded_observation_rejects_other_verdicts_and_flips(self):
+        verdicts = ('REPRODUCED', 'NOT_REPRODUCED', 'NOT_COVERED',
+                    'COVERAGE_UNKNOWN', 'BUILD_FAILED', 'EXECUTION_FAILED',
+                    'NO_TEST_AVAILABLE', 'INCONCLUSIVE')
+        collections = ('COMPLETED', 'FAILED', 'INTERRUPTED')
+        targets = ('COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED',
+                   'NO_TEST_AVAILABLE', 'INTERRUPTED', 'BLOCKED', 'FAILED',
+                   'SKIPPED', 'PENDING', 'RUNNING', 'INCONCLUSIVE')
+        count = 0
+        for collection in collections:
+            for target in targets:
+                for covered in (True, False, None):
+                    for related in (True, False, None):
+                        observation = record_observation(
+                            collection, None, target, covered, related)
+                        document = evidence_document(
+                            dynamic=True, observation=observation)
+                        for verdict in verdicts:
+                            if verdict == observation['dynamic_verdict']:
+                                continue
+                            bad = copy.deepcopy(document)
+                            bad['dynamic']['dynamic_verdict'] = verdict
+                            with self.subTest(
+                                    collection=collection, target=target,
+                                    covered=covered, related=related,
+                                    verdict=verdict):
+                                with self.assertRaises(ValidationError):
+                                    validate_document('evidence', bad)
+                            count += 1
+                        bad = copy.deepcopy(document)
+                        bad['dynamic']['evidence_conflict'] = not observation[
+                            'evidence_conflict']
+                        with self.subTest(
+                                collection=collection, target=target,
+                                covered=covered, related=related,
+                                flipped_conflict=True):
+                            with self.assertRaises(ValidationError):
+                                validate_document('evidence', bad)
+                        count += 1
+        self.assertEqual(count, 297 * 7 + 297)
+
+    def test_nested_dynamic_observations_enforce_the_same_verdict_rules(self):
+        observation = record_observation(
+            'COMPLETED', 0, 'COMPLETED', True, False)
+        document = evidence_document(dynamic=True, observation=observation)
+        self.assertIsNone(validate_document('evidence', document))
+        bad = copy.deepcopy(document)
+        bad['dynamic']['observations'] = [dict(observation)]
+        bad['dynamic']['observations'][0]['dynamic_verdict'] = 'REPRODUCED'
+        with self.assertRaises(ValidationError):
+            validate_document('evidence', bad)
+        bad = copy.deepcopy(document)
+        bad['dynamic']['observations'] = [dict(observation)]
+        bad['dynamic']['observations'][0]['evidence_conflict'] = True
+        with self.assertRaises(ValidationError):
+            validate_document('evidence', bad)
 
     def test_evidence_requires_provenance_version_and_refs(self):
         good = evidence_document(static=True)

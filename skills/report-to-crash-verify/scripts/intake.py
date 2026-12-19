@@ -127,6 +127,9 @@ SCHEMA_KINDS = frozenset({'finding', 'evidence', 'verdict'})
 _CWE_RE = re.compile(
     r'(?i)(?:^|[^A-Za-z0-9])cwe[-_ ]?0*([0-9]{1,6})(?:$|[^0-9])')
 _SCHEME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*:')
+_ARRAY_INDEX_RE = re.compile(r'0|[1-9][0-9]*\Z')
+_ODD_SEPARATORS = frozenset(
+    '\\\u2215\u2044\u29f5\uff0f\uff3c\uff5c\ufe68\u2216')
 
 _CLASSIFICATION_KEYS = (
     'type', 'cwe', 'severity', 'rule_id', 'rule_index', 'message_id',
@@ -218,6 +221,8 @@ def _path_problem(value):
         return None, 'UNSAFE_PATH_BACKSLASH'
     if any(ord(char) < 32 or ord(char) == 127 for char in decoded):
         return None, 'UNSAFE_PATH_CONTROL'
+    if any(char in _ODD_SEPARATORS for char in decoded):
+        return None, 'UNSAFE_PATH_SEPARATOR'
     if decoded.startswith('/') or decoded.startswith('~'):
         return None, 'UNSAFE_PATH_ABSOLUTE'
     if _SCHEME_RE.match(decoded) or _SCHEME_RE.match(value):
@@ -559,10 +564,22 @@ def _build_candidate(*, text, source_ref, source, context, default_version=None,
         })
 
     rejected_locations = []
-    for item in ctx.get('rejected_locations', []) or []:
-        if isinstance(item, Mapping) and _nonblank(item.get('reason')):
+    raw_rejected = ctx.get('rejected_locations')
+    if raw_rejected is None:
+        raw_rejected = []
+    elif isinstance(raw_rejected, Mapping):
+        raw_rejected = [raw_rejected]
+    elif not isinstance(raw_rejected, (list, tuple)):
+        raw_rejected = []
+        rejected_locations.append({'reason': 'INVALID_REJECTED_LOCATIONS'})
+    for item in raw_rejected:
+        if isinstance(item, Mapping):
             entry = copy.deepcopy(dict(item))
+            if not _nonblank(entry.get('reason')):
+                entry['reason'] = 'INVALID_REJECTED_LOCATION'
             rejected_locations.append(entry)
+        else:
+            rejected_locations.append({'reason': 'INVALID_REJECTED_LOCATION'})
 
     locations = []
     for raw in raw_locations:
@@ -611,11 +628,17 @@ def _build_candidate(*, text, source_ref, source, context, default_version=None,
             if isinstance(item, str) and item.strip():
                 if item not in ambiguity:
                     ambiguity.append(item)
-    elif ambiguous not in (None, False):
+            elif 'AMBIGUOUS_CONTEXT' not in ambiguity:
+                ambiguity.append('AMBIGUOUS_CONTEXT')
+    elif ambiguous is not None and ambiguous is not False:
         ambiguity.append('AMBIGUOUS_CONTEXT')
     if candidate_count > 1:
         ambiguity.append('MULTIPLE_CANDIDATES')
     ambiguity = _dedupe_strings(ambiguity)
+    if (not ambiguity
+            and any(location.get('role') == 'candidate'
+                    for location in locations)):
+        ambiguity.append('CANDIDATE_LOCATION')
 
     if not locations:
         missing.append('location')
@@ -887,18 +910,23 @@ def _sarif_rule(run, item):
         rule_index = None
     rule_object = None
     if rule_index is not None and rule_index < len(rules):
-        rule_object = rules[rule_index]
-    if not isinstance(rule_object, Mapping):
+        selected = rules[rule_index]
+        if isinstance(selected, Mapping):
+            rule_object = selected
+        else:
+            rule_index = None
+    if rule_object is None:
+        rule_id = item.get('ruleId')
+        if _nonblank(rule_id):
+            for index, candidate in enumerate(rules):
+                if (isinstance(candidate, Mapping)
+                        and candidate.get('id') == rule_id):
+                    rule_object = candidate
+                    rule_index = index
+                    break
+    if rule_object is None:
         result_rule = item.get('rule')
         rule_object = result_rule if isinstance(result_rule, Mapping) else {}
-    if not isinstance(rule_object, Mapping):
-        for index, candidate in enumerate(rules):
-            if (isinstance(candidate, Mapping)
-                    and candidate.get('id') == item.get('ruleId')):
-                if rule_index is None:
-                    rule_index = index
-                rule_object = candidate
-                break
     return rule_object if isinstance(rule_object, Mapping) else {}, rule_index
 
 
@@ -948,21 +976,23 @@ def _sarif_context(run, run_index, item):
 def _sarif_candidate(doc, run_index, result_index, *, version=None,
                      origin='REPORT', supplements=()):
     runs = _runs(doc)
-    if (type(run_index) is not int or type(result_index) is not int
-            or not 0 <= run_index < len(runs)):
+    if type(run_index) is not int or not 0 <= run_index < len(runs):
         raise ValueError('invalid SARIF run index')
-    run = runs[run_index]
-    results = _results(run)
-    if not 0 <= result_index < len(results):
+    if type(result_index) is not int:
         raise ValueError('invalid SARIF result index')
-    item = results[result_index]
-    source_ref = f'/runs/{run_index}/results/{result_index}'
+    run = runs[run_index]
     if not isinstance(run, Mapping):
+        source_ref = f'/runs/{run_index}'
         context = {'classification': {}, 'locations': []}
         return _build_candidate(
             text=None, source_ref=source_ref, source='SARIF', context=context,
             default_version=version, default_origin=origin,
             supplements=supplements, reason='INVALID_RUN')
+    results = _results(run)
+    if not 0 <= result_index < len(results):
+        raise ValueError('invalid SARIF result index')
+    item = results[result_index]
+    source_ref = f'/runs/{run_index}/results/{result_index}'
     if not isinstance(item, Mapping):
         context = {'classification': {}, 'locations': []}
         return _build_candidate(
@@ -989,6 +1019,11 @@ def normalize_sarif(doc, *, version=None, origin='REPORT', supplements=()):
     """Normalize every SARIF result, retaining missing-message diagnostics."""
     candidates = []
     for run_index, run in enumerate(_runs(doc)):
+        if not isinstance(run, Mapping):
+            candidates.append(_sarif_candidate(
+                doc, run_index, 0, version=version, origin=origin,
+                supplements=supplements))
+            continue
         for result_index in range(len(_results(run))):
             candidates.append(_sarif_candidate(
                 doc, run_index, result_index, version=version, origin=origin,
@@ -997,6 +1032,16 @@ def normalize_sarif(doc, *, version=None, origin='REPORT', supplements=()):
 
 
 # -- Generic JSON pointers -------------------------------------------------
+
+
+def _pointer_array_index(token, length):
+    """Return a valid RFC 6901 array index or ``None`` without coercion."""
+    if not isinstance(token, str) or _ARRAY_INDEX_RE.fullmatch(token) is None:
+        return None
+    if len(token) > len(str(length)):
+        return None
+    index = int(token)
+    return index if index < length else None
 
 
 def _resolve_pointer(doc, pointer):
@@ -1027,11 +1072,10 @@ def _resolve_pointer(doc, pointer):
                 return False, None, 'POINTER_NOT_FOUND'
             current = current[token]
         elif isinstance(current, list):
-            if (not token.isdigit()
-                    or (len(token) > 1 and token.startswith('0'))
-                    or int(token) >= len(current)):
+            index = _pointer_array_index(token, len(current))
+            if index is None:
                 return False, None, 'POINTER_NOT_FOUND'
-            current = current[int(token)]
+            current = current[index]
         else:
             return False, None, 'POINTER_NOT_FOUND'
     return True, current, None
@@ -1186,8 +1230,11 @@ def _resolve_local_ref(schema, ref):
         token = raw_token.replace('~1', '/').replace('~0', '~')
         if isinstance(current, Mapping) and token in current:
             current = current[token]
-        elif isinstance(current, list) and token.isdigit() and int(token) < len(current):
-            current = current[int(token)]
+        elif isinstance(current, list):
+            index = _pointer_array_index(token, len(current))
+            if index is None:
+                raise ValueError('unresolved local schema $ref: ' + ref)
+            current = current[index]
         else:
             raise ValueError('unresolved local schema $ref: ' + ref)
     return current

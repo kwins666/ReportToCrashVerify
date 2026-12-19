@@ -238,7 +238,7 @@ def claims(doc):
             for j, item in enumerate(run.get('results', []))]
 ```
 
-先扩展 SARIF 多 run、缺失 message、markdown 消息与多位置；不解引用外部 URI。`claims()` 只返回 `(source_ref, message.text)` 中间值，保留来源指针与未经规范化的原文，不得直接交给 `records.register`。送入 Task 1 前必须构造上下文主张映射：`source_ref` 为来源指针，`text` 为 message 原文，`identity` 至少包含 rule、类型/CWE 以及全部 source locations；缺少或不确定上下文时不猜测 identity，也不合并。自然语言和 Markdown 由角色提供原文区间；普通 JSON 要求映射指针，缺失时请求确认。回归场景：相同 message 且不同 rule 或 location 必须保持独立记录；相同 message 且完整上下文（canonical identity）相同才可合并；缺失或不确定上下文不得合并。按设计第 2–5 节设 JSON Schema Draft 2020-12，必填来源、版本和可枚举状态；用 `Draft202012Validator.check_schema` 校验定义，用正反样例校验实例。明确拒绝 CONFIRMED/NONE 等矛盾组合。只允许本地引用。记录已验证的依赖版本。
+先扩展 SARIF 多 run、缺失 message、markdown 消息与多位置；不解引用外部 URI。`claims()` 只返回 `(source_ref, message.text)` 中间值，保留来源指针与未经规范化的原文，不得直接交给 `records.register`。送入 Task 1 前必须构造上下文主张映射：`source_ref` 为来源指针，`text` 为 message 原文，`identity` 至少包含 rule、类型/CWE 以及全部 source locations；缺少或不确定上下文时不猜测 identity，也不合并。自然语言和 Markdown 由角色提供原文区间；普通 JSON 要求映射指针，缺失时请求确认。回归场景：相同 message 且不同 rule 或 location 必须保持独立记录；相同 message 且完整上下文（canonical identity）相同才可合并；缺失或不确定上下文不得合并。按设计第 2–5 节设 JSON Schema Draft 2020-12，必填来源、版本和可枚举状态；用 `Draft202012Validator.check_schema` 校验定义，用正反样例校验实例。明确拒绝 CONFIRMED/NONE 等矛盾组合。证据 Schema 的每个动态 observation 还必须约束 `dynamic_verdict` 与 `evidence_conflict`，使其与 `observations.record_observation`/`assess` 对采集状态、目标状态、covered、related 的组合规则一致，并拒绝覆写结论；覆盖全部 3×11×3×3 组合。只允许本地引用。记录已验证的依赖版本。
 
 `git add "$P/intake.py" "$S/schemas" tests/test_intake.py requirements.txt && git diff --cached --check && git commit -m 'feat: validate normalized findings and evidence contracts'`
 

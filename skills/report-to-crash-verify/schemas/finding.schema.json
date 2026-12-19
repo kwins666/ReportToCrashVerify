@@ -98,7 +98,30 @@
           "missing_fields": {"maxItems": 0},
           "ambiguity": {"maxItems": 0},
           "rejected_locations": {"maxItems": 0},
-          "locations": {"minItems": 1}
+          "locations": {
+            "minItems": 1,
+            "items": {
+              "required": ["start_line"],
+              "properties": {
+                "start_line": {"type": "integer", "minimum": 1},
+                "role": {"enum": ["primary", "related"]}
+              }
+            }
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "required": ["type"],
+                "properties": {
+                  "type": {"type": "string", "minLength": 1}
+                }
+              },
+              {
+                "required": ["cwe"],
+                "properties": {"cwe": {"minItems": 1}}
+              }
+            ]
+          }
         }
       }
     },
@@ -123,7 +146,8 @@
         "properties": {
           "ambiguity": {"minItems": 1},
           "locations": {"minItems": 1}
-        }
+        },
+        "not": {"required": ["identity"]}
       }
     },
     {
@@ -154,6 +178,7 @@
           {"pattern": "\\\\"},
           {"pattern": "%"},
           {"pattern": "^~"},
+          {"pattern": "[\\u2215\\u2044\\u29f5\\uff0f\\uff3c\\uff5c\\ufe68\\u2216]"},
           {"pattern": "[\\u0000-\\u001f\\u007f]"}
         ]
       }

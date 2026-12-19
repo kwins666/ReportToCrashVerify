@@ -196,6 +196,170 @@
           "else": {
             "properties": {"evidence_conflict": {"const": false}}
           }
+        },
+        {
+          "if": {
+            "required": ["collection_status"],
+            "properties": {"collection_status": {"const": "FAILED"}}
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "EXECUTION_FAILED"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status"],
+            "properties": {"collection_status": {"const": "INTERRUPTED"}}
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "BUILD_FAILED"}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "BUILD_FAILED"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "EXECUTION_FAILED"}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "EXECUTION_FAILED"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "NO_TEST_AVAILABLE"}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "NO_TEST_AVAILABLE"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {
+                "enum": [
+                  "INTERRUPTED", "BLOCKED", "FAILED", "SKIPPED",
+                  "PENDING", "RUNNING", "INCONCLUSIVE"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status", "related"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": null}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": true},
+              "covered": {"const": false}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": true},
+              "covered": {"enum": [true, null]}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "REPRODUCED"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": false},
+              "covered": {"const": true}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "NOT_REPRODUCED"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": false},
+              "covered": {"const": false}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "NOT_COVERED"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": false},
+              "covered": {"const": null}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "COVERAGE_UNKNOWN"}}
+          }
         }
       ]
     },

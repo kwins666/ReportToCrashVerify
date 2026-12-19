@@ -7,9 +7,15 @@ Every invocation writes exactly one JSON object to stdout::
      "warnings": [...], "errors": [{"code": str, "message": str}, ...]}
 
 Exit codes are ``0`` for success, ``1`` for an unexpected internal failure
-(``INTERNAL_ERROR``), ``2`` for invalid input/arguments (``BAD_ARGUMENTS``),
-``3`` for a state conflict or missing material (``STATE_CONFLICT`` /
+(``INTERNAL_ERROR``; only a fixed short message is exposed, never exception
+detail), ``2`` for invalid input/arguments (``BAD_ARGUMENTS``), ``3`` for a
+state conflict or missing material (``STATE_CONFLICT`` /
 ``MISSING_MATERIAL``) and ``4`` for an I/O failure (``IO_ERROR``).
+
+Text printed by a handler or its libraries while parsing or dispatching is
+sent to stderr, so stdout contains exactly the public JSON object.  Data that
+contains a lone surrogate falls back to ASCII-escaped JSON instead of failing
+to encode.
 
 Command handlers receive an ``argparse.Namespace`` and return the dictionary
 built by :func:`response`.  A handler that knows why it failed raises
@@ -22,10 +28,19 @@ subparsers with ``set_defaults(handler=...)`` in :func:`build_parser`.
 
 from __future__ import annotations
 
+import sys
+
+if __name__ == '__main__':
+    # Extension modules import ``CommandError`` from ``rtc``.  Running this
+    # file as a script makes it ``__main__``, so alias the name before any
+    # other import; otherwise those modules load a second copy of rtc.py and
+    # raise a distinct exception class that main() cannot catch.
+    sys.modules.setdefault('rtc', sys.modules[__name__])
+
 import argparse
+import contextlib
 import json
 import re
-import sys
 from typing import Any, Mapping, Sequence, TextIO
 
 EXIT_OK = 0
@@ -47,7 +62,7 @@ ERROR_EXIT_CODES = {
 
 MAX_ERROR_MESSAGE = 200
 
-_CODE_PATTERN = re.compile(r'^[A-Z][A-Z0-9_]*$')
+_CODE_PATTERN = re.compile(r'^[A-Z][A-Z0-9_]+$')
 
 _BAD_ARGUMENTS_MESSAGE = 'invalid command line arguments'
 _DUPLICATE_ARGUMENTS_MESSAGE = 'duplicate command line arguments'
@@ -64,11 +79,14 @@ def response(data, *, run_id=None, warnings=(), errors=()):
 def error_item(code: str, message: str) -> dict[str, str]:
     """Build one error item with a stable code and a short, single-line message.
 
+    ``code`` must be registered in :data:`ERROR_EXIT_CODES`; unknown or
+    malformed codes raise ``ValueError`` rather than guessing an exit code.
     The message is emitted verbatim, so callers must pass a fixed short
     description and never raw input, file contents, paths or exception text.
     """
-    if not isinstance(code, str) or not _CODE_PATTERN.fullmatch(code):
-        raise ValueError('error code must be a stable uppercase identifier')
+    if (not isinstance(code, str) or not _CODE_PATTERN.fullmatch(code)
+            or code not in ERROR_EXIT_CODES):
+        raise ValueError('error code must be a registered uppercase identifier')
     if (not isinstance(message, str) or not message
             or len(message) > MAX_ERROR_MESSAGE
             or '\n' in message or '\r' in message):
@@ -80,18 +98,20 @@ class CommandError(Exception):
     """A predictable handler failure that is safe to expose as JSON.
 
     ``code`` and ``message`` are emitted verbatim; keep ``message`` short and
-    free of any caller-supplied or exception-derived detail.
+    free of any caller-supplied or exception-derived detail.  ``code`` must be
+    registered in :data:`ERROR_EXIT_CODES` and therefore fixes the exit code;
+    an explicit ``exit_code`` is accepted only when it equals that mapping.
     """
 
     def __init__(self, code: str, message: str, *, exit_code: int | None = None):
         self.item = error_item(code, message)
         self.code = self.item['code']
         self.message = self.item['message']
-        if exit_code is None:
-            exit_code = ERROR_EXIT_CODES.get(code, EXIT_INTERNAL)
-        if exit_code not in (EXIT_INTERNAL, EXIT_INPUT, EXIT_STATE, EXIT_IO):
-            raise ValueError('unsupported failure exit code')
-        self.exit_code = exit_code
+        expected = ERROR_EXIT_CODES[code]
+        if exit_code is not None and (
+                type(exit_code) is not int or exit_code != expected):
+            raise ValueError('exit code must match the registered error code')
+        self.exit_code = expected
         super().__init__(self.code)
 
 
@@ -130,13 +150,13 @@ class RtcArgumentParser(argparse.ArgumentParser):
 
 
 def add_common_arguments(parser: argparse.ArgumentParser, *,
-                         defaults: bool = True) -> argparse.ArgumentParser:
+                         defaults: bool = False) -> argparse.ArgumentParser:
     """Add the three public options from the design to ``parser``.
 
-    Task 2 owns their semantics.  The root parser uses the defaults; command
-    parsers should pass ``defaults=False`` (``argparse.SUPPRESS``) so an
-    option value given before the command is not overwritten by a subparser
-    default.
+    Task 2 owns their semantics.  The default ``defaults=False`` uses
+    ``argparse.SUPPRESS`` so an option value given before a subcommand is not
+    overwritten by the subparser's defaults.  The root parser passes
+    ``defaults=True`` to install the public ``None`` defaults.
     """
     default = None if defaults else argparse.SUPPRESS
     parser.add_argument('--project', metavar='DIR', default=default)
@@ -151,7 +171,7 @@ def build_parser() -> RtcArgumentParser:
         prog='rtc.py',
         description='Report-to-Crash-Verify offline CLI',
     )
-    add_common_arguments(parser)
+    add_common_arguments(parser, defaults=True)
     commands = parser.add_subparsers(dest='command', metavar='COMMAND')
     commands.required = True
     # Task 2+: commands.add_parser('init') ... .set_defaults(handler=handler)
@@ -191,13 +211,9 @@ def _is_envelope(value: Any) -> bool:
     for item in errors:
         if not isinstance(item, dict) or set(item) != {'code', 'message'}:
             return False
-        code = item['code']
-        message = item['message']
-        if not isinstance(code, str) or not _CODE_PATTERN.fullmatch(code):
-            return False
-        if (not isinstance(message, str) or not message
-                or len(message) > MAX_ERROR_MESSAGE
-                or '\n' in message or '\r' in message):
+        try:
+            error_item(item['code'], item['message'])
+        except ValueError:
             return False
     return value['success'] is (not errors)
 
@@ -238,22 +254,40 @@ def _dispatch(argv: Sequence[str],
     return reply
 
 
-def _encode(reply: Mapping[str, Any]) -> str:
-    return json.dumps(reply, ensure_ascii=False, allow_nan=False,
+def _encode(reply: Mapping[str, Any], *, ensure_ascii: bool = False) -> str:
+    return json.dumps(reply, ensure_ascii=ensure_ascii, allow_nan=False,
                       separators=(',', ':'))
 
 
-def _write(stream: TextIO, text: str) -> None:
-    """Write one UTF-8 JSON line, independent of the stream's text locale."""
-    line = text + '\n'
+def _encode_payloads(reply: Mapping[str, Any]) -> tuple[bytes, bytes]:
+    """Return the UTF-8 line and an ASCII-escaped fallback for that line.
+
+    ``json.dumps`` emits a lone surrogate as a raw code point when
+    ``ensure_ascii=False``; encoding that text as UTF-8 raises
+    ``UnicodeEncodeError``.  In that case use the ASCII-escaped form, which is
+    valid JSON with the same decoded value.
+    """
+    fallback = (_encode(reply, ensure_ascii=True) + '\n').encode('ascii')
+    try:
+        payload = (_encode(reply) + '\n').encode('utf-8')
+    except UnicodeEncodeError:
+        payload = fallback
+    return payload, fallback
+
+
+def _write(stream: TextIO, payload: bytes, fallback: bytes) -> None:
+    """Write a prepared one-line JSON payload, independent of text locale."""
     binary = getattr(stream, 'buffer', None)
     if binary is not None:
         stream.flush()
-        binary.write(line.encode('utf-8'))
+        binary.write(payload)
         binary.flush()
-    else:
-        stream.write(line)
-        stream.flush()
+        return
+    try:
+        stream.write(payload.decode('utf-8'))
+    except UnicodeEncodeError:
+        stream.write(fallback.decode('ascii'))
+    stream.flush()
 
 
 def _failure_reply(code: str, message: str) -> dict[str, Any]:
@@ -268,38 +302,43 @@ def main(argv: Sequence[str] | None = None, *,
     Expected usage failures, ``CommandError``, ``OSError`` and any unexpected
     exception become safe envelopes; no traceback or raw detail reaches the
     output.  A handler is any callable stored as ``handler`` on the parsed
-    namespace and must return a :func:`response` envelope.
+    namespace and must return a :func:`response` envelope.  Text printed while
+    parsing or dispatching is redirected to stderr, keeping stdout to the one
+    JSON object.  Successful replies containing lone surrogates are written as
+    ASCII-escaped JSON; an actual output stream failure returns ``EXIT_IO``.
     """
     arguments = list(sys.argv[1:] if argv is None else argv)
     try:
-        reply = _dispatch(arguments, parser)
+        with contextlib.redirect_stdout(sys.stderr):
+            reply = _dispatch(arguments, parser)
         exit_code = exit_code_for(reply)
         if exit_code == EXIT_OK and reply['success'] is not True:
             raise _BadEnvelope()
-        text = _encode(reply)
     except _UsageFailure as failure:
         reply = _failure_reply('BAD_ARGUMENTS', failure.message)
         exit_code = EXIT_INPUT
-        text = _encode(reply)
     except argparse.ArgumentError:
         reply = _failure_reply('BAD_ARGUMENTS', _BAD_ARGUMENTS_MESSAGE)
         exit_code = EXIT_INPUT
-        text = _encode(reply)
     except CommandError as failure:
         reply = response({}, errors=[failure.item])
         exit_code = failure.exit_code
-        text = _encode(reply)
     except OSError:
         reply = _failure_reply('IO_ERROR', _IO_MESSAGE)
         exit_code = EXIT_IO
-        text = _encode(reply)
     except (Exception, SystemExit):
         reply = _failure_reply('INTERNAL_ERROR', _INTERNAL_MESSAGE)
         exit_code = EXIT_INTERNAL
-        text = _encode(reply)
 
     try:
-        _write(sys.stdout if stdout is None else stdout, text)
+        payload, fallback = _encode_payloads(reply)
+    except Exception:
+        reply = _failure_reply('INTERNAL_ERROR', _INTERNAL_MESSAGE)
+        exit_code = EXIT_INTERNAL
+        payload, fallback = _encode_payloads(reply)
+
+    try:
+        _write(sys.stdout if stdout is None else stdout, payload, fallback)
     except Exception:
         # Nothing useful can be written if the output stream itself failed.
         return EXIT_IO

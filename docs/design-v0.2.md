@@ -8,7 +8,7 @@
 
 ## 命令契约
 
-入口 `skills/report-to-crash-verify/scripts/rtc.py`。公共选项 `--project DIR`、`--output DIR`、`--run ID`。明确指定不存在的运行 ID 时失败，不回退到 latest。stdout 恰为一个 JSON 对象，含 `success`、`run_id`（可空）、`data`、`warnings`、`errors`。错误项含稳定的 `code` 与短消息，不回显原始敏感内容。退出码 0 成功、2 输入错误、3 状态冲突或缺材料、4 I/O 失败。待复核是业务状态，不是程序异常。
+入口 `skills/report-to-crash-verify/scripts/rtc.py`。公共选项 `--project DIR`、`--output DIR`、`--run ID`。明确指定不存在的运行 ID 时失败，不回退到 latest。stdout 恰为一个 JSON 对象，含 `success`、`run_id`（可空）、`data`、`warnings`、`errors`。错误项含稳定的 `code` 与短消息，不回显原始敏感内容。退出码 0 成功、1 未预期的内部失败（`INTERNAL_ERROR`，只返回固定短消息，绝不回显异常细节）、2 输入错误、3 状态冲突或缺材料、4 I/O 失败。待复核是业务状态，不是程序异常。
 
 | 命令 | 责任与可验证结果 |
 |---|---|

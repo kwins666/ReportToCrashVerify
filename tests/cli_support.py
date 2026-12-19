@@ -9,7 +9,7 @@ ENTRY = Path(__file__).resolve().parents[1] / 'skills/report-to-crash-verify/scr
 SCRIPTS = ENTRY.parent
 
 
-def invoke(root, *args, stdin=None, script=None, timeout=15):
+def invoke(root, *args, stdin=None, script=None, timeout=15, env=None):
     """Run the real entry point (or a test parser script) in ``root``."""
     entry = ENTRY if script is None else Path(script)
     return subprocess.run(
@@ -17,8 +17,10 @@ def invoke(root, *args, stdin=None, script=None, timeout=15):
         cwd=root,
         input=stdin,
         text=True,
+        encoding='utf-8',
         capture_output=True,
         timeout=timeout,
+        env=env,
     )
 
 

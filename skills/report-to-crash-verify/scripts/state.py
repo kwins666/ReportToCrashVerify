@@ -1035,7 +1035,8 @@ def add_finding(state, finding_id, *, path=None):
 
 
 def checkpoint(state, finding_id, stage, status, *, evidence=_UNSET,
-               error=_UNSET, path=None):
+               error=_UNSET, path=None,
+               allow_unbound_fingerprint=False):
     """Update one stage and atomically checkpoint when ``path`` is supplied.
 
     ``status`` is an exact uppercase value from ``STATUSES`` except
@@ -1056,8 +1057,20 @@ def checkpoint(state, finding_id, stage, status, *, evidence=_UNSET,
     evidence is never overwritten in state history: it is copied to
     ``history`` first.  If validation or ``save`` fails, the in-memory state
     is restored to its state before this call and the error is re-raised.
+
+    A state created without a baseline fingerprint can still record an
+    externally archived evidence document by passing the exact boolean
+    ``allow_unbound_fingerprint=True`` with an explicit valid ``sha256:``
+    content fingerprint in the evidence mapping.  The stage keeps that
+    content fingerprint, but ``stage_is_current`` remains false because there
+    is no run fingerprint to compare against.  This is deliberate: an
+    unknown source/build/environment baseline is never treated as reusable.
+    The default is false, so ordinary callers retain the strict baseline
+    requirement.
     """
     validate_state(state)
+    if type(allow_unbound_fingerprint) is not bool:
+        raise ValueError('allow_unbound_fingerprint must be a boolean')
     record = _stage_record(state, finding_id, stage)
     if not isinstance(status, str) or status not in _STATUSES:
         raise ValueError('unknown stage status; status must be exact uppercase')
@@ -1083,7 +1096,16 @@ def checkpoint(state, finding_id, stage, status, *, evidence=_UNSET,
         else:
             new_evidence['version'] = next_version
         if expected_fingerprint is None:
-            raise ValueError('a valid current fingerprint is required for evidence')
+            if not allow_unbound_fingerprint:
+                raise ValueError(
+                    'a valid current fingerprint is required for evidence')
+            supplied_fingerprint = new_evidence.get('fingerprint')
+            if (not isinstance(supplied_fingerprint, str)
+                    or re.fullmatch(r'sha256:[0-9a-f]{64}',
+                                    supplied_fingerprint) is None):
+                raise ValueError(
+                    'unbound evidence needs an explicit content fingerprint')
+            expected_fingerprint = supplied_fingerprint
         if 'fingerprint' in new_evidence:
             if new_evidence['fingerprint'] != expected_fingerprint:
                 raise ValueError('evidence fingerprint does not match current inputs')

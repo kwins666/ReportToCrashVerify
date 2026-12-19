@@ -36,6 +36,12 @@ read-only queries live in ``cli_intake``.  Mapping formats (flat/nested JSON
 pointer requests and decoded Unicode ``[start,end)`` text ranges), size
 limits, artifact references and the full public API are documented in that
 module's docstring.
+
+Task 4 registers ``evidence`` and ``verdict``.  Evidence validation, the
+JSON record contract, canonical content-addressed archive layout and
+final-decision routing live in ``cli_review``; its module docstring is the
+reference for Tasks 5 and 7.  A pending review or missing branch is a
+successful (exit 0) business result and never writes a final verdict.
 """
 
 from __future__ import annotations
@@ -224,6 +230,25 @@ def _show_handler(args):
     return response(data, run_id=data['run_id'])
 
 
+def _evidence_handler(args):
+    from cli_review import archive_evidence
+
+    data = archive_evidence(
+        args.finding_id, file_path=args.file_path,
+        base_dir=args.base_dir, project=args.project, output=args.output,
+        run_id=args.run)
+    return response(data, run_id=data['run_id'])
+
+
+def _verdict_handler(args):
+    from cli_review import resolve_verdict
+
+    data = resolve_verdict(
+        args.finding_id, project=args.project, output=args.output,
+        run_id=args.run)
+    return response(data, run_id=data['run_id'])
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -307,6 +332,45 @@ def build_parser() -> RtcArgumentParser:
         'finding_id', metavar='FINDING_ID',
         help='numeric finding identifier such as FIND-001')
     show_parser.set_defaults(handler=_show_handler)
+
+    evidence_parser = commands.add_parser(
+        'evidence',
+        help='validate and archive one reviewed evidence or review record',
+        description=(
+            'Archive one schema-valid static, dynamic, independent_review or '
+            'limitation JSON record for FINDING_ID. Refs are existing '
+            'regular files resolved below the record directory or --base-dir. '
+            'Identical resubmission is a no-op; changed content is a state '
+            'conflict. The cli_review module documents the exact record and '
+            'manifest contracts, limits and digest fields.'))
+    add_common_arguments(evidence_parser)
+    evidence_parser.add_argument(
+        'finding_id', metavar='FINDING_ID',
+        help='numeric finding identifier such as FIND-001')
+    evidence_parser.add_argument(
+        '--file', dest='file_path', metavar='PATH', required=True,
+        help='path to one bounded UTF-8 JSON evidence/review record')
+    evidence_parser.add_argument(
+        '--base-dir', dest='base_dir', metavar='DIR', default=None,
+        help=(
+            'directory used to resolve record artifact refs; default is the '
+            'directory containing --file'))
+    evidence_parser.set_defaults(handler=_evidence_handler)
+
+    verdict_parser = commands.add_parser(
+        'verdict',
+        help='resolve one final verdict from archived evidence when allowed',
+        description=(
+            'Read archived static/dynamic evidence and the one persisted '
+            'independent review, then call scheduler.final_decision. A '
+            'PENDING or REVIEW_REQUIRED business result is success (exit 0) '
+            'and does not write verdict.json; a final result is validated '
+            'against verdict.schema.json before the judge stage is saved.'))
+    add_common_arguments(verdict_parser)
+    verdict_parser.add_argument(
+        'finding_id', metavar='FINDING_ID',
+        help='numeric finding identifier such as FIND-001')
+    verdict_parser.set_defaults(handler=_verdict_handler)
     return parser
 
 

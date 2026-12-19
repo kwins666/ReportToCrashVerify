@@ -1,0 +1,549 @@
+import json
+import unittest
+from copy import deepcopy
+from types import MappingProxyType
+
+from observations import assess
+from records import register
+from report import render
+from verdict import decide, resolve_assessment
+
+
+SCRIPT_START = '<script type="application/json" data-rows>'
+
+
+def embedded_payload(document):
+    start = document.index(SCRIPT_START) + len(SCRIPT_START)
+    end = document.index('</script>', start)
+    return json.loads(document[start:end])
+
+
+class ReportContractTests(unittest.TestCase):
+    def test_contract(self):
+        out = render([{'id': 'FIND-001',
+                       'title': '<script>alert(1)</script>'}])
+        self.assertEqual(set(out), {'json', 'md', 'html'})
+        self.assertNotIn('<script>', out['html'])
+        self.assertNotIn('<script>', out['md'])
+
+    def test_json_payload_is_summary_and_canonical_rows(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'A',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH'},
+            {'id': 'FIND-002', 'title': 'A copy',
+             'duplicate_of': 'FIND-001', 'final_verdict': 'FALSE_POSITIVE',
+             'confirmation_type': 'STATIC_ONLY'},
+            {'id': 'FIND-003', 'title': 'B',
+             'final_verdict': 'REVIEW', 'confirmation_type': 'STATIC_ONLY'},
+        ]
+        out = render(rows)
+        payload = json.loads(out['json'])
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(set(payload), {'summary', 'rows'})
+        self.assertEqual(payload['rows'], rows)
+        self.assertEqual(payload['summary'], {
+            'total_records': 3,
+            'unique_primaries': 2,
+            'duplicates': 1,
+            'incomplete': 1,
+            'verdict_distribution': {
+                'CONFIRMED': 1,
+                'LIKELY_TRUE': 0,
+                'INCONCLUSIVE': 0,
+                'LIKELY_FALSE': 0,
+                'FALSE_POSITIVE': 0,
+            },
+            'confirmation_types': {
+                'STATIC_ONLY': 1,
+                'DYNAMIC_ONLY': 0,
+                'BOTH': 1,
+                'NONE': 0,
+            },
+        })
+
+
+class ReportValidationTests(unittest.TestCase):
+    def test_rejects_non_list_rows(self):
+        row = {'id': 'FIND-001', 'title': 'A'}
+        for bad in (None, {}, (row,), 'rows', 7, iter([row])):
+            with self.subTest(kind=type(bad).__name__):
+                with self.assertRaisesRegex(ValueError, 'rows must be a list'):
+                    render(bad)
+
+    def test_rejects_malformed_rows_with_their_row_number(self):
+        cases = [
+            ([None], 0),
+            ([[]], 0),
+            (['row'], 0),
+            ([{}], 0),
+            ([{'id': 'FIND-001'}], 0),
+            ([{'title': 'A'}], 0),
+            ([{'id': '', 'title': 'A'}], 0),
+            ([{'id': '   ', 'title': 'A'}], 0),
+            ([{'id': 7, 'title': 'A'}], 0),
+            ([{'id': 'FIND-001', 'title': ''}], 0),
+            ([{'id': 'FIND-001', 'title': '  '}], 0),
+            ([{'id': 'FIND-001', 'title': 7}], 0),
+            ([{'id': 'FIND-001', 'title': 'A'},
+              {'id': 'FIND-001', 'title': 'B'}], 1),
+            ([{'id': 'FIND-001', 'title': 'A'},
+              {'id': 'FIND-002', 'title': 'B'}, None], 2),
+        ]
+        for rows, index in cases:
+            with self.subTest(rows=rows):
+                with self.assertRaisesRegex(ValueError,
+                                            f'row {index}'):
+                    render(rows)
+
+    def test_rejects_bad_duplicate_references(self):
+        for value in (7, True, '', '   ', [], {}):
+            rows = [
+                {'id': 'FIND-001', 'title': 'A'},
+                {'id': 'FIND-002', 'title': 'B', 'duplicate_of': value},
+            ]
+            with self.subTest(duplicate_of=value):
+                with self.assertRaisesRegex(ValueError, 'row 1'):
+                    render(rows)
+        with self.assertRaisesRegex(ValueError, 'row 0'):
+            render([{'id': 'FIND-001', 'title': 'A',
+                     'duplicate_of': 'FIND-001'}])
+
+    def test_rejects_non_json_safe_nested_data(self):
+        extras = (
+            {'bad': {1: 'int key'}},
+            {'bad': float('nan')},
+            {'bad': float('inf')},
+            {'bad': -float('inf')},
+            {'bad': object()},
+            {'bad': {1, 2}},
+            {'bad': b'bytes'},
+            {'bad': complex(1, 2)},
+        )
+        for extra in extras:
+            with self.subTest(extra=extra):
+                with self.assertRaisesRegex(ValueError, 'row 0'):
+                    render([{'id': 'FIND-001', 'title': 'A', **extra}])
+
+    def test_rejects_circular_nested_data(self):
+        cycle_mapping = {}
+        cycle_mapping['self'] = cycle_mapping
+        cycle_list = []
+        cycle_list.append(cycle_list)
+        for extra in (cycle_mapping, cycle_list):
+            with self.subTest(kind=type(extra).__name__):
+                with self.assertRaisesRegex(ValueError, 'row 0'):
+                    render([{'id': 'FIND-001', 'title': 'A',
+                             'extra': extra}])
+
+    def test_accepts_mapping_records_and_normalizes_tuples(self):
+        row = {'id': 'FIND-001', 'title': 'A',
+               'extra': {'items': (1, 2)}}
+        out = render([MappingProxyType(row)])
+        payload = json.loads(out['json'])
+        self.assertEqual(payload['rows'], [{
+            'id': 'FIND-001', 'title': 'A',
+            'extra': {'items': [1, 2]},
+        }])
+
+
+class ReportSummaryTests(unittest.TestCase):
+    def test_empty_rows_have_zero_counts(self):
+        payload = json.loads(render([])['json'])
+        self.assertEqual(payload['rows'], [])
+        self.assertEqual(payload['summary'], {
+            'total_records': 0,
+            'unique_primaries': 0,
+            'duplicates': 0,
+            'incomplete': 0,
+            'verdict_distribution': {
+                'CONFIRMED': 0,
+                'LIKELY_TRUE': 0,
+                'INCONCLUSIVE': 0,
+                'LIKELY_FALSE': 0,
+                'FALSE_POSITIVE': 0,
+            },
+            'confirmation_types': {
+                'STATIC_ONLY': 0,
+                'DYNAMIC_ONLY': 0,
+                'BOTH': 0,
+                'NONE': 0,
+            },
+        })
+
+    def test_all_five_verdict_categories_are_counted(self):
+        verdicts = ['CONFIRMED', 'LIKELY_TRUE', 'INCONCLUSIVE',
+                    'LIKELY_FALSE', 'FALSE_POSITIVE']
+        rows = [
+            {'id': f'FIND-{index:03d}', 'title': verdict,
+             'final_verdict': verdict}
+            for index, verdict in enumerate(verdicts, 1)
+        ]
+        summary = json.loads(render(rows)['json'])['summary']
+        self.assertEqual(set(summary['verdict_distribution']), set(verdicts))
+        self.assertEqual(summary['verdict_distribution'],
+                         {verdict: 1 for verdict in verdicts})
+        self.assertEqual(summary['incomplete'], 0)
+
+    def test_missing_and_invalid_verdicts_are_incomplete_only(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'missing'},
+            {'id': 'FIND-002', 'title': 'none', 'final_verdict': None},
+            {'id': 'FIND-003', 'title': 'empty', 'final_verdict': ''},
+            {'id': 'FIND-004', 'title': 'review', 'final_verdict': 'REVIEW'},
+            {'id': 'FIND-005', 'title': 'lowercase',
+             'final_verdict': 'confirmed'},
+            {'id': 'FIND-006', 'title': 'number', 'final_verdict': 7},
+            {'id': 'FIND-007', 'title': 'list',
+             'final_verdict': ['CONFIRMED']},
+        ]
+        summary = json.loads(render(rows)['json'])['summary']
+        self.assertEqual(summary['total_records'], 7)
+        self.assertEqual(summary['unique_primaries'], 7)
+        self.assertEqual(summary['duplicates'], 0)
+        self.assertEqual(summary['incomplete'], 7)
+        self.assertEqual(sum(summary['verdict_distribution'].values()), 0)
+
+    def test_duplicates_are_ignored_for_verdicts_and_incompleteness(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'primary, no verdict'},
+            {'id': 'FIND-002', 'title': 'duplicate, confirmed',
+             'duplicate_of': 'FIND-001', 'final_verdict': 'CONFIRMED'},
+            {'id': 'FIND-003', 'title': 'duplicate, no verdict',
+             'duplicate_of': 'FIND-001'},
+            {'id': 'FIND-004', 'title': 'primary, likely true',
+             'final_verdict': 'LIKELY_TRUE'},
+        ]
+        summary = json.loads(render(rows)['json'])['summary']
+        self.assertEqual(summary['total_records'], 4)
+        self.assertEqual(summary['unique_primaries'], 2)
+        self.assertEqual(summary['duplicates'], 2)
+        self.assertEqual(summary['incomplete'], 1)
+        self.assertEqual(summary['verdict_distribution']['CONFIRMED'], 0)
+        self.assertEqual(summary['verdict_distribution']['LIKELY_TRUE'], 1)
+        self.assertEqual(
+            sum(summary['verdict_distribution'].values())
+            + summary['incomplete'],
+            summary['unique_primaries'],
+        )
+
+    def test_confirmation_types_are_counted_separately(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'a',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH'},
+            {'id': 'FIND-002', 'title': 'duplicate',
+             'duplicate_of': 'FIND-001',
+             'final_verdict': 'CONFIRMED',
+             'confirmation_type': 'STATIC_ONLY'},
+            {'id': 'FIND-003', 'title': 'b',
+             'final_verdict': 'REVIEW',
+             'confirmation_type': 'STATIC_ONLY'},
+            {'id': 'FIND-004', 'title': 'c',
+             'final_verdict': 'LIKELY_TRUE',
+             'confirmation_type': 'NONE'},
+            {'id': 'FIND-005', 'title': 'd',
+             'final_verdict': 'INCONCLUSIVE',
+             'confirmation_type': 'UNKNOWN'},
+        ]
+        summary = json.loads(render(rows)['json'])['summary']
+        self.assertEqual(summary['confirmation_types'], {
+            'STATIC_ONLY': 1,
+            'DYNAMIC_ONLY': 0,
+            'BOTH': 1,
+            'NONE': 1,
+        })
+        self.assertEqual(summary['verdict_distribution']['CONFIRMED'], 1)
+        self.assertEqual(summary['incomplete'], 1)
+
+    def test_static_and_dynamic_verdicts_never_imply_a_final_verdict(self):
+        rows = [{
+            'id': 'FIND-001', 'title': 'A',
+            'static_verdict': 'CONFIRMED',
+            'dynamic_verdict': 'REPRODUCED',
+            'confidence': 'HIGH',
+        }]
+        payload = json.loads(render(rows)['json'])
+        self.assertEqual(payload['rows'], rows)
+        self.assertEqual(payload['summary']['incomplete'], 1)
+        self.assertEqual(
+            sum(payload['summary']['verdict_distribution'].values()), 0)
+
+    def test_json_is_deterministic_utf8_and_input_is_not_mutated(self):
+        rows = [
+            {'id': 'FIND-001', 'title': '中文 & "quotes"',
+             'final_verdict': 'CONFIRMED', 'meta': {'z': 1, 'a': 2}},
+            {'id': 'FIND-002', 'title': '中文 copy',
+             'duplicate_of': 'FIND-001', 'final_verdict': 'CONFIRMED'},
+        ]
+        before = deepcopy(rows)
+        first = render(rows)
+        second = render(rows)
+        self.assertEqual(first, second)
+        self.assertEqual(rows, before)
+        self.assertIn('中文', first['json'])
+        self.assertNotIn('\\u4e2d', first['json'])
+        reordered = [
+            {key: row[key] for key in reversed(list(row))}
+            for row in rows
+        ]
+        reordered[0]['meta'] = {'a': 2, 'z': 1}
+        self.assertEqual(render(reordered), first)
+
+
+class ReportTaskIntegrationTests(unittest.TestCase):
+    def test_three_claims_from_registration_through_verdicts_render_consistently(self):
+        records = register([
+            ('sec-1', 'claim A'),
+            ('sec-2', 'claim A'),
+            ('sec-3', 'claim B'),
+        ])
+        completed_assessment = assess('COMPLETED', True, True)
+        completed_verdict, completed_basis = decide(
+            'CONFIRMED', completed_assessment['verdict'],
+            evidence_conflict=completed_assessment['evidence_conflict'])
+        review_assessment = assess('COMPLETED', True, True)
+        review = resolve_assessment('LIKELY_FALSE', review_assessment)
+        self.assertEqual(completed_verdict, 'CONFIRMED')
+        self.assertEqual(completed_basis, 'BOTH')
+        self.assertEqual(review['verdict'], 'REVIEW')
+        rows = [
+            {**records[0], 'title': records[0]['original_text'],
+             'final_verdict': completed_verdict,
+             'confirmation_type': completed_basis,
+             'static_verdict': 'CONFIRMED',
+             'dynamic_verdict': completed_assessment['verdict']},
+            {**records[1], 'title': records[1]['original_text']},
+            {**records[2], 'title': records[2]['original_text'],
+             'final_verdict': review['verdict'],
+             'confirmation_type': review['basis'],
+             'static_verdict': 'LIKELY_FALSE',
+             'dynamic_verdict': review_assessment['verdict']},
+        ]
+        out = render(rows)
+        payload = json.loads(out['json'])
+        self.assertEqual([row['id'] for row in payload['rows']],
+                         ['FIND-001', 'FIND-002', 'FIND-003'])
+        self.assertEqual(payload['rows'][1]['duplicate_of'], 'FIND-001')
+        self.assertEqual(payload['summary'], {
+            'total_records': 3,
+            'unique_primaries': 2,
+            'duplicates': 1,
+            'incomplete': 1,
+            'verdict_distribution': {
+                'CONFIRMED': 1,
+                'LIKELY_TRUE': 0,
+                'INCONCLUSIVE': 0,
+                'LIKELY_FALSE': 0,
+                'FALSE_POSITIVE': 0,
+            },
+            'confirmation_types': {
+                'STATIC_ONLY': 0,
+                'DYNAMIC_ONLY': 0,
+                'BOTH': 1,
+                'NONE': 1,
+            },
+        })
+        markdown = out['md']
+        for line in ('- Total records: 3',
+                     '- Unique primaries: 2',
+                     '- Duplicates: 1',
+                     '- Incomplete: 1',
+                     '- CONFIRMED: 1',
+                     '- BOTH: 1',
+                     '- NONE: 1'):
+            self.assertIn(line, markdown)
+        document = out['html']
+        for label, value in (('Total records', 3),
+                             ('Unique primaries', 2),
+                             ('Duplicates', 1),
+                             ('Incomplete', 1)):
+            self.assertIn(
+                f'<th scope="row">{label}</th><td>{value}</td>', document)
+        self.assertEqual(embedded_payload(document), payload)
+        self.assertLess(markdown.index('ID: FIND-001'),
+                        markdown.index('ID: FIND-002'))
+        self.assertLess(markdown.index('ID: FIND-002'),
+                        markdown.index('ID: FIND-003'))
+
+
+class ReportRenderingTests(unittest.TestCase):
+    def test_html_is_one_safe_document_with_embedded_payload(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'Primary',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH'},
+            {'id': 'FIND-002', 'title': 'Duplicate of primary',
+             'duplicate_of': 'FIND-001'},
+        ]
+        out = render(rows)
+        document = out['html']
+        self.assertTrue(document.startswith('<!doctype html>'))
+        for marker in ('<html lang="en">', '<head>', '<meta charset="utf-8">',
+                       '<body>', '<main>', '<h1>Evidence summary</h1>'):
+            self.assertIn(marker, document)
+        self.assertEqual(document.count('<html'), 1)
+        self.assertEqual(document.count('<script'), 1)
+        self.assertEqual(document.count('</script>'), 1)
+        self.assertEqual(document.count('data-rows'), 1)
+        for forbidden in ('<link', '<img', '<iframe', '<object', '<embed',
+                          '@import', 'url(', 'http://', 'https://'):
+            self.assertNotIn(forbidden, document)
+        self.assertIn('<th scope="row">Total records</th><td>2</td>',
+                      document)
+        self.assertIn('<th scope="row">Unique primaries</th><td>1</td>',
+                      document)
+        self.assertIn('<th scope="row">Duplicates</th><td>1</td>', document)
+        self.assertIn('<th scope="row">Incomplete</th><td>0</td>', document)
+        for heading in ('Final verdict distribution', 'Confirmation types',
+                        'Records'):
+            self.assertIn(heading, document)
+        self.assertIn('<td>FIND-001</td>', document)
+        self.assertIn('<td>FIND-002</td>', document)
+        self.assertLess(document.index('<td>FIND-001</td>'),
+                        document.index('<td>FIND-002</td>'))
+        self.assertEqual(embedded_payload(document),
+                         json.loads(out['json']))
+
+    def test_html_escapes_hostile_data_and_survives_script_breakout(self):
+        title = ('</script><script>alert("x")</script> & '
+                 '<img src=x onerror=alert(1)> "quoted" \'single\' 中文')
+        rows = [{
+            'id': 'FIND-001', 'title': title,
+            'final_verdict': '<svg onload=alert(1)>',
+            'confirmation_type': 'BOTH',
+            'extra': {'note': '</script><!-- & <b>'},
+        }]
+        out = render(rows)
+        document = out['html']
+        self.assertNotIn('<script>', document)
+        self.assertNotIn('</script><script>', document)
+        self.assertNotIn('<img', document)
+        self.assertNotIn('<svg', document)
+        self.assertNotIn('<b>', document)
+        self.assertEqual(document.count('<script'), 1)
+        self.assertEqual(document.count('</script>'), 1)
+        self.assertIn('&lt;script&gt;', document)
+        self.assertIn('&lt;/script&gt;', document)
+        self.assertIn('&lt;img src=x onerror=alert(1)&gt;', document)
+        self.assertIn('&amp;', document)
+        self.assertIn('&quot;quoted&quot;', document)
+        self.assertIn('&#x27;single&#x27;', document)
+        self.assertIn('中文', document)
+        start = document.index(SCRIPT_START) + len(SCRIPT_START)
+        end = document.index('</script>', start)
+        embedded = document[start:end]
+        self.assertNotIn('<', embedded)
+        self.assertNotIn('>', embedded)
+        self.assertNotIn('&', embedded)
+        self.assertEqual(json.loads(embedded), json.loads(out['json']))
+
+    def test_markdown_escapes_html_and_neutralizes_markdown_syntax(self):
+        title = ('![pixel](https://evil.invalid/p.png) '
+                 '[link](javascript:alert(1)) *bold* `code` | pipe\n'
+                 '# forged heading\n- forged item & '
+                 '<script>alert(1)</script> "q" \'s\' 中文')
+        rows = [{
+            'id': 'FIND-001', 'title': title,
+            'final_verdict': '<img src=x onerror=alert(1)>',
+        }]
+        markdown = render(rows)['md']
+        self.assertNotIn('<script>', markdown)
+        self.assertNotIn('</script>', markdown)
+        self.assertNotIn('<img', markdown)
+        self.assertEqual(markdown.count('<'), 0)
+        self.assertNotIn('![pixel](', markdown)
+        self.assertNotIn('[link](', markdown)
+        self.assertNotIn('*bold*', markdown)
+        self.assertNotIn('`code`', markdown)
+        for line in markdown.splitlines():
+            self.assertFalse(line.startswith('# forged'))
+            self.assertFalse(line.startswith('- forged'))
+        self.assertIn('&lt;script&gt;', markdown)
+        self.assertIn('&lt;/script&gt;', markdown)
+        self.assertIn('&lt;img src=x onerror=alert(1)&gt;', markdown)
+        self.assertIn('&amp;', markdown)
+        self.assertIn('&quot;q&quot;', markdown)
+        self.assertIn('&#x27;s&#x27;', markdown)
+        self.assertIn('中文', markdown)
+
+    def test_markdown_and_html_show_summary_and_per_row_duplicate_view(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'Primary',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH'},
+            {'id': 'FIND-002', 'title': 'Duplicate',
+             'duplicate_of': 'FIND-001'},
+        ]
+        out = render(rows)
+        markdown = out['md']
+        for line in ('- Total records: 2',
+                     '- Unique primaries: 1',
+                     '- Duplicates: 1',
+                     '- Incomplete: 0',
+                     '- CONFIRMED: 1',
+                     '- LIKELY_TRUE: 0',
+                     '- INCONCLUSIVE: 0',
+                     '- LIKELY_FALSE: 0',
+                     '- FALSE_POSITIVE: 0',
+                     '- STATIC_ONLY: 0',
+                     '- DYNAMIC_ONLY: 0',
+                     '- BOTH: 1',
+                     '- NONE: 0'):
+            self.assertIn(line, markdown)
+        self.assertLess(markdown.index('ID: FIND-001'),
+                        markdown.index('ID: FIND-002'))
+        self.assertIn('Duplicate of: none', markdown)
+        self.assertIn('Duplicate of: FIND-001', markdown)
+        self.assertIn('State: complete primary', markdown)
+        self.assertIn('State: duplicate', markdown)
+        document = out['html']
+        self.assertLess(document.index('<td>FIND-001</td>'),
+                        document.index('<td>FIND-002</td>'))
+        self.assertIn('<td>duplicate</td>', document)
+        self.assertIn('<td>complete primary</td>', document)
+        self.assertIn('<td>none</td>', document)
+        self.assertIn('<td>FIND-001</td>', document)
+
+    def test_empty_records_are_labeled_in_markdown_and_html(self):
+        out = render([])
+        self.assertIn('No records.', out['md'])
+        self.assertIn('No records.', out['html'])
+        self.assertEqual(embedded_payload(out['html']),
+                         json.loads(out['json']))
+
+
+class ReportLogRedactionTests(unittest.TestCase):
+    def test_raw_log_fields_are_redacted_and_references_are_kept(self):
+        rows = [{
+            'id': 'FIND-001', 'title': 'A',
+            'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH',
+            'log': 'TOP-SECRET-TOKEN',
+            'logs': ['TOP-SECRET-TOKEN'],
+            'stdout': 'TOP-SECRET-TOKEN',
+            'nested': {'stderr': 'TOP-SECRET-TOKEN', 'note': 'safe'},
+            'log_ref': 'logs/run-1.txt#L2',
+            'log_refs': ['logs/run-1.txt#L3', 'logs/run-2.txt#L1'],
+            'source_ref': '/runs/0/results/0',
+        }]
+        before = deepcopy(rows)
+        out = render(rows)
+        self.assertEqual(rows, before)
+        for output in out.values():
+            self.assertNotIn('TOP-SECRET-TOKEN', output)
+        row = json.loads(out['json'])['rows'][0]
+        self.assertNotIn('TOP-SECRET-TOKEN', json.dumps(row))
+        self.assertEqual(row['log_ref'], 'logs/run-1.txt#L2')
+        self.assertEqual(row['log_refs'],
+                         ['logs/run-1.txt#L3', 'logs/run-2.txt#L1'])
+        self.assertEqual(row['source_ref'], '/runs/0/results/0')
+        self.assertEqual(row['nested']['note'], 'safe')
+        self.assertEqual(json.loads(out['json'])['summary']
+                         ['verdict_distribution']['CONFIRMED'], 1)
+
+    def test_log_references_are_displayed_in_markdown_and_html(self):
+        rows = [{
+            'id': 'FIND-001', 'title': 'A',
+            'log_ref': 'logs/run-1.txt#L2',
+            'source_ref': 'sec-1',
+        }]
+        out = render(rows)
+        for name in ('md', 'html'):
+            self.assertIn('logs/run-1.txt#L2', out[name])
+            self.assertIn('sec-1', out[name])

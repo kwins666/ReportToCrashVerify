@@ -117,7 +117,8 @@ button:hover { background: var(--track); }
 <section aria-labelledby="summary-heading">
 <h2 id="summary-heading">Summary</h2>
 {{SUMMARY_HTML}}
-<h3 id="chart-heading">Verdict and record distribution</h3>
+<h3 id="chart-heading">Verdicts for unique primaries and separate record counts</h3>
+<p id="chart-scope" class="muted">Verdict bars count <strong>unique primaries (all records; unaffected by filters)</strong>. <strong>Incomplete</strong> is a separate bucket for unique primaries whose final verdict is missing or not one of the five exact categories. <strong>Duplicates</strong> is a separate record count (rows with <code>duplicate_of</code>); duplicate verdicts are never added to the verdict bars. Filters and sorting apply only to the table and never recalculate this chart.</p>
 {{CHART_HTML}}
 </section>
 <section aria-labelledby="filters-heading">
@@ -136,7 +137,7 @@ button:hover { background: var(--track); }
 </select>
 </div>
 <div class="field">
-<label for="filter-confirmation">Confirmation type or basis</label>
+<label for="filter-confirmation">Confirmation type</label>
 <select id="filter-confirmation">
 <option value="">All confirmation types</option>
 <option value="STATIC_ONLY">STATIC_ONLY</option>
@@ -194,7 +195,7 @@ button:hover { background: var(--track); }
 <h2 id="records-heading">Records</h2>
 <div class="table-wrap">
 <table id="records-table">
-<caption>Findings from the complete validated report, in report order.</caption>
+<caption>Findings from the complete validated report. Default sort: ID ascending; filters and sort change only the table rows.</caption>
 <thead>
 <tr>
 <th scope="col">ID</th>
@@ -341,7 +342,7 @@ button:hover { background: var(--track); }
   }
 
   function confirmationKey(row) {
-    var value = pick(row, ['confirmation_type', 'basis']);
+    var value = row.confirmation_type;
     return typeof value === 'string' && CONFIRMATIONS.indexOf(value) !== -1 ? value : OTHER;
   }
 
@@ -583,6 +584,7 @@ button:hover { background: var(--track); }
       if (row.duplicate_of !== undefined && row.duplicate_of !== null) {
         duplicateButton = element('button', 'link-button', textOf(row.duplicate_of));
         duplicateButton.type = 'button';
+        duplicateButton.setAttribute('aria-controls', 'detail-panel');
         duplicateButton.setAttribute('aria-label', 'Open primary finding ' + textOf(row.duplicate_of));
         (function (targetId, button) {
           button.addEventListener('click', function () { openDetail(targetId, button); });
@@ -593,7 +595,7 @@ button:hover { background: var(--track); }
       }
       tr.appendChild(duplicateCell);
       appendTextCell(tr, displayOrMissing(row.final_verdict));
-      appendTextCell(tr, displayOrMissing(pick(row, ['confirmation_type', 'basis'])));
+      appendTextCell(tr, displayOrMissing(row.confirmation_type));
       appendTextCell(tr, displayOrMissing(pick(row, ['confidence', 'final_confidence'])));
       appendTextCell(tr, categoryOf(row));
       appendTextCell(tr, displayOrMissing(staticVerdictOf(row)) + ' / ' + displayOrMissing(dynamicVerdictOf(row)));
@@ -642,7 +644,30 @@ button:hover { background: var(--track); }
     });
     visibleRows = entries.map(function (entry) { return entry.row; });
     renderTable(entries);
+    syncDetailAfterRender();
     updateStatus(entries.length, filters);
+  }
+
+  function detailsButtonFor(rowId) {
+    var buttons = tbody.querySelectorAll('button.details-button');
+    var i;
+    for (i = 0; i < buttons.length; i += 1) {
+      if (buttons[i].getAttribute('data-detail-id') === rowId) return buttons[i];
+    }
+    return null;
+  }
+
+  function syncDetailAfterRender() {
+    var trigger;
+    if (activeDetailId === null) return;
+    trigger = detailsButtonFor(activeDetailId);
+    if (!trigger) {
+      closeDetail(false);
+      return;
+    }
+    if (detailTrigger && detailTrigger !== trigger) detailTrigger.setAttribute('aria-expanded', 'false');
+    detailTrigger = trigger;
+    detailTrigger.setAttribute('aria-expanded', 'true');
   }
 
   function addTextList(panel, title, items) {
@@ -651,7 +676,7 @@ button:hover { background: var(--track); }
     var item;
     section.appendChild(element('h4', null, title));
     if (!items.length) {
-      section.appendChild(element('p', 'muted', 'none recorded'));
+      section.appendChild(element('p', 'muted', 'none'));
     } else {
       var list = element('ul');
       for (i = 0; i < items.length; i += 1) {
@@ -684,6 +709,7 @@ button:hover { background: var(--track); }
     if (!row || !panel) return;
     if (detailTrigger) detailTrigger.setAttribute('aria-expanded', 'false');
     detailTrigger = trigger || null;
+    activeDetailId = String(rowId);
     if (detailTrigger) detailTrigger.setAttribute('aria-expanded', 'true');
     clear(panel);
     if (placeholder) placeholder.hidden = true;
@@ -696,6 +722,7 @@ button:hover { background: var(--track); }
       header.appendChild(element('span', 'badge', 'Duplicate'));
       var openPrimary = element('button', 'link-button', 'Open primary: ' + displayText(row.duplicate_of));
       openPrimary.type = 'button';
+      openPrimary.setAttribute('aria-controls', 'detail-panel');
       openPrimary.setAttribute('aria-label', 'Open primary finding ' + displayText(row.duplicate_of));
       (function (targetId, button) {
         button.addEventListener('click', function () { openDetail(targetId, button); });
@@ -719,7 +746,7 @@ button:hover { background: var(--track); }
       meta.appendChild(element('dd', null, value));
     }
     addMeta('Final verdict', displayOrMissing(row.final_verdict));
-    addMeta('Confirmation type', displayOrMissing(pick(row, ['confirmation_type'])));
+    addMeta('Confirmation type', displayOrMissing(row.confirmation_type));
     addMeta('Basis', displayOrMissing(pick(row, ['basis'])));
     addMeta('Confidence', displayOrMissing(pick(row, ['confidence', 'final_confidence'])));
     addMeta('Category', categoryOf(row));
@@ -731,7 +758,7 @@ button:hover { background: var(--track); }
     var locationSection = element('section', 'detail-section');
     locationSection.appendChild(element('h4', null, 'File, function and lines'));
     if (!locations.length) {
-      locationSection.appendChild(element('p', 'muted', 'not recorded'));
+      locationSection.appendChild(element('p', 'muted', 'none'));
     } else {
       var locationList = element('ul');
       var locationIndex;
@@ -745,7 +772,7 @@ button:hover { background: var(--track); }
     var descriptionSection = element('section', 'detail-section');
     descriptionSection.appendChild(element('h4', null, 'Description'));
     var description = pick(row, ['description']);
-    descriptionSection.appendChild(element('p', 'description', description === undefined ? 'not recorded' : textOf(description)));
+    descriptionSection.appendChild(element('p', 'description', description === undefined ? 'missing' : textOf(description)));
     panel.appendChild(descriptionSection);
 
     addTextList(panel, 'Supporting evidence', collectFields(row, ['supporting_evidence', 'supporting', 'supportingEvidence']));
@@ -769,11 +796,10 @@ button:hover { background: var(--track); }
     if (!panel) return;
     clear(panel);
     if (placeholder) placeholder.hidden = false;
-    if (detailTrigger) {
-      detailTrigger.setAttribute('aria-expanded', 'false');
-      if (restoreFocus) detailTrigger.focus();
-    }
+    if (detailTrigger) detailTrigger.setAttribute('aria-expanded', 'false');
+    if (restoreFocus && detailTrigger && detailTrigger.isConnected) detailTrigger.focus();
     detailTrigger = null;
+    activeDetailId = null;
   }
 
   function resetFilters() {
@@ -827,7 +853,7 @@ button:hover { background: var(--track); }
       filters: {
         search: filters.search,
         final_verdict: filters.verdict || null,
-        confirmation_type_or_basis: filters.confirmation || null,
+        confirmation_type: filters.confirmation || null,
         confidence: filters.confidence || null,
         category: filters.category || null
       },
@@ -860,6 +886,7 @@ button:hover { background: var(--track); }
   var rowsById = Object.create(null);
   var visibleRows = allRows.slice();
   var detailTrigger = null;
+  var activeDetailId = null;
   var tbody = document.getElementById('records-body');
   var i;
   for (i = 0; i < allRows.length; i += 1) {

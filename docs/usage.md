@@ -425,13 +425,21 @@ export are operations on that already-validated payload:
 - In the HTML, the inline script reads the complete embedded `rows` and applies
   all controls locally. It never asks a server or calls the Python renderer.
 
-The offline HTML starts with a visible summary table and five verdict bars plus
-incomplete/duplicate bars. It reads from `templates/summary.html`; its CSS and
-JavaScript are inline, and it loads no external resources or network endpoints.
-Open the exported `summary.html` directly from disk. Features:
+The offline HTML starts with a visible summary table and a chart computed once
+from the complete embedded rows. The five verdict bars count **unique
+primaries (all records; unaffected by filters)**. `Incomplete` is a separate
+unique-primary bucket for a missing or non-category final verdict, and
+`Duplicates` is a separate record count for rows with `duplicate_of`;
+duplicate verdicts never enter the verdict bars. Filtering and sorting apply
+only to the table and never recalculate the summary or chart. The file reads
+from `templates/summary.html`; its CSS and JavaScript are inline, and it loads
+no external resources or network endpoints. Open the exported `summary.html`
+directly from disk. The table caption states its default sort, ID ascending;
+filters and sorting change only the table rows. Features:
 
-- **Filters** — final verdict (exact five or incomplete/other), confirmation
-  type/basis, confidence, and vulnerability category.
+- **Filters** — final verdict (exact five or incomplete/other), top-level
+  `confirmation_type` only (missing/other includes absent, null, empty and
+  unrecognized values), confidence, and vulnerability category.
 - **Search** — case-insensitive substring over ID, title, description, and the
   path/function of `locations` (plus top-level `file`/`path`/`function`).
 - **Sort** — stable ID/title/verdict/confidence sorting with ascending or
@@ -439,10 +447,13 @@ Open the exported `summary.html` directly from disk. Features:
   and final-verdict use case-insensitive text order; confidence uses
   LOW < MEDIUM < HIGH, with missing/other at the low end.
 - **Detail panel** — per row, open static versus dynamic verdicts side by side,
-  confirmation/basis/confidence, locations (file, function and lines),
-  description, supporting and counter evidence, unknowns and limitations,
-  evidence/log references, the safe pretty JSON of the row, and a duplicate
-  badge/link to the primary detail.
+  confirmation type, a separate `basis` field, confidence, locations (file,
+  function and lines), description, supporting and counter evidence, unknowns
+  and limitations, evidence/log references, the safe pretty JSON of the row,
+  and a duplicate badge/link to the primary detail. The open detail is tracked
+  by finding id: a filter or sort that keeps the row visible rebinds the
+  `aria-expanded` state to its new Details button; if the active row is
+  filtered out, the panel closes without focusing the detached old trigger.
 - **Reset** — clears filters, sort, export status and the detail panel.
 - **Export filtered JSON** — downloads a local file (normally
   `filtered-review.json`). Its `rows` are the selected complete row objects; its
@@ -459,8 +470,12 @@ Category derivation precedence is shared by the browser and Python summaries:
 `category`, `type`, `vulnerability_type`, `vulnerabilityType`, string
 `classification`, `classification.type`, `classification.category`,
 `classification.cwe` (joined), a top-level `cwe`, else `Uncategorized`.
-Confirmation type/basis uses `confirmation_type` then `basis`; confidence uses
-`confidence` then `final_confidence`. Empty results show explicit empty/no-match
+Confirmation-type counts and the browser filter use **only** the top-level
+`confirmation_type`; `basis` is never a fallback for the count, filter or
+detail label (it remains a separate detail field). Confidence uses
+`confidence` then `final_confidence`. Missing, null and empty field values
+display as the literal text `missing` in both the Python Markdown/HTML output
+and the browser table/detail views. Empty results show explicit empty/no-match
 messages. All untrusted strings are written with DOM text nodes
 (`textContent`/`createElement`); the embedded canonical JSON uses one
 escape-safe `<script type="application/json" data-rows>` block from the one
@@ -469,22 +484,26 @@ constructor, `innerHTML`, or network API.
 
 `report.render` emits JSON (`ensure_ascii=False`, sorted keys, two-space
 indent, final newline), escaped Markdown, and the HTML from the same payload.
-Markdown escapes HTML, Markdown punctuation and bare autolink candidates
-(`http://`, `https://`, `www.`, email patterns) in renderer-created code spans.
-HTML is a single self-contained file; no external CDN, fonts, images or
-network calls are loaded.
+Markdown escapes HTML, Markdown punctuation, line-leading block markers
+(headings, blockquotes, list markers, thematic breaks and indented-code
+prefixes) and bare autolink candidates (`http://`, `https://`, `www.`, email
+patterns) in renderer-created code spans; newlines become character
+references so dynamic text stays inline. HTML is a single self-contained
+file; no external CDN, fonts, images or network calls are loaded.
 
 ### Manual browser acceptance status
 
 Automated tests check the embedded data, escaping, offline resource markers,
-control hooks and the static JavaScript; where Node is available the inline
-script can be syntax-checked with `node --check`. A **manual browser run is not
-recorded in this revision**. Before claiming UI acceptance, perform the separate
-offline acceptance: open the file with networking disabled, compare bars and
-list counts, exercise combined filters, search, sort, detail comparison, reset,
-and the subset export, and confirm hostile `<img onerror=...>`, `</script>`,
-quotes and Unicode strings display as text. Treat this UI as statically verified
-only until that manual run is recorded.
+control hooks and static assertions about the JavaScript; the automated suite
+does not require Node. The inline script was manually syntax-checked with
+`node --check` during development, not by the test suite. A **manual browser
+run is not recorded in this revision**. Before claiming UI acceptance, perform
+the separate offline acceptance: open the file with networking disabled,
+compare bars and list counts, exercise combined filters, search, sort, detail
+comparison (including detail focus after filtering/sorting), reset, and the
+subset export, and confirm hostile `<img onerror=...>`, `</script>`, quotes and
+Unicode strings display as text. Treat this UI as statically verified only
+until that manual run is recorded.
 
 ## 8. Artifacts and a minimal workflow
 

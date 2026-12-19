@@ -106,23 +106,31 @@ newline) with exactly two top-level keys:
     in any category.  The invariants are
     ``total_records == unique_primaries + duplicates`` and
     ``unique_primaries == sum(verdict_distribution.values()) + incomplete``.
-    ``confirmation_types`` separately counts the exact supplied
+    ``confirmation_types`` separately counts the exact supplied top-level
     ``confirmation_type`` strings over unique primaries; missing or
     unrecognized values are ignored there and do not affect completeness.
+    ``basis`` is never used as a fallback or counted: it remains a separate
+    detail-view field only.  Missing, null and empty field values are
+    displayed as the literal text ``missing`` by the Python and browser
+    renderers alike.
 
 Markdown output
 ---------------
 ``md`` is a readable summary and per-row view (id, title, state, duplicate
 reference, final verdict, confirmation type and evidence references).  Plain
 dynamic text is HTML-escaped and inline markdown punctuation is
-backslash-escaped; newlines become character references.  Bare GFM autolink
+backslash-escaped; newlines become character references.  Line-leading
+block markers (ATX headings, blockquotes, bullet/ordered list markers,
+thematic breaks and indented-code prefixes) are escaped or entity-encoded,
+so hostile text cannot become a Markdown block; multiline text stays inline
+because newlines are character references.  Bare GFM autolink
 candidates (``http://``, ``https://``, ``www.`` and email patterns) are
 wrapped in renderer-created code spans using a dynamically sized backtick
 fence, so GFM cannot turn row data into links.  Text inside those code spans
 is literal and compliant Markdown renderers HTML-escape code span content.
 Apart from those autolink-neutralizing code spans, hostile report text cannot
-become raw HTML, links, images, emphasis or code spans.  The output contains
-no raw HTML and no remote resources.
+become raw HTML, links, images, emphasis, code spans or Markdown blocks.
+The output contains no raw HTML and no remote resources.
 
 HTML output
 -----------
@@ -360,7 +368,14 @@ def _display(value):
 def _field_text(row, key):
     if key not in row:
         return 'missing'
-    return _display(row[key])
+    return _missing_text(row[key])
+
+
+def _missing_text(value):
+    """Plain display text shared with the browser's displayOrMissing()."""
+    if value is None or value == '':
+        return 'missing'
+    return _display(value)
 
 
 def _row_state(row):
@@ -503,7 +518,9 @@ def _confidence(row):
 
 
 def _confirmation(row):
-    return _first_value(row, ('confirmation_type', 'basis'))
+    # ``basis`` is a separate detail field, never a fallback for the
+    # top-level confirmation_type used by summary counts and UI filters.
+    return row.get('confirmation_type')
 
 
 def _line_range(value):
@@ -646,11 +663,15 @@ def _stat_tables_markdown(summary):
 def _chart_html(summary):
     rows = [(name, summary['verdict_distribution'][name], 'verdict')
             for name in VERDICTS]
-    rows.append(('Incomplete (unique primaries)', summary['incomplete'],
+    rows.append(('Incomplete (unique primaries only)', summary['incomplete'],
                  'incomplete'))
-    rows.append(('Duplicates (records)', summary['duplicates'], 'duplicates'))
+    rows.append(('Duplicates (records only)', summary['duplicates'],
+                 'duplicates'))
     maximum = max([count for _, count, _ in rows] + [1])
-    label = ', '.join(f'{name}: {count}' for name, count, _ in rows)
+    label = ('Verdict bars: unique primaries (all records; unaffected by '
+             'filters). Incomplete is a separate unique-primary bucket; '
+             'duplicates are a separate record count. '
+             + ', '.join(f'{name}: {count}' for name, count, _ in rows))
     parts = ['<div class="chart" role="group" aria-label="'
              + _escaped(label) + '">', '<ul class="chart-list">']
     for name, count, kind in rows:
@@ -703,12 +724,6 @@ def _html_record_rows(rows):
         duplicate_of = row.get('duplicate_of')
         duplicate_text = ('none' if duplicate_of is None
                           else _display(duplicate_of))
-        static_text = _static_verdict(row)
-        dynamic_text = _dynamic_verdict(row)
-        if static_text is None:
-            static_text = 'missing'
-        if dynamic_text is None:
-            dynamic_text = 'missing'
         cells = [
             row['id'],
             row['title'],
@@ -716,9 +731,10 @@ def _html_record_rows(rows):
             duplicate_text,
             _field_text(row, 'final_verdict'),
             _field_text(row, 'confirmation_type'),
-            _field_text(row, 'confidence'),
+            _missing_text(_confidence(row)),
             _category(row),
-            _display(static_text) + ' / ' + _display(dynamic_text),
+            _missing_text(_static_verdict(row)) + ' / '
+            + _missing_text(_dynamic_verdict(row)),
             _html_references(row),
         ]
         button = (
@@ -749,11 +765,48 @@ def _empty_state_html(rows):
     return '<p id="empty-state">No records.</p>'
 
 
+_BLOCK_START_RE = re.compile(
+    r'^(?P<indent> {0,3})(?P<marker>'
+    r'#{1,6}(?=[ \t]|$)'
+    r'|[-+](?=[ \t]|$)'
+    r'|\d{1,9}[.)](?=[ \t]|$)'
+    r')', re.MULTILINE)
+
+_THEMATIC_BREAK_RE = re.compile(
+    r'^(?P<indent> {0,3})(?P<marker>-)(?=(?:[ \t]*-){2,}[ \t]*$)',
+    re.MULTILINE)
+
+_LEADING_WHITESPACE_RE = re.compile(r'^[ \t]+', re.MULTILINE)
+
+
+def _protect_markdown_blocks(text):
+    """Neutralize line-leading Markdown block constructs after escaping."""
+    def escape(match):
+        indent = match.group('indent')
+        marker = match.group('marker')
+        if marker[0].isdigit():
+            # An ordered-list marker is digits plus punctuation; escape the
+            # punctuation (a backslash before a digit is not a Markdown
+            # escape and would become visible text).
+            return indent + marker[:-1] + '\\' + marker[-1]
+        return indent + '\\' + marker
+
+    text = _BLOCK_START_RE.sub(escape, text)
+    text = _THEMATIC_BREAK_RE.sub(escape, text)
+
+    def protect_whitespace(match):
+        return ''.join('&#9;' if character == '\t' else '&#32;'
+                       for character in match.group(0))
+
+    return _LEADING_WHITESPACE_RE.sub(protect_whitespace, text)
+
+
 def _md_escape(text):
     text = text.replace('\\', '\\\\')
     for character in '`*_{}[]~$':
         text = text.replace(character, '\\' + character)
     text = html.escape(text, quote=True)
+    text = _protect_markdown_blocks(text)
     return (text.replace('\r\n', '&#10;')
                 .replace('\r', '&#13;')
                 .replace('\n', '&#10;'))
@@ -944,7 +997,9 @@ def _md_fenced_json(row):
 
 
 def _display_or_missing(value):
-    return 'not recorded' if value is None else _md_text(_display(value))
+    if value is None or value == '':
+        return 'missing'
+    return _md_text(_display(value))
 
 
 def render_finding(row):

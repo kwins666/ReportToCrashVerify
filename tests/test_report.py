@@ -1,4 +1,6 @@
+import html
 import json
+import re
 import sys
 import unittest
 from copy import deepcopy
@@ -19,6 +21,19 @@ def embedded_payload(document):
     start = document.index(SCRIPT_START) + len(SCRIPT_START)
     end = document.index('</script>', start)
     return json.loads(document[start:end])
+
+
+def html_record_cells(document, record_id):
+    start = document.index(f'<tr><td>{record_id}</td>')
+    row = document[start + len('<tr>'):].split('</tr>', 1)[0]
+    return [html.unescape(cell.split('</td>', 1)[0])
+            for cell in row.split('<td>')[1:]]
+
+
+def js_script(document):
+    start = document.index('<script id="report-app">')
+    start += len('<script id="report-app">')
+    return document[start:document.index('</script>', start)]
 
 
 class ReportContractTests(unittest.TestCase):
@@ -360,6 +375,94 @@ class ReportSummaryTests(unittest.TestCase):
         self.assertEqual(summary['verdict_distribution']['CONFIRMED'], 1)
         self.assertEqual(summary['incomplete'], 1)
 
+    def test_confirmation_counts_use_only_top_level_confirmation_type(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'null type, BOTH basis',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': None,
+             'basis': 'BOTH'},
+            {'id': 'FIND-002', 'title': 'absent type, BOTH basis',
+             'final_verdict': 'LIKELY_TRUE', 'basis': 'BOTH'},
+            {'id': 'FIND-003', 'title': 'top-level BOTH, NONE basis',
+             'final_verdict': 'INCONCLUSIVE',
+             'confirmation_type': 'BOTH', 'basis': 'NONE'},
+            {'id': 'FIND-004', 'title': 'mistyped type, BOTH basis',
+             'final_verdict': 'LIKELY_FALSE',
+             'confirmation_type': 7, 'basis': 'BOTH'},
+        ]
+        out = render(rows)
+        payload = json.loads(out['json'])
+        self.assertEqual(payload['summary']['confirmation_types'], {
+            'STATIC_ONLY': 0, 'DYNAMIC_ONLY': 0, 'BOTH': 1, 'NONE': 0,
+        })
+        self.assertEqual(payload['summary']['incomplete'], 0)
+        self.assertIn('| INCONCLUSIVE | BOTH |', out['md'])
+        self.assertIn('| CONFIRMED | missing |', out['md'])
+        self.assertEqual(
+            html_record_cells(out['html'], 'FIND-001')[5], 'missing')
+        self.assertEqual(
+            html_record_cells(out['html'], 'FIND-003')[5], 'BOTH')
+        script = js_script(out['html'])
+        self.assertIn('displayOrMissing(row.confirmation_type)', script)
+        self.assertNotIn("confirmation_type', 'basis'", script)
+        confirmation_key = re.search(
+            r'function confirmationKey\(row\) \{(.*?)\n  \}',
+            script, re.DOTALL).group(1)
+        self.assertIn('confirmation_type', confirmation_key)
+        self.assertNotIn('basis', confirmation_key)
+
+    def test_chart_matches_summary_scope_and_invariants(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'confirmed',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH'},
+            {'id': 'FIND-002', 'title': 'review is incomplete',
+             'final_verdict': 'REVIEW'},
+            {'id': 'FIND-003', 'title': 'missing verdict'},
+            {'id': 'FIND-004', 'title': 'duplicate with verdict',
+             'duplicate_of': 'FIND-001',
+             'final_verdict': 'FALSE_POSITIVE',
+             'confirmation_type': 'NONE'},
+            {'id': 'FIND-005', 'title': 'duplicate without verdict',
+             'duplicate_of': 'FIND-001'},
+        ]
+        out = render(rows)
+        summary = json.loads(out['json'])['summary']
+        self.assertEqual(summary['unique_primaries'], 3)
+        self.assertEqual(summary['duplicates'], 2)
+        self.assertEqual(summary['incomplete'], 2)
+        self.assertEqual(
+            sum(summary['verdict_distribution'].values())
+            + summary['incomplete'], summary['unique_primaries'])
+        self.assertEqual(
+            summary['unique_primaries'] + summary['duplicates'],
+            summary['total_records'])
+        chart = re.search(
+            r'<div class="chart".*?</div>', out['html'], re.DOTALL).group(0)
+        counts = {}
+        for label, count in re.findall(
+                r'<li class="chart-row"><span class="chart-label">(.*?)'
+                r'</span>.*?<span class="chart-count">(\d+)</span></li>',
+                chart, re.DOTALL):
+            counts[html.unescape(label)] = int(count)
+        self.assertEqual(
+            {label: count for label, count in counts.items()
+             if label in summary['verdict_distribution']},
+            summary['verdict_distribution'])
+        self.assertEqual(
+            counts[next(label for label in counts
+                        if label.startswith('Incomplete'))],
+            summary['incomplete'])
+        self.assertEqual(
+            counts[next(label for label in counts
+                        if label.startswith('Duplicates'))],
+            summary['duplicates'])
+        self.assertEqual(sum(counts.values()), summary['total_records'])
+        self.assertIn(
+            'unique primaries (all records; unaffected by filters)',
+            out['html'])
+        script = js_script(out['html'])
+        self.assertNotIn('chart-list', script)
+        self.assertNotIn('chart-count', script)
+
     def test_static_and_dynamic_verdicts_never_imply_a_final_verdict(self):
         rows = [{
             'id': 'FIND-001', 'title': 'A',
@@ -642,6 +745,38 @@ class ReportRenderingTests(unittest.TestCase):
         self.assertEqual(embedded_payload(out['html']),
                          json.loads(out['json']))
 
+    def test_missing_null_and_empty_fields_display_as_missing(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'absent'},
+            {'id': 'FIND-002', 'title': 'null', 'final_verdict': None,
+             'confirmation_type': None, 'confidence': None},
+            {'id': 'FIND-003', 'title': 'empty', 'final_verdict': '',
+             'confirmation_type': '', 'confidence': ''},
+        ]
+        out = render(rows)
+        for row_id in ('FIND-001', 'FIND-002', 'FIND-003'):
+            cells = html_record_cells(out['html'], row_id)
+            self.assertEqual(cells[4], 'missing')
+            self.assertEqual(cells[5], 'missing')
+            self.assertEqual(cells[6], 'missing')
+        for line in (
+                '| FIND-001 | absent | incomplete primary | missing '
+                '| missing | none |',
+                '| FIND-002 | null | incomplete primary | missing '
+                '| missing | none |',
+                '| FIND-003 | empty | incomplete primary | missing '
+                '| missing | none |'):
+            self.assertIn(line, out['md'])
+
+    def test_table_caption_states_default_id_ascending_sort(self):
+        document = render([
+            {'id': 'FIND-002', 'title': 'B'},
+            {'id': 'FIND-001', 'title': 'A'},
+        ])['html']
+        caption = document.split('<caption>', 1)[1].split('</caption>', 1)[0]
+        self.assertIn('Default sort: ID ascending', caption)
+        self.assertNotIn('report order', caption)
+
 
 class ReportLogRedactionTests(unittest.TestCase):
     def test_common_raw_log_aliases_are_redacted_at_any_depth(self):
@@ -868,6 +1003,58 @@ class ReportFindingMarkdownTests(unittest.TestCase):
                 'nested': {'bad': float('nan')},
             })
 
+    def test_finding_confirmation_uses_only_top_level_confirmation_type(self):
+        base = {'id': 'FIND-001', 'title': 'A'}
+        for row in ({**base, 'confirmation_type': None, 'basis': 'BOTH'},
+                    {**base, 'basis': 'BOTH'}):
+            with self.subTest(row=row):
+                markdown = report_module.render_finding(row)
+                self.assertIn('- Confirmation type: missing', markdown)
+                self.assertNotIn('- Confirmation type: BOTH', markdown)
+        markdown = report_module.render_finding({
+            **base, 'confirmation_type': 'BOTH', 'basis': 'NONE'})
+        self.assertIn('- Confirmation type: BOTH', markdown)
+
+    def test_finding_markdown_escapes_line_leading_block_markers(self):
+        markers = ['# PWNED head', '> quote', '- item', '+ item',
+                   '* item', '1. item', '1) item', '---',
+                   '   ### indented heading']
+        for marker in markers:
+            with self.subTest(marker=marker):
+                markdown = report_module.render_finding({
+                    'id': 'FIND-001', 'title': 'A',
+                    'description': marker,
+                })
+                block = markdown.split('## Description\n\n', 1)[1].split(
+                    '\n\n## Locations', 1)[0]
+                self.assertEqual(len(block.splitlines()), 1)
+                self.assertFalse(block.lstrip().startswith(
+                    ('#', '>', '-', '+', '*', '1.', '1)')))
+                self.assertEqual(
+                    html.unescape(block).replace('\\', ''), marker)
+
+    def test_finding_markdown_keeps_multiline_text_inline_and_escaped(self):
+        description = ('normal text\n# PWNED head\n> quote\n- item\n'
+                       '1. item\nlast')
+        markdown = report_module.render_finding({
+            'id': 'FIND-001', 'title': 'A', 'description': description,
+        })
+        block = markdown.split('## Description\n\n', 1)[1].split(
+            '\n\n## Locations', 1)[0]
+        self.assertEqual(block.count('\n'), 0)
+        self.assertEqual(
+            html.unescape(block).replace('\\', ''), description)
+        for escaped in ('normal text&#10;', '\\# PWNED head&#10;',
+                        '\\- item&#10;', '1\\. item&#10;'):
+            self.assertIn(escaped, block)
+
+    def test_finding_markdown_still_neutralizes_autolinks_after_block_escaping(self):
+        markdown = report_module.render_finding({
+            'id': 'FIND-001', 'title': 'A',
+            'description': '# https://example.invalid/a',
+        })
+        self.assertIn('\\# `https://example.invalid/a`', markdown)
+
 
 class ReportTemplateSourceTests(unittest.TestCase):
     def test_templates_are_static_offline_and_html_has_one_data_slot(self):
@@ -935,3 +1122,33 @@ class ReportInteractiveHtmlTests(unittest.TestCase):
         self.assertIn('for="search-input"', document)
         self.assertIn('<th scope="col">Details</th>', document)
         self.assertIn('aria-controls="detail-panel"', document)
+
+    def test_detail_panel_state_is_rebound_after_table_rerender(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'Primary',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH'},
+            {'id': 'FIND-002', 'title': 'Other',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'NONE'},
+        ]
+        script = js_script(render(rows)['html'])
+        for token in ('activeDetailId', 'activeDetailId = String(rowId);',
+                      'function syncDetailAfterRender()',
+                      'button.details-button', 'isConnected',
+                      'detailTrigger && detailTrigger.isConnected'):
+            with self.subTest(token=token):
+                self.assertIn(token, script)
+        apply_filters = re.search(
+            r'function applyFilters\(\) \{(.*?)\n  \}',
+            script, re.DOTALL).group(1)
+        self.assertIn('syncDetailAfterRender();', apply_filters)
+        sync = re.search(
+            r'function syncDetailAfterRender\(\) \{(.*?)\n  \}',
+            script, re.DOTALL).group(1)
+        self.assertIn('closeDetail(false);', sync)
+        self.assertIn("setAttribute('aria-expanded', 'true')", sync)
+        close = re.search(
+            r'function closeDetail\(restoreFocus\) \{(.*?)\n  \}',
+            script, re.DOTALL).group(1)
+        self.assertIn('detailTrigger && detailTrigger.isConnected', close)
+        self.assertIn(
+            "detailTrigger.setAttribute('aria-expanded', 'false')", close)

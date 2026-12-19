@@ -864,10 +864,6 @@ def observation_conflict(assessment):
     return assessment['evidence_conflict'] is True
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class ReviewExampleTests(unittest.TestCase):
     def test_example_rows_are_synthetic_public_and_render_from_one_payload(self):
         rows = json.loads(
@@ -918,3 +914,7 @@ class ReviewExampleTests(unittest.TestCase):
         self.assertNotIn('<script>', out['md'])
         self.assertEqual(out['html'].count('<script'), 2)
         self.assertEqual(out['html'].count('data-rows'), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -37,10 +37,11 @@ Implemented and unit/integration-tested in this repository:
 **Not run / not delivered in this revision:** a live build/test/fuzz executor,
 a sandbox controller, a general CLI, or a live external test-service adapter.
 Agent behavior scenarios in `tests/agent-behavior/scenarios.md` remain
-**NOT_RUN**. The offline HTML has automated static/data/safety checks and its
-inline script is syntax-checked with `node --check` when Node is available; a
-manual browser acceptance run has **not** been recorded here. Do not treat the
-UI as browser-verified.
+**NOT_RUN**. The offline HTML has automated static/data/safety checks. Its
+inline script was manually syntax-checked with `node --check` during
+development; the automated test suite does not require Node. A manual browser
+acceptance run has **not** been recorded here. Do not treat the UI as
+browser-verified.
 
 ## Architecture
 
@@ -76,8 +77,9 @@ python3 -m venv .venv
 ```
 
 The `.venv/` directory is local and ignored; recreate it in a fresh checkout.
-Do not add dependencies for the offline slice without approval.
-Node.js is optional and is only used for checking the inline JavaScript syntax.
+Do not add dependencies for the offline slice without approval. Node.js is not
+required to run the test suite; the inline JavaScript was syntax-checked
+manually with Node during development.
 
 ## Tests
 
@@ -124,12 +126,15 @@ The example rows are **synthetic** public display fixtures, not a real report.
 
 The HTML UI can:
 
-- show summary counts and verdict/record bars;
-- filter by final verdict, confirmation type/basis, confidence, and derived
+- show summary counts and verdict/record bars computed once from the complete
+  rows (verdict bars are unique primaries; filters never change the summary or
+  chart);
+- filter by final verdict, top-level confirmation type only, confidence, and derived
   vulnerability category; search ID, title, file, function and description;
 - sort stably by ID, title, final verdict or confidence in either direction;
 - open a finding detail panel with static versus dynamic verdicts,
-  confirmation/confidence, locations, description, supporting/counter evidence,
+  confirmation type (with `basis` shown separately), confidence, locations,
+  description, supporting/counter evidence,
   unknowns/limitations, evidence/log references and the full row as JSON;
 - link a duplicate row to its primary record;
 - export the currently filtered rows as a local JSON download. The export keeps

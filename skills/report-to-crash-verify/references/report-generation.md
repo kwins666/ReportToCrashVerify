@@ -69,16 +69,25 @@ category string; missing, `None`, `REVIEW`, lowercase, unknown, or non-string
 values are incomplete and belong to no category. `confirmation_type` is
 counted separately over unique primaries: only an exact recognized string is
 counted, and missing/unrecognized/mistyped values are ignored there without
-changing `incomplete`.
+changing `incomplete`. Only the top-level `confirmation_type` is counted; a
+`basis` field is never a fallback for counts, filters or the confirmation
+label. `basis` may still be shown as its own detail-view field. Missing, null
+and empty field values display as the literal text `missing` in the Python
+and browser views.
 
 The Markdown output is human-readable summary plus per-row detail, including
 metadata/stat tables when metadata is supplied. Plain dynamic text is
-HTML-escaped, markdown punctuation is escaped, newlines become character
-references, and bare URL/email autolink candidates are neutralized inside
-renderer-created code spans. The HTML output is one self-contained document
-rendered from the static template, with inline CSS and one local inline
-JavaScript application. It contains chart bars, controls, a per-finding detail
-panel, and the canonical JSON in exactly one escaped
+HTML-escaped, markdown punctuation is escaped, line-leading block markers
+(headings, blockquotes, list markers, thematic breaks and indented-code
+prefixes) are escaped, newlines become character references, and bare
+URL/email autolink candidates are neutralized inside renderer-created code
+spans. The HTML output is one self-contained document rendered from the
+static template, with inline CSS and one local inline JavaScript application.
+Its chart is computed once from the complete rows: verdict bars count unique
+primaries (all records; unaffected by filters), `Incomplete` is a separate
+unique-primary bucket, and `Duplicates` is a separate record count. The table
+caption states the default sort, ID ascending. The HTML contains chart bars,
+controls, a per-finding detail panel, and the canonical JSON in exactly one escaped
 `<script type="application/json" data-rows>` block from the template's one
 `<!--DATA-->` slot. It loads no remote resources or network endpoints.
 Untrusted values are written through text nodes (`textContent`/`createElement`),
@@ -103,6 +112,10 @@ rows. Never pass a filtered subset back to `report.render`: its primary row
 may be missing, leaving a `duplicate_of` reference dangling and the render
 correctly rejected. The offline HTML now implements local filter, search,
 sort, detail, reset and export controls against the complete embedded rows.
+The open detail panel tracks its active finding id; filtering or sorting that
+keeps the row visible rebinds `aria-expanded` on its new trigger, while
+filtering the active row out closes the panel without focusing a detached
+trigger. Detail focus restoration happens only for a connected trigger.
 Its export is a local JSON download containing the selected complete rows, the
 **original full-report summary**, and an explicit `subset` description of the
 filters, sort, counts and ids. It preserves the original summary semantics

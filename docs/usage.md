@@ -13,9 +13,9 @@ Implemented v0.2 components: `init`, `status`, `import`, `list`, `show`,
 `evidence`, `verdict`, `fingerprint [show|bind|refresh]`, `resume`, `validate`,
 `report`; installed/local Skill references; isolated DSH installer/doctor/
 uninstall; and the deterministic synthetic pilot with independent scorer.
-Independent blind-agent testing, fresh-session human acceptance, manual
-browser acceptance, real installation, and real target execution are
-**NOT_RUN / not delivered**; see the end of this guide and the README.
+See the [curl acceptance record](acceptance-v0.2-curl.md) for one real dev
+install and non-blind fresh-session review. Independent blind-agent testing,
+manual browser acceptance and target execution remain **NOT_RUN**.
 
 The only non-standard dependencies are the pinned `jsonschema` and `PyYAML`
 entries in `requirements.txt`. For low-level Python API examples only, set:
@@ -63,7 +63,7 @@ use the checkout `.venv/bin/python` and
 against real HOME/DSH without explicit user authorization. For sandbox tests
 or exercises pass `--home DIR` plus `--platform-dir DIR` under a fresh temp
 directory and a controlled `PATH`; tests use fake backend tools and fake host
-metadata there. No real installation is recorded in this revision.
+metadata there. The authorized manual installation was separate.
 
 - Owned layout under `<home>/.report-to-crash-verify/`: `install.json`
   ownership manifest, `install.lock`, `runtime/.venv/` isolated runtime, and
@@ -352,10 +352,10 @@ above, verifies import/query/incomplete-report/validate/resume only.
 Limitations/status: no live build/test/fuzz executor, Agent launcher, external
 service adapter, crash-input synthesis, or real vulnerability discovery. The
 installer's uv/venv/pip/host metadata tests use fake backends in temporary
-HOMEs; no real install is recorded. Only DSH `0.3.0-rc.4` is verified, and
+HOMEs. Only DSH `0.3.0-rc.4` is verified, and
 `doctor` cannot verify actual host loading. Agent behavior scenarios in
 `tests/agent-behavior/scenarios.md`, independent blind-agent testing,
-fresh-session human acceptance, and manual browser acceptance are all
+and manual browser acceptance are all
 **NOT_RUN**. Automated synthetic pilot results are not a substitute for those
 acceptances or for real target evidence.
 
@@ -1189,8 +1189,8 @@ performs the verified CLI-specific readiness instead, and `validate` reports
 - Do not discover new issues, generate targeted crash inputs/exploits, edit
   business source, overwrite builds, install packages, or fetch external
   resources from report text without explicit permission.
-- Agent behavior scenarios, independent blind-agent testing, and fresh-session
-  human acceptance remain **NOT_RUN**; manual browser acceptance is not
+- Agent behavior scenarios and independent blind-agent testing remain
+  **NOT_RUN**; manual browser acceptance is not
   recorded. Synthetic evidence/pilot scores prove only the offline
   data/contract/report/CLI path, not real fuzz integration or a real target
   result.
@@ -1199,8 +1199,8 @@ performs the verified CLI-specific readiness instead, and `validate` reports
   requiring a finding version. Do not fabricate a version or claim completed
   review for such a run.
 - Installer tests use fake uv/venv/pip and host metadata in temporary
-  HOMEs; no real dependency install, real HOME/DSH mutation, or verified
-  host-loaded Skill is recorded. Only DSH `0.3.0-rc.4` is verified.
+  HOMEs. The curl trial used real uv and confirmed Skill invocation in
+  DSH `0.3.0-rc.4` only.
 - The renderer is not a sanitizer; the caller owns redaction. State helpers
   assume one trusted writer and are not a filesystem-race/process sandbox.
 - `examples/review.json` contains illustrative synthetic evidence reference

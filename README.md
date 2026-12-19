@@ -98,6 +98,13 @@ Implemented and offline-tested in this revision:
   `policy.py`, `scheduler.py`, `report.py`, pinned schemas/templates/config,
   `tests/test_end_to_end.py` and synthetic public rows in `examples/review.json`.
 
+### Fresh-session acceptance
+
+One authorized DSH dev install and one non-blind, fresh-session offline
+review of a curl advisory completed. The [acceptance record](docs/acceptance-v0.2-curl.md)
+separates version applicability from the inconclusive verdict and documents
+the non-native Chinese report and browser isolation issue.
+
 ### NOT_RUN / not delivered / not claimed
 
 - **Independent blind-agent test: NOT_RUN.** No Agent was run against a
@@ -105,17 +112,13 @@ Implemented and offline-tested in this revision:
   repository, scorer, design or answers. The automated synthetic pilot is
   deterministic CLI/scorer verification, **not** blind or non-blind Agent
   behavior evidence.
-- **Fresh-session human acceptance: NOT_RUN.** No clean-session manual
-  Skill invocation has been recorded. Agent behavior scenarios in
-  `tests/agent-behavior/scenarios.md` remain **NOT_RUN**.
+- **Agent behavior scenarios: NOT_RUN.** The curl trial did not exercise
+  the full suite in `tests/agent-behavior/scenarios.md`.
 - **Manual browser acceptance: NOT_RUN.** Offline HTML is statically/data/
   safety-tested; the suite launches no browser and records no manual or
   headless-Chrome smoke run. Do not claim browser-verified UI.
-- **Real installation / real dependency install: NOT_RUN in this revision.**
-  Installer/doctor/uninstall and uv/venv backend tests use fake backends and
-  temporary HOME/DSH/profile fixtures; nothing was installed into the real
-  `$HOME` or `~/.dsh`. `--doctor` checks files on disk only and cannot verify
-  that a running DSH session loaded the Skill.
+- **Real copy install and uninstall: NOT_RUN.** Automated installer tests use
+  temporary fixtures. `--doctor` alone cannot verify host loading.
 - **Real target / live execution: not delivered.** There is no live
   build/test/fuzz executor, sandbox controller, crash-input synthesis, LLM API,
   network adapter, or Agent launcher. A scheduled job is a plan, not
@@ -214,8 +217,8 @@ Runtime/ownership behavior:
 - The installed manifest records `runtime.python` and `skill_path`; the Skill
   reads those absolute paths to invoke the CLI from any cwd, as documented in
   `SKILL.md`.
-- No real installation into a user HOME/DSH is recorded in this revision;
-  automated tests exercise fake backends in temporary sandboxes.
+- The manual dev install used uv; automated tests use fake backends in
+  temporary sandboxes.
 
 ## CLI overview
 
@@ -461,14 +464,10 @@ service, installs into the real `$HOME`/DSH, or launches a browser.
 - **State is JSON with trusted single-writer assumptions.** Path checks are not
   a filesystem-race or process sandbox. Unknown/unreadable/too-large content is
   conservatively non-reusable.
-- **Test-only installer backends:** uv/venv/pip and host metadata are faked in
-  temp sandboxes; no real dependency install, real HOME/DSH mutation, or host
-  Skill-load verification is recorded. Multi-platform support is only the
-  verified DSH `0.3.0-rc.4` adapter.
-- **Agent and manual acceptance NOT_RUN:** independent blind-agent scenarios,
-  non-blind baseline/retest, fresh-session human acceptance, and manual/headless
-  browser UI acceptance are not recorded. Automated pilot/scorer results do
-  not substitute for them. Offline HTML is statically verified only.
+- **Platform scope:** only DSH `0.3.0-rc.4` was verified. The automated
+  installer tests simulate backends and host metadata.
+- **NOT_RUN:** independent blind-agent scenarios, controlled baseline/retest
+  and manual browser UI acceptance. A one-off preview is not UI acceptance.
 - `examples/review.json` and `tests/pilot/**` contain only synthetic public
   fixtures/inputs; no real source, vulnerability, log, token, credential, or
   target output is included.

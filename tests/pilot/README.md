@@ -122,11 +122,11 @@ PYTHONPATH=skills/report-to-crash-verify/scripts .venv/bin/python -m unittest di
   reads, any Agent trial is non-blind and must be labeled so. The private
   `expected/`, `evaluate.py`, design/answer notes, and the repository must not
   be exposed to a blind agent.
-- **Fresh-session human acceptance: NOT_RUN.** No clean-session manual Skill
-  invocation has been recorded here.
+- **Synthetic fresh-session human acceptance: NOT_RUN.** The separate
+  [curl trial](../../docs/acceptance-v0.2-curl.md) used historical materials.
 - **Manual browser acceptance: NOT_RUN.** The offline HTML is statically
   tested only.
-- **Real installation: NOT_RUN.** Installer tests use fake backend tools and
+- **Real installation in this synthetic suite: NOT_RUN.** Installer tests use fake backend tools and
   fake host metadata in temporary HOMEs; nothing was installed into a real
   HOME/DSH. Real dependency installation needs network access and explicit
   authorization.

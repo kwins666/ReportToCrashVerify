@@ -290,7 +290,7 @@ needs network access and explicit authorization; the pinned runtime lives at
 Claude Code and Codex are not claimed compatible. `--doctor` checks files on
 disk only and never launches DSH; it cannot verify that a running session
 loaded the skill (`host_loaded: not_verified`). Automated installer tests use
-fake backends in temporary HOMEs; no real installation is recorded.
+fake backends in temporary HOMEs; verify each actual installation separately.
 
 ## Roles and honest outcomes
 

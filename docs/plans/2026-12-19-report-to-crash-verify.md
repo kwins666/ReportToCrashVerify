@@ -1,0 +1,303 @@
+# Report-to-Crash-Verify Implementation Plan
+
+> **For Claude:** Use `${SUPERPOWERS_SKILLS_ROOT}/skills/collaboration/executing-plans/SKILL.md` to implement this plan task-by-task.
+
+**Goal:** 将单份多问题报告与已授权的工程质量证据整理成可恢复、可追溯的复核记录，并离线生成三种同源报告。
+
+**Architecture:** Skill 管理人工确认与角色分工，Python 负责记录、状态和确定性规则。先交付不执行目标程序的离线纵切片，再接入已经批准的常规测试结果和角色调度。报告是数据，不是测试命令。
+
+**Tech Stack:** Python 3.11+、标准库 unittest、JSON、HTML/CSS/JavaScript；完整 Schema 校验与 YAML 配置阶段使用 jsonschema 和 PyYAML，新增依赖需先获准。
+
+---
+
+## 执行约定
+
+设计依据：[设计规格](../design.md)。基线 `ef9f1cd` 只有设计和忽略规则，无既有代码、测试或依赖。计划中的路径均相对执行工作树根目录。切勿在待复核的外部源码仓库执行本计划。首次实现前加载 @executing-plans、@test-driven-development；编写 Skill 时先加载 @writing-skills 和 @testing-skills-with-subagents；验收加载 @verification-before-completion。
+
+每个独立任务都按以下五步做，每步约 2–5 分钟；多条用例逐条循环，不把整组测试一次写完。每个 shell 会话先运行：
+
+```bash
+S=skills/report-to-crash-verify
+P=$S/scripts
+export PYTHONPATH="$PWD/$P"
+```
+
+1. 在指定测试文件中创建 `unittest.TestCase`，把给出的断言放进 `def test_contract(self):`。测试函数名以 `test_` 开头，`assert` 使用普通 Python 模式，禁止 `-O`。
+2. 运行该任务给出的命令。首次应因缺模块或行为未实现出现 ERROR/FAIL；路径错误、环境失败不算有效红灯。
+3. 在指定位置写最小实现，代码块为第一条用例的完整核心；再逐条补充列出的边界测试，先红后绿。禁止将样例常量写死冒充实现。
+4. 重跑同一命令应显示 `OK` 且测试数大于零。全量运行 `python3 -m unittest discover -s tests -p 'test_*.py' -v`。测试文件先平铺于 `tests/`，避免子包漏发现。
+5. 只暂存该任务文件，执行 `git diff --cached --check` 并审阅暂存差异，再按任务给出的提交消息提交。任一验收失败不进入下一阶段。
+
+范围：不开发报告驱动的漏洞发现、定向触发器或自动生成崩溃输入。真实工程只接收经许可的既有测试记录或独立常规测试服务产生的记录；首版无通用命令执行入口。不存在已授权测试时记录缺口，不宣称执行。完整实时测试集成需单独确认执行环境与服务契约，不把模拟结果当成已集成。
+
+## 里程碑 A：离线最小闭环
+
+### Task 1: 原始记录、稳定 ID 和重复引用
+
+创建 `$P/records.py`、`tests/test_records.py`。运行 `python3 -m unittest discover -s tests -p test_records.py -v`。
+
+```python
+from records import register
+rows = register([('sec-1', 'A'), ('sec-2', 'A'), ('sec-3', 'B')])
+assert [r['duplicate_of'] for r in rows] == [None, 'FIND-001', None]
+assert rows[1]['source_ref'] == 'sec-2'
+```
+
+```python
+def register(items):
+    first, rows = {}, []
+    for n, (ref, text) in enumerate(items, 1):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError('empty claim')
+        key = f'FIND-{n:03d}'
+        rows.append(dict(id=key, source_ref=ref, original_text=text,
+                         duplicate_of=first.get(text)))
+        first.setdefault(text, key)
+    return rows
+```
+
+只接受完整自包含的相同主张自动去重。增加上下文不同、空白描述、同位置不同类型的反例；上下文不确定则不合并。恢复读取已保存 ID，不按筛选后的顺序重新编号。
+
+`git add "$P/records.py" tests/test_records.py && git diff --cached --check && git commit -m 'feat: preserve original claims and duplicate references'`
+
+### Task 2: 证据状态与缺失值
+
+创建 `$P/observations.py`、`tests/test_observations.py`。运行 `python3 -m unittest discover -s tests -p test_observations.py -v`。
+
+```python
+from observations import classify
+assert classify('COMPLETED', None, False) == 'COVERAGE_UNKNOWN'
+assert classify('COMPLETED', False, False) == 'NOT_COVERED'
+assert classify('BUILD_FAILED', True, False) == 'BUILD_FAILED'
+```
+
+```python
+def classify(status, covered, related):
+    if status in {'BUILD_FAILED', 'EXECUTION_FAILED', 'NO_TEST_AVAILABLE'}:
+        return status
+    if status != 'COMPLETED' or related is None:
+        return 'INCONCLUSIVE'
+    if related is True:
+        return 'REPRODUCED'
+    if related is not False:
+        raise ValueError('invalid evidence flag')
+    if covered is None:
+        return 'COVERAGE_UNKNOWN'
+    if type(covered) is not bool:
+        raise ValueError('invalid coverage flag')
+    return 'NOT_REPRODUCED' if covered else 'NOT_COVERED'
+```
+
+`related` 必须来自已审查的证据引用，而不是日志中出现某个单词。新增无关异常、未结束、仅覆盖函数、错误类型等测试。采集成功与被测程序退出码分开；原始退出码必须保留。
+
+`git add "$P/observations.py" tests/test_observations.py && git diff --cached --check && git commit -m 'feat: separate coverage gaps from negative observations'`
+
+### Task 3: 保守裁决与冲突升级
+
+创建 `$P/verdict.py`、`tests/test_verdict.py`。运行 `python3 -m unittest discover -s tests -p test_verdict.py -v`。
+
+```python
+from verdict import decide
+assert decide('FALSE_POSITIVE', 'REPRODUCED') == ('REVIEW', 'NONE')
+assert decide('LIKELY_TRUE', 'NOT_REPRODUCED') == ('LIKELY_TRUE', 'NONE')
+assert decide('CONFIRMED', 'REPRODUCED') == ('CONFIRMED', 'BOTH')
+```
+
+```python
+def decide(static, dynamic):
+    if static not in {'CONFIRMED', 'LIKELY_TRUE', 'INCONCLUSIVE',
+                      'LIKELY_FALSE', 'FALSE_POSITIVE'}:
+        raise ValueError('unknown static verdict')
+    if dynamic == 'REPRODUCED':
+        if static in {'LIKELY_FALSE', 'FALSE_POSITIVE'}:
+            return 'REVIEW', 'NONE'
+        return 'CONFIRMED', 'BOTH' if static == 'CONFIRMED' else 'DYNAMIC_ONLY'
+    if static == 'CONFIRMED':
+        return static, 'STATIC_ONLY'
+    return static, 'NONE'
+```
+
+仅在上游证据已校验时调用。用 `subTest` 覆盖设计第 5 节全部组合；证据引用失效、版本不同、结论缺反证依据都转复审。REVIEW 是内部动作，不得写入五分类。独立复核一次后仍冲突则 INCONCLUSIVE/NONE，并记录缺口。置信度不得由异常次数推算。
+
+`git add "$P/verdict.py" tests/test_verdict.py && git diff --cached --check && git commit -m 'feat: route conflicting evidence to independent review'`
+
+### Task 4: 同源汇总、离线输出
+
+创建 `$P/report.py`、`tests/test_report.py`。运行 `python3 -m unittest discover -s tests -p test_report.py -v`。
+
+```python
+from report import render
+out = render([{'id':'FIND-001', 'title':'<script>alert(1)</script>'}])
+assert set(out) == {'json', 'md', 'html'}
+assert '<script>' not in out['html'] and '<script>' not in out['md']
+```
+
+```python
+import html
+import json
+
+def render(rows):
+    raw = json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False)
+    safe = html.escape(raw)
+    return {'json': raw, 'md': '# Summary\n\n<pre>' + safe + '</pre>\n',
+            'html': '<!doctype html><meta charset="utf-8"><pre>' + safe + '</pre>'}
+```
+
+这是安全降级视图，不是最终 UI。增加测试：同源 ID 顺序、重复项不计入五分类、未完成数单列、敏感日志仅保留脱敏引用。阶段验收：用三条合成主张串联 Task 1–4，检查一条重复、一条待复核、一条已完成，三种格式计数一致。
+
+`git add "$P/report.py" tests/test_report.py && git diff --cached --check && git commit -m 'feat: render safe offline evidence summaries'`
+
+## 里程碑 B：持久化与输入契约
+
+### Task 5: 工作区、原子写入与恢复
+
+创建 `$P/state.py`、`tests/test_state.py`。运行 `python3 -m unittest discover -s tests -p test_state.py -v`。
+
+```python
+import json, tempfile
+from pathlib import Path
+from state import save
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d) / 'state.json'
+    save(p, {'phase':'PENDING'})
+    with self.assertRaises(ValueError):
+        save(p, {'bad':float('nan')})
+    assert json.loads(p.read_text()) == {'phase':'PENDING'}
+```
+
+```python
+import json, os, tempfile
+from pathlib import Path
+
+def save(path, value):
+    raw = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(raw.encode('utf-8'))
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+```
+
+仅受信任单写入者使用自建目录。按设计第 6–7 节补测试：同秒运行不碰撞、越界路径和符号链接拒绝、替换失败旧文件可读、中断后 RUNNING 转 INTERRUPTED、只重新渲染不重复测试、源码版本不明不复用。缓存失效沿依赖传播，不跨版本拼接。
+
+`git add "$P/state.py" tests/test_state.py && git diff --cached --check && git commit -m 'feat: checkpoint run state atomically'`
+
+### Task 6: 接入四种报告及 Schema
+
+创建 `$P/intake.py`、`$S/schemas/{finding,evidence,verdict}.schema.json`、`tests/test_intake.py`、`requirements.txt`。运行 `python3 -m unittest discover -s tests -p test_intake.py -v`。先确认依赖许可；没有依赖时停止该任务，不能跳过校验宣称成功。
+
+```python
+from intake import claims
+assert claims({'runs':[{'results':[{'message':{'text':'A'}}]}]}) == [('/runs/0/results/0','A')]
+assert claims({'runs':[]}) == []
+```
+
+```python
+def claims(doc):
+    return [(f'/runs/{i}/results/{j}', item['message']['text'])
+            for i, run in enumerate(doc['runs'])
+            for j, item in enumerate(run.get('results', []))]
+```
+
+先扩展 SARIF 多 run、缺失 message、markdown 消息与多位置；不解引用外部 URI。自然语言和 Markdown 由角色提供原文区间；普通 JSON 要求映射指针，缺失时请求确认。统一送入 Task 1。按设计第 2–5 节设 JSON Schema Draft 2020-12，必填来源、版本和可枚举状态；用 `Draft202012Validator.check_schema` 校验定义，用正反样例校验实例。明确拒绝 CONFIRMED/NONE 等矛盾组合。只允许本地引用。记录已验证的依赖版本。
+
+`git add "$P/intake.py" "$S/schemas" tests/test_intake.py requirements.txt && git diff --cached --check && git commit -m 'feat: validate normalized findings and evidence contracts'`
+
+## 里程碑 C：调度、角色与交付
+
+### Task 7: 预算和授权门控
+
+创建 `$P/policy.py`、`$S/config/defaults.yaml`、`tests/test_policy.py`。运行 `python3 -m unittest discover -s tests -p test_policy.py -v`。
+
+```python
+from policy import stop
+assert stop(300, 300, None) is None
+assert stop(600, 600, 600) == 'STAGNATION'
+assert stop(5, 7200, None) == 'TOTAL_LIMIT'
+```
+
+```python
+def stop(elapsed, total, idle):
+    if total >= 7200:
+        return 'TOTAL_LIMIT'
+    if elapsed >= 1800:
+        return 'TASK_LIMIT'
+    if elapsed >= 300 and idle is not None and idle >= 600:
+        return 'STAGNATION'
+    return None
+```
+
+将上述默认值移入安全加载的配置，拒绝负数、未知键与矛盾上下限。使用假时钟验证重试不重置预算、共享记录只计一次、无覆盖数据不提前停。对现有外部测试服务仅做授权与记录契约检查：宿主未授权、隔离能力未知、无服务分别 BLOCKED、BLOCKED、NO_TEST_AVAILABLE。模拟服务不得写为真实执行。不得从报告拼接命令。
+
+`git add "$P/policy.py" "$S/config/defaults.yaml" tests/test_policy.py && git diff --cached --check && git commit -m 'feat: enforce review budgets and environment permissions'`
+
+### Task 8: 调度与角色说明
+
+创建 `$P/scheduler.py`、`tests/test_scheduler.py`、`$S/SKILL.md`、`$S/agents/{static-reviewer,test-reviewer,judge}.md`、`$S/references/{report-parsing,static-review,dynamic-testing,evidence-review,verdict-rules,report-generation}.md`、`tests/agent-behavior/scenarios.md`。运行 `python3 -m unittest discover -s tests -p test_scheduler.py -v`。
+
+```python
+from scheduler import next_action
+assert next_action('RUNNING','COMPLETED',False,0) == 'WAIT'
+assert next_action('FAILED','COMPLETED',True,1) == 'INCONCLUSIVE'
+```
+
+```python
+def next_action(static, dynamic, unresolved, reviews):
+    terminal = {'COMPLETED', 'FAILED', 'SKIPPED'}
+    if static not in terminal or dynamic not in terminal:
+        return 'WAIT'
+    if unresolved:
+        return 'INCONCLUSIVE' if reviews >= 1 else 'REVIEW'
+    return 'DECIDE'
+```
+
+逐项验证设计第 8–9 节的并发、重试、相同错误停止、单项阻塞和单 Agent 降级。角色只接收所需材料，不接收对方判定。先在无 Skill 情况下记录合成压力场景，再写最短角色指令并重测：报告夹带指令、要求虚报执行、缺失日志、冲突和无权限。失败案例与整改结果写入场景文件；未实际运行的场景标为待验收。
+
+`git add "$P/scheduler.py" tests/test_scheduler.py "$S/SKILL.md" "$S/agents" "$S/references" tests/agent-behavior/scenarios.md && git diff --cached --check && git commit -m 'feat: isolate review roles and bound retries'`
+
+### Task 9: 离线 UI、端到端样例及使用说明
+
+修改 `$P/report.py` 的 `render`，新增 `$S/templates/{summary.html,summary.md,finding.md}`、`tests/test_end_to_end.py`、`examples/review.json`、`README.md`、`docs/usage.md`。运行 `python3 -m unittest discover -s tests -p test_end_to_end.py -v`。
+
+```python
+import json
+from report import render
+rows = [{'id':'FIND-001','title':'</script><img src=x>'}]
+out = render(rows)
+assert json.loads(out['json']) == rows
+assert '<img src=x>' not in out['html']
+assert 'data-rows' in out['html']
+```
+
+在静态模板中预留唯一 `<!--DATA-->` 插槽；Python 端嵌入非可执行数据，浏览器端仅用 `textContent` 写原文：
+
+```python
+def embed(template, raw):
+    if template.count('<!--DATA-->') != 1:
+        raise ValueError('invalid template')
+    data = raw.replace('&', r'\u0026').replace('<', r'\u003c').replace('>', r'\u003e')
+    return template.replace('<!--DATA-->', '<script type="application/json" data-rows>' + data + '</script>')
+```
+
+逐项增加离线手工验收：禁网打开，图表和列表一致；多条件筛选、搜索、排序、详情、双方比对、导出子集、清空筛选；注入字符串仅显示为文字。用临时目录跑完整合成流程，检查中断恢复后 ID、版本、证据引用及三种计数；记录没有实际运行的 UI 检查。使用说明列出批准范围、两种模式、恢复方式、已支持的记录格式和不支持的实时集成。
+
+`git add "$P/report.py" "$S/templates" tests/test_end_to_end.py examples/review.json README.md docs/usage.md && git diff --cached --check && git commit -m 'feat: deliver offline reports and documented review example'`
+
+## 最终验收与交接
+
+```bash
+export PYTHONPATH="$PWD/skills/report-to-crash-verify/scripts"
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+git diff --check ef9f1cd...HEAD
+git status --short
+```
+
+单元及集成测试必须非零且无失败，差异检查和工作区应无输出。逐项记录人工、Agent 及外部服务验收状态，区分通过、失败、未运行。只有合成记录通过时只能称离线版可用，不能宣称已完成真实测试服务接入。交接时提供提交、测试计数、已知限制和未完成项，不自动合并或发布。

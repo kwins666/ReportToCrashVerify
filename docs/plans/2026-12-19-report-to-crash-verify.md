@@ -65,30 +65,47 @@ def register(items):
 创建 `$P/observations.py`、`tests/test_observations.py`。运行 `python3 -m unittest discover -s tests -p test_observations.py -v`。
 
 ```python
-from observations import classify
+from observations import assess, classify, coverage_flag, record_observation
 assert classify('COMPLETED', None, False) == 'COVERAGE_UNKNOWN'
 assert classify('COMPLETED', False, False) == 'NOT_COVERED'
 assert classify('BUILD_FAILED', True, False) == 'BUILD_FAILED'
+assert assess('COMPLETED', False, True) == {
+    'verdict': 'INCONCLUSIVE', 'evidence_conflict': True}
+assert record_observation('COMPLETED', 7, 'COMPLETED', True, False)['process_exit_code'] == 7
+assert coverage_flag('partial') is None
 ```
 
 ```python
-def classify(status, covered, related):
+def assess(status, covered, related):
+    validate status and both flags (None or exact bool) for every recognised status
+    conflict = related is True and covered is False
     if status in {'BUILD_FAILED', 'EXECUTION_FAILED', 'NO_TEST_AVAILABLE'}:
-        return status
-    if status != 'COMPLETED' or related is None:
-        return 'INCONCLUSIVE'
-    if related is True:
-        return 'REPRODUCED'
-    if related is not False:
-        raise ValueError('invalid evidence flag')
-    if covered is None:
-        return 'COVERAGE_UNKNOWN'
-    if type(covered) is not bool:
-        raise ValueError('invalid coverage flag')
-    return 'NOT_REPRODUCED' if covered else 'NOT_COVERED'
+        verdict = status
+    elif status != 'COMPLETED' or related is None:
+        verdict = 'INCONCLUSIVE'
+    elif related is True:
+        verdict = 'INCONCLUSIVE' if covered is False else 'REPRODUCED'
+    elif covered is None:
+        verdict = 'COVERAGE_UNKNOWN'
+    else:
+        verdict = 'NOT_REPRODUCED' if covered else 'NOT_COVERED'
+    return {'verdict': verdict, 'evidence_conflict': conflict}
+
+def classify(status, covered, related):
+    return assess(status, covered, related)['verdict']
+
+def record_observation(collection_status, process_exit_code, target_status,
+                       covered, related):
+    # FAILED -> EXECUTION_FAILED; INTERRUPTED -> INCONCLUSIVE;
+    # COMPLETED -> classify(target_status, covered, related).
+    # The record keeps collection_status, raw process_exit_code,
+    # target_status, covered, related, dynamic_verdict and evidence_conflict
+    # as independent fields; never infer collection failure from the exit
+    # code and never overwrite its raw value.
+    ...
 ```
 
-`related` 必须来自已审查的证据引用，而不是日志中出现某个单词。新增无关异常、未结束、仅覆盖函数、错误类型等测试。采集成功与被测程序退出码分开；原始退出码必须保留。
+`covered` 是目标的可靠三态覆盖证据：True 可靠覆盖、False 可靠未覆盖、None 未知或部分覆盖。`related` 必须来自已审查的证据引用，而不是日志中出现某个单词。两个标志对全部已识别状态（包括构建/执行失败）先做严格类型校验，仅接受 None 或精确 bool，否则 ValueError；失败状态在标志合法时仍原样传播。`assess` 返回 `verdict` 与 `evidence_conflict`：COMPLETED + related=True + covered=False 是矛盾证据，必须为 INCONCLUSIVE（不能 REPRODUCED）且 evidence_conflict=True，供 Task 3 触发独立复审；covered=None 时仍为 REPRODUCED。`coverage_flag(level)` 将 full/fully_covered/target_covered 映射为 True、uncovered/none 映射为 False、function_only/partial/unknown 映射为 None，并拒绝其他类型和值；部分覆盖测试必须经过它。`record_observation(...)` 独立保存采集状态（COMPLETED/FAILED/INTERRUPTED）、原始退出码（int 或 None，拒绝 bool）、规范化的 target_status、覆盖与关联标志、dynamic_verdict 和 evidence_conflict：采集 FAILED 得 EXECUTION_FAILED，INTERRUPTED 得 INCONCLUSIVE，COMPLETED 交给 classify；采集成功但被测程序非零退出仍是采集成功并保留非零原值。新增无关异常、未结束、仅覆盖函数、错误类型、矛盾证据与原始退出码保留等测试。采集成功与被测程序退出码分开；原始退出码必须保留。
 
 `git add "$P/observations.py" tests/test_observations.py && git diff --cached --check && git commit -m 'feat: separate coverage gaps from negative observations'`
 

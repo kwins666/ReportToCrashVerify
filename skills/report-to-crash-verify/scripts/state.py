@@ -682,10 +682,11 @@ def _ensure_directory(root, ref):
         if not target.is_dir():
             raise ValueError('workspace path exists and is not a directory')
         return target
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise ValueError(f'cannot create workspace directory: {exc}') from None
+    # Path-safety problems are ValueErrors raised by workspace_path or the
+    # post-check below.  Actual I/O failures (permission denied, read-only or
+    # full filesystem) keep their OSError type so callers can report IO_ERROR
+    # instead of misclassifying them as an unsafe workspace.
+    target.mkdir(parents=True, exist_ok=True)
     if not target.is_dir() or not target.resolve().is_relative_to(root):
         raise ValueError('workspace directory escaped the authorized root')
     return target.resolve()

@@ -1089,6 +1089,19 @@ class CreateRunAtomicityTests(unittest.TestCase):
         for name in ('input', 'logs', 'findings', 'reports'):
             self.assertTrue((Path(second['run_dir']) / name).is_dir())
 
+    @unittest.skipIf(not hasattr(os, 'geteuid') or os.geteuid() == 0,
+                     'requires a non-root POSIX user')
+    def test_read_only_workspace_keeps_permission_error_as_oserror(self):
+        self.root.chmod(0o500)
+        try:
+            with self.assertRaises(PermissionError) as caught:
+                state.create_run_in_workspace(
+                    self.root, timestamp=self.timestamp)
+            self.assertNotIsInstance(caught.exception, ValueError)
+        finally:
+            self.root.chmod(0o755)
+        self.assertFalse((self.root / 'runs').exists())
+
 
 class ReadinessTests(unittest.TestCase):
     def setUp(self):

@@ -13,7 +13,8 @@ Workspace layout (all under one canonical workspace root)::
 The default workspace root is ``<project>/.report-to-crash-verify``.  An
 explicit ``--output PATH`` is used as the workspace root verbatim (no hidden
 directory is appended).  Several projects may share one workspace root: runs
-are keyed by the SHA-256 digest of the canonical normalized project path, and
+are keyed by the SHA-256 digest of the resolved canonical project path in its
+on-disk spelling (there is no cross-platform Unicode normalization), and
 ``latest.json`` maps that digest to a per-project pointer.  Its top-level
 pointer fields are a convenience mirror of the most recently initialized
 project and are never used for lookup.
@@ -106,10 +107,72 @@ def _resolved_cwd(cwd=None):
     return Path(os.getcwd() if cwd is None else cwd)
 
 
+def _matching_directory_name(parent, path, name, entries):
+    """Return the on-disk spelling of an existing directory entry, if any."""
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    normalized = unicodedata.normalize('NFC', name)
+    folded = name.casefold()
+    for entry in entries:
+        if entry == name:
+            return entry
+        if (unicodedata.normalize('NFC', entry) != normalized
+                and entry.casefold() != folded):
+            continue
+        try:
+            candidate = os.stat(parent / entry, follow_symlinks=False)
+        except OSError:
+            continue
+        if (stat.S_ISDIR(candidate.st_mode)
+                and (candidate.st_dev, candidate.st_ino)
+                == (info.st_dev, info.st_ino)):
+            return entry
+    return None
+
+
+def _canonical_existing_path(path):
+    """Return ``path`` with every existing component in its on-disk spelling.
+
+    Project identity is the exact resolved filesystem path, not a Unicode
+    normalization of its name.  A normalization- or case-insensitive
+    filesystem can look a directory up through several spellings; resolving
+    each existing component to the spelling recorded in the directory entry
+    gives every alias the same canonical text.  On a filesystem where NFC and
+    NFD are distinct names, both entries keep their own spelling and remain
+    distinct projects.
+    """
+    absolute = Path(os.path.abspath(str(path)))
+    parts = absolute.parts
+    if not parts:
+        return absolute
+    current = Path(parts[0])
+    canonical = [parts[0]]
+    for name in parts[1:]:
+        candidate = current / name
+        try:
+            is_directory = candidate.is_dir()
+        except OSError:
+            is_directory = False
+        if is_directory:
+            try:
+                entries = os.listdir(current)
+            except OSError:
+                entries = None
+            if entries is not None and name not in entries:
+                matched = _matching_directory_name(
+                    current, candidate, name, entries)
+                if matched is not None:
+                    name = matched
+        current = current / name
+        canonical.append(name)
+    return Path(*canonical)
+
+
 def _canonical_project_text(project_root):
-    """Return the normalized canonical project path used for the digest."""
-    return unicodedata.normalize(
-        'NFC', os.path.normcase(str(project_root)))
+    """Return the exact canonical project path text used for the digest."""
+    return os.path.normcase(str(project_root))
 
 
 def project_digest(project_root):
@@ -138,7 +201,8 @@ def resolve_workspace(project=None, output=None, *, cwd=None):
     if not candidate.is_absolute():
         candidate = cwd_path / candidate
     try:
-        project_root = candidate.resolve(strict=True)
+        project_root = _canonical_existing_path(
+            candidate.resolve(strict=True))
     except (OSError, RuntimeError):
         raise CommandError(
             'BAD_ARGUMENTS', 'project root is not available') from None
@@ -154,7 +218,8 @@ def resolve_workspace(project=None, output=None, *, cwd=None):
         if not candidate.is_absolute():
             candidate = cwd_path / candidate
     try:
-        workspace_root = candidate.resolve(strict=False)
+        workspace_root = _canonical_existing_path(
+            candidate.resolve(strict=False))
     except (OSError, RuntimeError):
         raise CommandError(
             'BAD_ARGUMENTS', 'workspace root is not available') from None
@@ -616,10 +681,82 @@ def _read_run_metadata(run_dir):
         _validate_metadata(value)
     except (ValueError, TypeError, KeyError):
         _conflict('run metadata is missing or invalid')
-    manifest = _read_regular_json(Path(run_dir) / 'manifest.json')
-    if manifest is not None and manifest != value:
-        _conflict('run metadata is missing or invalid')
+    manifest = _read_regular_json(
+        Path(run_dir) / 'manifest.json',
+        missing_code='STATE_CONFLICT',
+        missing_message='run manifest is missing or invalid')
+    if manifest != value:
+        _conflict('run manifest does not match metadata')
+    _validate_run_config(run_dir, value)
+    _validate_run_environment(run_dir)
     return value
+
+
+def _validate_run_config(run_dir, metadata):
+    """Check the config snapshot is a regular, valid, exact metadata copy."""
+    path = Path(run_dir) / 'config.yaml'
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        _conflict('run config snapshot is missing or invalid')
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        _conflict('run config snapshot is missing or invalid')
+    try:
+        config = policy.load_config(path)
+    except (ValueError, UnicodeError, IsADirectoryError):
+        _conflict('run config snapshot is missing or invalid')
+    if config != metadata['config']:
+        _conflict('run config snapshot does not match metadata')
+
+
+def _validate_environment(value):
+    """Validate the basic shape of the static environment record."""
+    if not isinstance(value, Mapping) or set(value) != {
+            'version', 'python', 'platform', 'rtc', 'config_version',
+            'state_version'}:
+        raise ValueError('run environment has the wrong fields')
+    version = value['version']
+    if (isinstance(version, bool) or not isinstance(version, int)
+            or version != ENVIRONMENT_VERSION):
+        raise ValueError('unsupported run environment version')
+    python = value['python']
+    if (not isinstance(python, Mapping)
+            or set(python) != {'version', 'implementation', 'version_info'}):
+        raise ValueError('run environment python record is invalid')
+    for key in ('version', 'implementation'):
+        if not isinstance(python[key], str) or not python[key].strip():
+            raise ValueError('run environment python record is invalid')
+    version_info = python['version_info']
+    if (not isinstance(version_info, list) or len(version_info) != 3
+            or any(isinstance(item, bool) or not isinstance(item, int)
+                   or item < 0 for item in version_info)):
+        raise ValueError('run environment python record is invalid')
+    platform_record = value['platform']
+    if (not isinstance(platform_record, Mapping)
+            or set(platform_record) != {'system', 'release', 'machine'}):
+        raise ValueError('run environment platform record is invalid')
+    for key in ('system', 'release', 'machine'):
+        if not isinstance(platform_record[key], str):
+            raise ValueError('run environment platform record is invalid')
+    if not isinstance(value['rtc'], str) or not value['rtc'].strip():
+        raise ValueError('run environment rtc version is invalid')
+    for key, expected in (('config_version', CONFIG_VERSION),
+                          ('state_version', state.STATE_VERSION)):
+        item = value[key]
+        if (isinstance(item, bool) or not isinstance(item, int)
+                or item != expected):
+            raise ValueError('run environment version is invalid')
+
+
+def _validate_run_environment(run_dir):
+    value = _read_regular_json(
+        Path(run_dir) / 'environment.json',
+        missing_code='STATE_CONFLICT',
+        missing_message='run environment record is missing or invalid')
+    try:
+        _validate_environment(value)
+    except (ValueError, TypeError, KeyError):
+        _conflict('run environment record is missing or invalid')
 
 
 def _read_run_state(run_dir):
@@ -728,14 +865,9 @@ def _overall_status(state_doc):
     findings = list(state_doc['findings'].values())
     if not findings:
         return 'PENDING'
-    if all(finding['stages']['report']['status'] == 'COMPLETED'
-           for finding in findings):
+    statuses = [_finding_status(finding) for finding in findings]
+    if all(status == 'COMPLETED' for status in statuses):
         return 'COMPLETED'
-    statuses = [
-        stage['status']
-        for finding in findings
-        for stage in finding['stages'].values()
-    ]
     for label in ('RUNNING', 'INTERRUPTED', 'FAILED', 'BLOCKED', 'SKIPPED'):
         if label in statuses:
             return label
@@ -906,7 +1038,7 @@ def _ensure_workspace_directory(paths):
     root = Path(paths['workspace_root'])
     try:
         root.mkdir(parents=True, exist_ok=True)
-        resolved = root.resolve(strict=True)
+        resolved = _canonical_existing_path(root.resolve(strict=True))
     except OSError:
         raise
     except RuntimeError:
@@ -929,6 +1061,30 @@ def _ensure_workspace_directory(paths):
     updated['latest_path'] = str(resolved / 'latest.json')
     updated['config_path'] = str(resolved / 'config.yaml')
     return updated
+
+
+def _discard_uncommitted_run(workspace, project_id, run_id, run_dir):
+    """Remove our new run unless the latest pointer already references it.
+
+    Installing the pointer and setting the ``committed`` marker are not one
+    atomic operation.  If the pointer save wrote the file and then raised or
+    was interrupted, re-read latest before removing anything: deleting an
+    already referenced run would leave a dangling pointer.
+    """
+    try:
+        with _workspace_lock(workspace):
+            try:
+                latest = _load_latest_document(workspace)
+            except CommandError:
+                # A missing or invalid document cannot hold a valid pointer to
+                # our new run (state.save installs valid documents atomically).
+                latest = _empty_latest()
+            pointer = latest['projects'].get(project_id)
+            if pointer is not None and pointer['run_id'] == run_id:
+                return
+    except BaseException:
+        return
+    shutil.rmtree(run_dir, ignore_errors=True)
 
 
 def initialize_run(project=None, output=None, mode=None, *, cwd=None,
@@ -979,7 +1135,8 @@ def initialize_run(project=None, output=None, mode=None, *, cwd=None,
             committed = True
     except BaseException:
         if run_dir is not None and not committed:
-            shutil.rmtree(run_dir, ignore_errors=True)
+            _discard_uncommitted_run(
+                workspace, paths['project_id'], run_id, run_dir)
         raise
 
     context = _build_context(

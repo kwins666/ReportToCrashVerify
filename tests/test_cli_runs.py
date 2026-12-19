@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -489,6 +490,147 @@ class SharedOutputTests(CliRunsTestCase):
         self.assertEqual(via_alias['data']['source_root'],
                          str(self.project.resolve()))
 
+    @staticmethod
+    def unicode_forms(name='caf\u00e9-project'):
+        nfc = unicodedata.normalize('NFC', name)
+        nfd = unicodedata.normalize('NFD', name)
+        return nfc, nfd
+
+    def test_nfc_and_nfd_spelling_of_one_directory_share_identity(self):
+        nfc, nfd = self.unicode_forms()
+        parent = self.root / 'unicode-one'
+        parent.mkdir()
+        created = parent / nfd
+        created.mkdir()
+        alias = parent / nfc
+        if not (alias.exists() and os.path.samefile(created, alias)):
+            self.skipTest('filesystem distinguishes NFC and NFD directory names')
+        on_disk = next(
+            entry for entry in os.listdir(parent)
+            if os.path.samefile(parent / entry, created))
+        expected_root = str(parent.resolve() / on_disk)
+        self.assertEqual(expected_root, str(created.resolve()))
+
+        out = self.root / 'unicode-one-shared'
+        first = call(self.root, 'init', '--project', str(created),
+                     '--output', str(out), env=self.env)
+        self.assertEqual(first['data']['source_root'], expected_root)
+        via_alias = call(self.root, 'status', '--project', str(alias),
+                         '--output', str(out), env=self.env)
+        self.assertEqual(via_alias['run_id'], first['run_id'])
+        self.assertEqual(via_alias['data']['project_id'],
+                         first['data']['project_id'])
+        self.assertEqual(via_alias['data']['source_root'], expected_root)
+
+        alias_init = call(self.root, 'init', '--project', str(alias),
+                          '--output', str(out), env=self.env)
+        self.assertEqual(alias_init['data']['project_id'],
+                         first['data']['project_id'])
+        self.assertEqual(alias_init['data']['source_root'], expected_root)
+        latest = self.latest(out)
+        self.assertEqual(list(latest['projects']),
+                         [first['data']['project_id']])
+        self.assertEqual(latest['projects'][first['data']['project_id']]
+                         ['project_root'], expected_root)
+        self.assertEqual(self.read_json(
+            out / 'runs' / alias_init['run_id'] / 'metadata.json')
+            ['project']['root'], expected_root)
+        self.assertEqual(
+            call(self.root, 'status', '--project', str(created),
+                 '--output', str(out), env=self.env)['run_id'],
+            alias_init['run_id'])
+        self.assertEqual(
+            call(self.root, 'status', '--project', str(alias), '--output',
+                 str(out), '--run', first['run_id'],
+                 env=self.env)['run_id'], first['run_id'])
+
+    def test_distinct_nfc_and_nfd_directories_do_not_share_identity(self):
+        nfc, nfd = self.unicode_forms()
+        parent = self.root / 'unicode-two'
+        parent.mkdir()
+        one = parent / nfc
+        two = parent / nfd
+        one.mkdir()
+        try:
+            two.mkdir()
+        except FileExistsError:
+            self.skipTest('filesystem normalizes NFC and NFD directory names')
+        if os.path.samefile(one, two):
+            self.skipTest('filesystem normalizes NFC and NFD directory names')
+
+        out = self.root / 'unicode-two-shared'
+        first = call(self.root, 'init', '--project', str(one),
+                     '--output', str(out), env=self.env)
+        second = call(self.root, 'init', '--project', str(two),
+                      '--output', str(out), env=self.env)
+        self.assertNotEqual(first['data']['project_id'],
+                            second['data']['project_id'])
+        self.assertNotEqual(first['data']['source_root'],
+                            second['data']['source_root'])
+        self.assertNotEqual(first['run_id'], second['run_id'])
+        self.assertEqual(
+            set(self.latest(out)['projects']),
+            {first['data']['project_id'], second['data']['project_id']})
+        self.assertEqual(
+            call(self.root, 'status', '--project', str(one), '--output',
+                 str(out), env=self.env)['run_id'], first['run_id'])
+        self.assertEqual(
+            call(self.root, 'status', '--project', str(two), '--output',
+                 str(out), env=self.env)['run_id'], second['run_id'])
+        wrong = call(self.root, 'status', '--project', str(one), '--output',
+                     str(out), '--run', second['run_id'], code=3,
+                     env=self.env)
+        self.assertEqual(wrong['errors'][0]['code'], 'STATE_CONFLICT')
+
+    def test_unicode_spelling_of_an_existing_workspace_is_the_same_workspace(self):
+        nfc, nfd = self.unicode_forms('caf\u00e9-workspace')
+        parent = self.root / 'unicode-workspace-parent'
+        parent.mkdir()
+        created = parent / nfd
+        created.mkdir()
+        alias = parent / nfc
+        if not (alias.exists() and os.path.samefile(created, alias)):
+            self.skipTest('filesystem distinguishes NFC and NFD directory names')
+        on_disk = next(
+            entry for entry in os.listdir(parent)
+            if os.path.samefile(parent / entry, created))
+        expected_root = str(parent.resolve() / on_disk)
+
+        first = call(self.root, 'init', '--project', str(self.project),
+                     '--output', str(created), env=self.env)
+        self.assertEqual(first['data']['workspace_root'], expected_root)
+        via_alias = call(
+            self.root, 'status', '--project', str(self.project),
+            '--output', str(alias), env=self.env)
+        self.assertEqual(via_alias['run_id'], first['run_id'])
+        self.assertEqual(via_alias['data']['workspace_root'], expected_root)
+        again = call(self.root, 'init', '--project', str(self.project),
+                     '--output', str(alias), env=self.env)
+        self.assertEqual(again['data']['workspace_root'], expected_root)
+        self.assertEqual(self.latest(expected_root)['run_id'], again['run_id'])
+
+    def test_deleted_unrelated_project_does_not_block_a_shared_output_status(self):
+        keep = self.root / 'keep-project'
+        gone = self.root / 'gone-project'
+        keep.mkdir()
+        gone.mkdir()
+        out = self.root / 'shared-with-deleted-project'
+        kept = call(keep, 'init', '--output', str(out), env=self.env)
+        removed = call(gone, 'init', '--output', str(out), env=self.env)
+        import shutil
+        shutil.rmtree(gone)
+
+        self.assertEqual(
+            call(keep, 'status', '--output', str(out),
+                 env=self.env)['run_id'], kept['run_id'])
+        self.assertEqual(
+            call(keep, 'status', '--output', str(out), '--run',
+                 kept['run_id'], env=self.env)['run_id'], kept['run_id'])
+        latest = self.latest(out)
+        self.assertEqual(
+            set(latest['projects']),
+            {kept['data']['project_id'], removed['data']['project_id']})
+
 
 class ConfigTests(CliRunsTestCase):
     def test_config_precedence_user_project_and_explicit_arguments(self):
@@ -708,6 +850,104 @@ class RunResolutionTests(CliRunsTestCase):
             self.call('status', '--run', first['run_id'])['run_id'],
             first['run_id'])
 
+    def test_missing_or_null_manifest_is_a_state_conflict(self):
+        reply = self.call('init')
+        run_id = reply['run_id']
+        manifest = self.run_dir(reply) / 'manifest.json'
+        original = manifest.read_bytes()
+        for label, mutate in (
+                ('deleted', lambda: manifest.unlink()),
+                ('null', lambda: self.write_text(manifest, 'null\n'))):
+            with self.subTest(manifest=label):
+                mutate()
+                for argv in (('status',), ('status', '--run', run_id)):
+                    bad = self.call(*argv, code=3)
+                    self.assertEqual(bad['errors'][0]['code'],
+                                     'STATE_CONFLICT')
+                manifest.write_bytes(original)
+        self.assertEqual(self.call('status')['run_id'], run_id)
+
+    def test_missing_or_corrupt_run_config_and_environment_are_conflicts(self):
+        reply = self.call('init')
+        run_id = reply['run_id']
+        run_dir = self.run_dir(reply)
+        config_path = run_dir / 'config.yaml'
+        environment_path = run_dir / 'environment.json'
+        config_original = config_path.read_bytes()
+        environment_original = environment_path.read_bytes()
+        config_text = config_original.decode('utf-8')
+        mismatched = config_text.replace('mode: AUTO', 'mode: INTERACTIVE')
+        self.assertNotEqual(mismatched, config_text)
+        cases = (
+            ('config missing', config_path, None),
+            ('config invalid YAML', config_path, 'version: [1\n'),
+            ('config mismatches metadata', config_path, mismatched),
+            ('environment missing', environment_path, None),
+            ('environment invalid JSON', environment_path, '{'),
+            ('environment null', environment_path, 'null\n'),
+            ('environment wrong shape', environment_path, '{}\n'),
+        )
+        for label, target, payload in cases:
+            with self.subTest(case=label):
+                try:
+                    if payload is None:
+                        target.unlink()
+                    else:
+                        self.write_text(target, payload)
+                    for argv in (('status',), ('status', '--run', run_id)):
+                        bad = self.call(*argv, code=3)
+                        self.assertEqual(bad['errors'][0]['code'],
+                                         'STATE_CONFLICT')
+                finally:
+                    config_path.write_bytes(config_original)
+                    environment_path.write_bytes(environment_original)
+        self.assertEqual(self.call('status')['run_id'], run_id)
+
+
+class StatusSummaryTests(CliRunsTestCase):
+    @staticmethod
+    def baseline_fingerprint():
+        return state.fingerprint(
+            input_report_digest='sha256:' + '1' * 64,
+            source_revision='git-test',
+            working_tree_digest='sha256:' + '2' * 64,
+            build_config_digest='sha256:' + '3' * 64,
+            environment_digest='sha256:' + '4' * 64,
+            skill_version='0.2.0',
+            config_version='1',
+        )
+
+    def test_report_complete_with_incomplete_findings_is_not_overall_complete(self):
+        reply = self.call('init')
+        run_id = reply['run_id']
+        state_path = self.run_dir(reply) / 'state.json'
+        doc = state.new_state(run_id=run_id,
+                              fingerprint=self.baseline_fingerprint())
+        state.save(state_path, doc)
+        state.add_finding(doc, 'FIND-001', path=state_path)
+        state.checkpoint(
+            doc, 'FIND-001', 'report', 'COMPLETED',
+            evidence={'refs': ['reports/FIND-001.md']}, path=state_path)
+
+        data = self.call('status')['data']
+        self.assertEqual(
+            data['counts']['by_finding']['FIND-001']['status'], 'RUNNING')
+        self.assertEqual(data['counts']['findings_by_status']['RUNNING'], 1)
+        self.assertEqual(data['counts']['findings_by_status']['COMPLETED'], 0)
+        self.assertEqual(data['status'], 'RUNNING')
+        self.assertNotEqual(data['status'], 'COMPLETED')
+
+        for stage in ('static', 'dynamic', 'judge', 'report'):
+            state.checkpoint(
+                doc, 'FIND-001', stage, 'COMPLETED',
+                evidence={'refs': [f'{stage}/evidence.json']},
+                path=state_path)
+        completed = self.call('status')['data']
+        self.assertEqual(
+            completed['counts']['by_finding']['FIND-001']['status'],
+            'COMPLETED')
+        self.assertEqual(completed['status'], 'COMPLETED')
+
 
 class FailureAtomicityTests(CliRunsTestCase):
     def test_save_failures_remove_the_new_run_and_preserve_latest(self):
@@ -753,6 +993,53 @@ class FailureAtomicityTests(CliRunsTestCase):
         self.assertEqual(self.run_ids(), runs_before)
         self.assertEqual(self.call('status')['run_id'], first['run_id'])
         self.assertEqual(self.call('init')['run_id'] != first['run_id'], True)
+
+    @unittest.skipIf(not hasattr(os, 'geteuid') or os.geteuid() == 0,
+                     'requires a non-root POSIX user')
+    def test_read_only_workspace_without_runs_is_an_io_error(self):
+        workspace = self.default_workspace
+        workspace.mkdir()
+        os.chmod(workspace, 0o500)
+        try:
+            proc = self.invoke('init')
+        finally:
+            os.chmod(workspace, 0o755)
+        reply = reply_from(proc, code=4)
+        self.assertEqual(reply['errors'][0]['code'], 'IO_ERROR')
+        self.assertFalse((workspace / 'runs').exists())
+        self.assertFalse(self.latest_path().exists())
+        self.assertEqual(list(workspace.iterdir()), [])
+
+    def test_failure_after_latest_is_written_keeps_the_referenced_run(self):
+        import run_store
+        from unittest import mock
+
+        real_save = state.save
+
+        def save_then_fail(path, value):
+            result = real_save(path, value)
+            if Path(path).name == 'latest.json':
+                raise OSError('interrupted after installing the pointer')
+            return result
+
+        with mock.patch.object(state, 'save', save_then_fail):
+            with self.assertRaises(OSError):
+                run_store.initialize_run(
+                    project=str(self.project), cwd=str(self.root),
+                    environ=self.env)
+
+        latest = self.latest()
+        run_id = latest['run_id']
+        self.assertEqual(self.run_ids(), [run_id])
+        self.assertRegex(run_id, RUN_ID)
+        self.assertEqual(latest['projects'][latest['project_id']]['run_id'],
+                         run_id)
+        self.assertTrue(
+            (self.default_workspace / 'runs' / run_id / 'state.json')
+            .is_file())
+        self.assertEqual(self.call('status')['run_id'], run_id)
+        self.assertEqual(
+            self.call('status', '--run', run_id)['run_id'], run_id)
 
 
 class ConcurrencyTests(CliRunsTestCase):

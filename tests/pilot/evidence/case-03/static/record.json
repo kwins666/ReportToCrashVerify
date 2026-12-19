@@ -1,0 +1,31 @@
+{
+  "kind": "static",
+  "id": "C03-STATIC",
+  "finding_id": "FIND-003",
+  "version": "synthetic-v1",
+  "provenance": {
+    "kind": "STATIC_REVIEW",
+    "source": "synthetic pilot fixture (not a real review)"
+  },
+  "refs": [
+    "notes.txt"
+  ],
+  "static": {
+    "verdict": "LIKELY_TRUE",
+    "confidence": "MEDIUM",
+    "reason": "Synthetic likely true static sample for case 03; fabricated, not a real review.",
+    "supporting": [
+      {
+        "id": "SE-1",
+        "kind": "FACT",
+        "statement": "Synthetic source note for case 03; records are fixture data only.",
+        "refs": [
+          "notes.txt"
+        ],
+        "limitations": []
+      }
+    ],
+    "counter": [],
+    "unknown": []
+  }
+}

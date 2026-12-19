@@ -4,6 +4,46 @@ Load this reference for the judge/final-decision phase. The Python rules are
 deterministic; do not add a confidence score, probability, or new verdict
 category in prose.
 
+## Through the rtc CLI
+
+Locate the installed CLI from the manifest as in `SKILL.md`. Archive
+state-pinned evidence first with `rtc evidence FIND-### --file RECORD.json`
+and then call `rtc verdict FIND-### --project DIR --run RUN`.
+The CLI collects each branch from its state-pinned archive (never from a
+directory listing or report prose), checks finding/version/digests, adds
+detected `EVIDENCE_CONFLICT`, `VERSION_MISMATCH`, `INVALID_EVIDENCE_REFERENCE`
+or explicit host-recorded `MISSING_COUNTER_EVIDENCE_REVIEW`, counts only
+persisted valid independent-review archives for the finding+version, and calls
+`scheduler.final_decision`. A pending result is a successful business result
+(exit `0`):
+
+- `status: PENDING`, `verdict: null`, `persisted: false` when a branch has no
+  record yet; `pending` lists the missing branch work. No final verdict is
+  written.
+- `status: REVIEW_REQUIRED`, `verdict: REVIEW`, `basis: NONE`,
+  `review_required: true`, `persisted: false`, `reviews: 0` when a review
+  trigger exists (for example an evidence conflict). No `verdict.json` is
+  written; any stale final body is retracted to history before returning.
+  Archive one schema-valid `independent_review` record if an actually
+  independent review was possible, then call `rtc verdict` again. A
+  same-context re-check is never independent and must not be archived as
+  `HOST_CONFIRMED`.
+- `status: FINAL`, `verdict` one of the five final categories, `basis`
+  `BOTH|STATIC_ONLY|DYNAMIC_ONLY|NONE`, `persisted: true`, with `reviews`
+  equal to actual persisted review archives. After one unresolved independent
+  review the final result is `INCONCLUSIVE`/`NONE` with `review_reasons` and
+  `missing_info` preserved; never a second review, never an auto-confirmed
+  conflict. A limitation branch keeps its `FAILED|SKIPPED|BLOCKED` status and
+  nonblank limitation, branch verdict `null`, final `INCONCLUSIVE`/`NONE`.
+- `rtc validate` re-verifies archive digests, state pins, review bindings and
+  the recomputed final document. In an unbound run this is content-addressed
+  authentication only, not source freshness; `rtc fingerprint bind` is the
+  explicit opt-in for a real git baseline, and `refresh`/`resume` invalidate
+  known source changes. Do not fabricate a baseline or verdict body.
+
+The Python helpers below document the deterministic rules the CLI delegates
+to; an interactive host should not bypass the CLI archive/verdict boundary.
+
 ## Allowed values and meaning
 
 Static verdicts: `CONFIRMED`, `LIKELY_TRUE`, `INCONCLUSIVE`, `LIKELY_FALSE`,

@@ -1,0 +1,1 @@
+Synthetic limitation note for case 08; no static review was performed for this fixture.

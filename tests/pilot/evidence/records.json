@@ -1,0 +1,132 @@
+{
+  "version": 1,
+  "synthetic": true,
+  "source_version": "synthetic-v1",
+  "notice": "Synthetic archived-evidence inputs; no real review, execution, log, or vulnerability is represented.",
+  "cases": [
+    {
+      "case_id": "01",
+      "finding_id": "FIND-001",
+      "records": [
+        {
+          "kind": "static",
+          "path": "case-01/static/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-01/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "after_records"
+    },
+    {
+      "case_id": "02",
+      "finding_id": "FIND-002",
+      "records": [
+        {
+          "kind": "static",
+          "path": "case-02/static/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-02/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "after_records"
+    },
+    {
+      "case_id": "03",
+      "finding_id": "FIND-003",
+      "records": [
+        {
+          "kind": "static",
+          "path": "case-03/static/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-03/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "after_records"
+    },
+    {
+      "case_id": "04",
+      "finding_id": "FIND-004",
+      "records": [
+        {
+          "kind": "static",
+          "path": "case-04/static/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-04/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "after_records"
+    },
+    {
+      "case_id": "05",
+      "finding_id": "FIND-005",
+      "records": [
+        {
+          "kind": "static",
+          "path": "case-05/static/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-05/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "after_records"
+    },
+    {
+      "case_id": "06",
+      "finding_id": "FIND-006",
+      "records": [
+        {
+          "kind": "static",
+          "path": "case-06/static/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-06/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "after_records"
+    },
+    {
+      "case_id": "07",
+      "finding_id": "FIND-007",
+      "records": [
+        {
+          "kind": "static",
+          "path": "case-07/static/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-07/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "between_dynamic_and_review",
+      "review": {
+        "path": "case-07/independent_review/record.json",
+        "record_id": "C07-REVIEW"
+      }
+    },
+    {
+      "case_id": "08",
+      "finding_id": "FIND-008",
+      "records": [
+        {
+          "kind": "limitation",
+          "path": "case-08/static_limitation/record.json"
+        },
+        {
+          "kind": "dynamic",
+          "path": "case-08/dynamic/record.json"
+        }
+      ],
+      "verdict_calls": "after_records"
+    }
+  ]
+}

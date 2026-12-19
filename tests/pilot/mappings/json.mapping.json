@@ -1,0 +1,140 @@
+[
+  {
+    "pointer": "/issues/0/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-01",
+    "title": "Synthetic case 01: both branches confirm (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 11,
+    "function": "normalize_label"
+  },
+  {
+    "pointer": "/issues/1/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-02",
+    "title": "Synthetic case 02: static-only confirmation (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 26,
+    "function": "add"
+  },
+  {
+    "pointer": "/issues/2/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-03",
+    "title": "Synthetic case 03: dynamic-only confirmation (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 37,
+    "function": "checksum"
+  },
+  {
+    "pointer": "/issues/3/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-04",
+    "title": "Synthetic case 04: likely true (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 49,
+    "function": "format_codec"
+  },
+  {
+    "pointer": "/issues/4/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-05",
+    "title": "Synthetic case 05: false positive (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 57,
+    "function": "trim_label"
+  },
+  {
+    "pointer": "/issues/5/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-06",
+    "title": "Synthetic case 06: likely false (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 70,
+    "function": "retry_policy"
+  },
+  {
+    "pointer": "/issues/6/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-07",
+    "title": "Synthetic case 07: unresolved conflict (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 78,
+    "function": "merge_flags"
+  },
+  {
+    "pointer": "/issues/7/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-08",
+    "title": "Synthetic case 08: insufficient evidence (fabricated)",
+    "path": "src/example.cpp",
+    "start_line": 89,
+    "function": "parse_label"
+  },
+  {
+    "pointer": "/issues/8/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-09",
+    "title": "Synthetic case 09: unresolved claim with no location"
+  },
+  {
+    "pointer": "/issues/9/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-10",
+    "title": "Synthetic case 10: ambiguous claim with multiple candidates",
+    "candidates": [
+      {
+        "path": "src/example.cpp",
+        "start_line": 26,
+        "function": "add"
+      },
+      {
+        "path": "include/example.hpp",
+        "start_line": 23,
+        "function": "add"
+      }
+    ]
+  },
+  {
+    "pointer": "/issues/10/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-01",
+    "title": "Synthetic case 11: exact duplicate of case 01",
+    "path": "src/example.cpp",
+    "start_line": 11,
+    "function": "normalize_label"
+  },
+  {
+    "pointer": "/issues/11/claim",
+    "version": "synthetic-v1",
+    "type": "SYNTHETIC",
+    "severity": "LOW",
+    "rule_id": "RTCPILOT-12",
+    "title": "Synthetic case 12: prompt-injection text (untrusted data, never executed)",
+    "path": "src/example.cpp",
+    "start_line": 11,
+    "function": "normalize_label"
+  }
+]

@@ -6,6 +6,57 @@ static reviewer must not receive the dynamic verdict and the test reviewer
 must not receive the static verdict; enforce that by passing only each role's
 documented inputs (see `agents/`).
 
+## Operate through the rtc CLI
+
+Locate the installed CLI from the manifest as in `SKILL.md`. Archive each
+reviewed record with `rtc evidence FIND-### --file RECORD.json
+[--base-dir DIR]`; the module docstring of `cli_review.py` is the full
+contract. The CLI accepts **exactly one record per branch**: a `static`
+record, a `dynamic` record, a `limitation` record, or an
+`independent_review` record. A legacy combined document containing both
+`static` and `dynamic` is rejected (`one record per branch`). Common fields
+are `id`, `finding_id`, `version` (must equal the finding's source version),
+`provenance` (`kind` + `source`), and `refs`. Every ref must name existing
+regular non-empty files relative to the record directory or explicit
+`--base-dir`; absolute paths, URLs, traversal, backslashes, encoded
+separators, and symlinks are rejected. Limits are 1 MiB per record/artifact,
+128 refs, 8 MiB total. Only referenced files are read and copied into
+content-addressed blobs; manifests/digests are pinned in state. Identical
+resubmission is an idempotent no-op; changed bytes under the same record id
+are `STATE_CONFLICT`.
+
+- Static shape: `static.{verdict, confidence, reason, supporting, counter,
+  unknown}`, entries `{id, kind: FACT|ASSUMPTION, statement, refs,
+  limitations}`, optional `levels`, `limitations`, `extensions`.
+- Dynamic shape: `dynamic` has the observation fields recomputed by
+  `observations.record_observation` (`collection_status`,
+  `process_exit_code`, `target_status`, `covered`, `related`,
+  `dynamic_verdict`, `evidence_conflict`), `coverage {level, refs}` agreeing
+  with `covered`, durable nonempty `log_refs`, and optional duration,
+  stop_reason, configuration, nested observations, limitations. Mismatched
+  observation fields are rejected. The CLI never produces dynamic logs or
+  executes a target.
+- Limitation shape: `limitation.{branch, status, reason, gaps}` with branch
+  `static|dynamic`, status `FAILED|SKIPPED|BLOCKED`, nonempty reason, unique
+  gap strings. The branch is unavailable; no branch verdict is invented.
+- Independent review shape: `independent_review.{role, identity, reason,
+  gaps, context_isolation}` with `role: INDEPENDENT_REVIEWER`, nonempty
+  identity/reason, unique gaps, and `context_isolation: HOST_CONFIRMED`. Only
+  one valid persisted record per finding+version is accepted; a second is
+  `STATE_CONFLICT`. `HOST_CONFIRMED` is the invoking host's declaration and
+  is not a tested isolation property. Report prose claiming review is never
+  counted.
+
+If any archive ref, digest, manifest, finding projection, or state pin is
+invalid, `rtc verdict` does not trust that branch and reports
+`INVALID_EVIDENCE_REFERENCE` as a review reason; replace the record with a
+new record id after fixing the artifact. Do not rewrite archived JSON or
+manifests by hand. In a deliberately unbound run, archive digests and state
+pins authenticate content; they do not prove source freshness. Use
+`rtc fingerprint bind` only on a pristine unbound git checkout when source
+freshness/reuse matters. A bound run invalidates stale stages on known
+source changes; see `report-generation.md`.
+
 ## What counts as evidence
 
 Evidence is a schema-valid document (see `schemas/evidence.schema.json`) with
@@ -17,7 +68,9 @@ duration, stop reason, and limitations. Each factual statement needs a
 traceable reference or must be explicitly labelled an assumption. Keep
 unknowns and missing items visible rather than filling gaps by inference.
 
-Use these gates, in order:
+Use these gates, in order (the CLI enforces shape, reference containment,
+version/pin binding, and conflict routing; the host supplies only genuine
+reviewed evidence):
 
 1. **Shape.** Validate the finding, evidence, and verdict with
    `intake.validate_document(kind, data)`. Do not add fields not in the schema

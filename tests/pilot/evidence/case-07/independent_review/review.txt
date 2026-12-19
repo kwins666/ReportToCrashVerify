@@ -1,0 +1,1 @@
+Synthetic independent-review declaration for case 07; illustrative fixture only.

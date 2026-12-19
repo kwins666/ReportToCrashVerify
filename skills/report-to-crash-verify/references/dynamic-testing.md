@@ -166,26 +166,29 @@ reviewer must not receive the static verdict.
 
 ## Evidence document and checkpoints
 
-Save the dynamic evidence document at
-`findings/<finding-id>/dynamic/result.json` and validate it with
-`intake.validate_document("evidence", document)`. It must include a
-`dynamic` review conforming to `schemas/evidence.schema.json`: an observation
-with the required keys above (plus optional `coverage`), and optional
-`duration_ms`, `stop_reason`, `log_refs`, `limitations`, `environment`,
-`configuration`, `observations`, and `extensions`. `log_refs` must point to
-durable, non-empty log artifacts actually produced; a list alone is not proof.
-Record actual sanitizer/config settings, effective limitations, covered
-functions/lines/unknown, duration, stop reason, and raw exit code.
+Create one standalone JSON evidence **record** with a `dynamic` review and
+archive it through the installed CLI (never hand-write run artifacts or mix a
+static branch into the same document):
 
-As with static evidence, the schema document's string source `version` and
-its citation `refs` are distinct from the `state` stage checkpoint envelope.
-Call `state.complete_stage(run_state, finding_id, "dynamic",
-refs=["findings/<id>/dynamic/result.json", "logs/<actual-log>"],
-evidence={...}, path=state_path)`; state stamps its numeric version and stage
-fingerprint and requires a non-empty ref list. Before reusing, call
-`state.stage_is_reusable` with a validator that checks the schema document,
-finding/version, and log files. Never claim execution without those durable
-logs and records. Missing logs mean the execution claim is unsupported.
+```bash
+"$RTC_PY" "$RTC_ENTRY" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
+```
+
+The record must conform to `schemas/evidence.schema.json` and the one
+record-per-branch contract in `evidence-review.md`: common `id`, `finding_id`,
+source `version` string, `provenance`, `refs`, plus `dynamic` with the
+observation keys above (the CLI recomputes `dynamic_verdict` and
+`evidence_conflict` from the five inputs), optional `coverage {level, refs}`
+that must agree with `covered`, nonempty `log_refs`, and optional
+`duration_ms`, `stop_reason`, `limitations`, `environment`, `configuration`,
+`observations`, `extensions`. `log_refs` and top-level refs must name durable,
+non-empty regular log artifacts actually produced by the approved service;
+the CLI copies them into content-addressed archive blobs and pins digests.
+A list, report claim, or schema-valid JSON without such files is not proof.
+Record actual sanitizer/config settings, effective limitations, covered
+functions/lines/unknown, duration, stop reason, and raw exit code. Never
+claim execution without those durable logs and records; missing logs mean the
+execution claim is unsupported and should become a limitation record.
 
 Redaction is the caller's responsibility: logs, source excerpts, paths, and
 free text may contain secrets or personal data. Redact before any public
@@ -195,10 +198,12 @@ structural guard; `log_ref` and other reference text are not sanitized.
 ## Failure isolation
 
 One blocked, skipped, or failed finding does not block independent findings.
-Record a non-blank limitation in the stage error (or leave BLOCKED for a user
-decision); a terminal limitation resolves judge readiness structurally but is
-never reusable evidence and never confirmation. A failed build or collection
-is a recorded gap, not a reproduced vulnerability. Preserve the exact error
+Archive a `kind: "limitation"` record for branch `dynamic` with status
+`FAILED`, `SKIPPED`, or `BLOCKED`, nonblank `reason`, and `gaps` through
+`rtc evidence`; leave `BLOCKED` for a user decision. A terminal limitation
+resolves judge readiness structurally but is never reusable evidence and
+never confirmation. A failed build or collection is a recorded gap, not a
+reproduced vulnerability. Preserve the exact error
 for retry decisions: use `scheduler.record_attempt` before another attempt,
 and stop on the same error twice without new evidence. Any schema error is
 isolated to that record; never silently rewrite or fabricate it.

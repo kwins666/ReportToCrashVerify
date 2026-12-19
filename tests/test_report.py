@@ -2,6 +2,7 @@ import json
 import sys
 import unittest
 from copy import deepcopy
+from pathlib import Path
 from types import MappingProxyType
 
 import report as report_module
@@ -497,8 +498,9 @@ class ReportRenderingTests(unittest.TestCase):
                        '<body>', '<main>', '<h1>Evidence summary</h1>'):
             self.assertIn(marker, document)
         self.assertEqual(document.count('<html'), 1)
-        self.assertEqual(document.count('<script'), 1)
-        self.assertEqual(document.count('</script>'), 1)
+        # One JSON data block plus one inline, local-only application script.
+        self.assertEqual(document.count('<script'), 2)
+        self.assertEqual(document.count('</script>'), 2)
         self.assertEqual(document.count('data-rows'), 1)
         for forbidden in ('<link', '<img', '<iframe', '<object', '<embed',
                           '@import', 'url(', 'http://', 'https://'):
@@ -535,8 +537,8 @@ class ReportRenderingTests(unittest.TestCase):
         self.assertNotIn('<img', document)
         self.assertNotIn('<svg', document)
         self.assertNotIn('<b>', document)
-        self.assertEqual(document.count('<script'), 1)
-        self.assertEqual(document.count('</script>'), 1)
+        self.assertEqual(document.count('<script'), 2)
+        self.assertEqual(document.count('</script>'), 2)
         self.assertIn('&lt;script&gt;', document)
         self.assertIn('&lt;/script&gt;', document)
         self.assertIn('&lt;img src=x onerror=alert(1)&gt;', document)
@@ -739,3 +741,197 @@ class ReportLogRedactionTests(unittest.TestCase):
         for name in ('md', 'html'):
             self.assertIn('logs/run-1.txt#L2', out[name])
             self.assertIn('sec-1', out[name])
+
+
+class ReportMetadataTests(unittest.TestCase):
+    def test_metadata_is_optional_copied_and_displayed(self):
+        rows = [{
+            'id': 'FIND-001', 'title': 'Primary',
+            'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH',
+        }]
+        default = render(rows)
+        default_payload = json.loads(default['json'])
+        self.assertEqual(set(default_payload), {'summary', 'rows'})
+        self.assertNotIn('## Metadata', default['md'])
+        self.assertNotIn('<h2>Metadata</h2>', default['html'])
+
+        metadata = {
+            'report_version': 'report-v1',
+            'environment': {
+                'isolation': 'specified_isolated', 'network': 'disabled',
+            },
+            'elapsed_seconds': 37,
+        }
+        before = deepcopy(metadata)
+        out = render(rows, metadata=metadata)
+        payload = json.loads(out['json'])
+        self.assertEqual(set(payload), {'summary', 'rows', 'metadata'})
+        self.assertEqual(payload['metadata'], metadata)
+        self.assertEqual(payload['summary'], default_payload['summary'])
+        self.assertEqual(payload['rows'], default_payload['rows'])
+        self.assertEqual(metadata, before)
+        self.assertEqual(embedded_payload(out['html']), payload)
+        self.assertIn('## Metadata', out['md'])
+        self.assertIn('<h2>Metadata</h2>', out['html'])
+        for name in ('md', 'html'):
+            for value in ('report-v1', 'network', '37'):
+                self.assertIn(value, out[name])
+        # Markdown escapes underscores in free text and metadata keys.
+        self.assertIn('specified\\_isolated', out['md'])
+        self.assertIn('elapsed\\_seconds', out['md'])
+        for value in ('specified_isolated', 'elapsed_seconds'):
+            self.assertIn(value, out['html'])
+
+    def test_metadata_values_are_escaped_in_markdown_and_html(self):
+        metadata = {
+            '<img src=x onerror=alert(1)>':
+                '</script><script>alert(2)</script>',
+            'nested': {'note': '<svg onload=alert(3)> "quoted" 中文'},
+        }
+        out = render(
+            [{'id': 'FIND-001', 'title': 'A'}], metadata=metadata)
+        self.assertEqual(json.loads(out['json'])['metadata'], metadata)
+        for name in ('md', 'html'):
+            self.assertNotIn('<img', out[name])
+            self.assertNotIn('<svg', out[name])
+            self.assertNotIn('</script><script>', out[name])
+            self.assertIn('&lt;img src=x onerror=alert(1)&gt;', out[name])
+            self.assertIn('中文', out[name])
+        self.assertEqual(out['html'].count('<script'), 2)
+        self.assertEqual(out['html'].count('</script>'), 2)
+
+    def test_metadata_is_validated_and_rejected_when_not_json_safe(self):
+        rows = [{'id': 'FIND-001', 'title': 'A'}]
+        for bad in ([], 'text', 7, True):
+            with self.subTest(metadata=bad):
+                with self.assertRaisesRegex(ValueError, 'metadata'):
+                    render(rows, metadata=bad)
+        for bad in ({'number': float('nan')}, {'value': object()},
+                    {1: 'non-string key'}, {'bad': '\ud800'}):
+            with self.subTest(metadata=bad):
+                with self.assertRaisesRegex(ValueError, 'metadata'):
+                    render(rows, metadata=bad)
+
+
+class ReportFindingMarkdownTests(unittest.TestCase):
+    def test_finding_template_helper_returns_safe_single_finding_markdown(self):
+        row = {
+            'id': 'FIND-002',
+            'title': ('Finding https://example.invalid/a '
+                      '</script><img src=x onerror=alert(1)>'),
+            'duplicate_of': 'FIND-001',
+            'final_verdict': 'INCONCLUSIVE',
+            'confirmation_type': 'NONE',
+            'confidence': 'LOW',
+            'static_verdict': 'CONFIRMED',
+            'dynamic_verdict': 'INCONCLUSIVE',
+            'description': ('Line one\n<script>alert(1)</script> '
+                            '[link](javascript:alert(1))'),
+            'locations': [{
+                'path': 'src/a.c', 'function': 'parse',
+                'start_line': 10, 'end_line': 12,
+            }],
+            'supporting': ['proof *bold* <script>alert(1)</script>'],
+            'counter': ['counter <img src=x>'],
+            'unknowns': ['unknown `value`'],
+            'limitations': ['https://example.invalid/limit'],
+            'evidence_refs': ['refs/a.json'],
+            'log_refs': ['logs/a.txt'],
+        }
+        markdown = report_module.render_finding(row)
+        self.assertIsInstance(markdown, str)
+        for value in ('FIND-002', 'FIND-001', 'CONFIRMED',
+                      'INCONCLUSIVE', 'src/a.c', 'parse', '12',
+                      'proof', 'counter', 'unknown', 'logs/a.txt'):
+            self.assertIn(value, markdown)
+        self.assertNotIn('<', markdown)
+        self.assertNotIn('<img', markdown)
+        self.assertNotIn('<script', markdown)
+        self.assertIn('&lt;script&gt;', markdown)
+        self.assertIn('`https://example.invalid/a`', markdown)
+        self.assertIn('\\[link\\]', markdown)
+        # A single-finding detail view can show a duplicate whose primary is
+        # not part of this one-row view; the link is displayed, not resolved.
+        self.assertIn('Duplicate of: FIND-001', markdown)
+        self.assertNotIn('## Metadata', markdown)
+
+    def test_finding_template_helper_validates_its_input(self):
+        for bad in ([], 'row', {'id': 'FIND-001'},
+                    {'id': 'FIND-001', 'title': 'A',
+                     'duplicate_of': 'FIND-001'}):
+            with self.subTest(row=bad):
+                with self.assertRaisesRegex(ValueError, 'row'):
+                    report_module.render_finding(bad)
+        with self.assertRaisesRegex(ValueError, 'row'):
+            report_module.render_finding({
+                'id': 'FIND-001', 'title': 'A',
+                'nested': {'bad': float('nan')},
+            })
+
+
+class ReportTemplateSourceTests(unittest.TestCase):
+    def test_templates_are_static_offline_and_html_has_one_data_slot(self):
+        templates = (Path(report_module.__file__).resolve().parent.parent
+                     / 'templates')
+        for name in ('summary.html', 'summary.md', 'finding.md'):
+            with self.subTest(template=name):
+                path = templates / name
+                self.assertTrue(path.is_file())
+                self.assertGreater(path.stat().st_size, 0)
+        html_template = (templates / 'summary.html').read_text('utf-8')
+        self.assertEqual(html_template.count('<!--DATA-->'), 1)
+        self.assertIn('{{METADATA_HTML}}', html_template)
+        markdown_template = (templates / 'summary.md').read_text('utf-8')
+        self.assertIn('{{METADATA_SECTION}}', markdown_template)
+        finding_template = (templates / 'finding.md').read_text('utf-8')
+        self.assertIn('{{ROW_JSON}}', finding_template)
+        document = render([{'id': 'FIND-001', 'title': 'A'}])['html']
+        self.assertNotIn('<!--DATA-->', document)
+        self.assertEqual(document.count('data-rows'), 1)
+
+
+class ReportInteractiveHtmlTests(unittest.TestCase):
+    def test_offline_ui_hooks_and_safe_javascript_are_present(self):
+        rows = [
+            {'id': 'FIND-001', 'title': 'Primary',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH',
+             'confidence': 'HIGH', 'type': 'heap-buffer-overflow',
+             'description': 'parser description',
+             'locations': [{'path': 'src/parser.c',
+                            'function': 'parse_hdr', 'start_line': 42}],
+             'static_verdict': 'CONFIRMED', 'dynamic_verdict': 'REPRODUCED',
+             'supporting': ['proof'], 'counter': ['counter'],
+             'unknowns': ['unknown'], 'limitations': ['limit'],
+             'evidence_refs': ['findings/FIND-001/static/result.json'],
+             'log_refs': ['logs/FIND-001.txt']},
+            {'id': 'FIND-002', 'title': 'Duplicate copy',
+             'duplicate_of': 'FIND-001',
+             'final_verdict': 'CONFIRMED', 'confirmation_type': 'BOTH',
+             'confidence': 'HIGH'},
+        ]
+        document = render(rows)['html']
+        for hook in ('id="filter-verdict"', 'id="filter-confirmation"',
+                     'id="filter-confidence"', 'id="filter-category"',
+                     'id="search-input"', 'id="sort-key"',
+                     'id="sort-direction"', 'id="export-json"',
+                     'id="reset-filters"', 'id="detail-panel"',
+                     'id="records-body"', 'id="result-count"',
+                     'id="records-table"'):
+            with self.subTest(hook=hook):
+                self.assertIn(hook, document)
+        for token in ('textContent', 'createElement', 'URL.createObjectURL',
+                      'reference_closure_ids', 'original_summary_preserved',
+                      'subset', 'Blob', 'aria-live="polite"'):
+            with self.subTest(token=token):
+                self.assertIn(token, document)
+        for forbidden in ('innerHTML', 'outerHTML', 'insertAdjacentHTML',
+                          'document.write', 'eval(', 'new Function',
+                          'fetch(', 'XMLHttpRequest', 'WebSocket',
+                          'sendBeacon', 'localStorage', 'sessionStorage'):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, document)
+        self.assertEqual(document.count('<script'), 2)
+        self.assertEqual(document.count('data-rows'), 1)
+        self.assertIn('for="search-input"', document)
+        self.assertIn('<th scope="col">Details</th>', document)
+        self.assertIn('aria-controls="detail-panel"', document)

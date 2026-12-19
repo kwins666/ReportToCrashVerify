@@ -1,0 +1,326 @@
+[
+  {
+    "id": "FIND-001",
+    "title": "[SYNTHETIC] Heap-buffer-overflow in parse_header",
+    "synthetic": true,
+    "note": "Synthetic public example fixture; no real finding or project.",
+    "description": "Synthetic fixture: a header length is copied into a fixed buffer without a bounds check. No real project is referenced.",
+    "source": "SARIF",
+    "source_ref": "/runs/0/results/0",
+    "version": "example-report-v1",
+    "readiness": "READY",
+    "classification": {
+      "type": "heap-buffer-overflow",
+      "cwe": [
+        "CWE-787"
+      ],
+      "severity": "HIGH",
+      "rule_id": "SYNTH-R1"
+    },
+    "locations": [
+      {
+        "path": "synthetic/parser.c",
+        "function": "parse_header",
+        "role": "primary",
+        "start_line": 42,
+        "start_column": 5,
+        "end_line": 42,
+        "end_column": 23
+      }
+    ],
+    "duplicate_of": null,
+    "final_verdict": "CONFIRMED",
+    "confirmation_type": "BOTH",
+    "basis": "BOTH",
+    "confidence": "HIGH",
+    "static_verdict": "CONFIRMED",
+    "dynamic_verdict": "REPRODUCED",
+    "evidence_conflict": false,
+    "review_reasons": [],
+    "missing_info": [],
+    "reason": "Synthetic static and dynamic evidence both support the claim.",
+    "static_status": "COMPLETED",
+    "dynamic_status": "COMPLETED",
+    "static_reason": "Synthetic static review: the header length reaches the copy without a bounds check.",
+    "supporting": [
+      "Synthetic review: the header length is attacker-controlled.",
+      "Synthetic report: the copy writes into a fixed-size buffer."
+    ],
+    "counter": [],
+    "unknowns": [
+      "Synthetic review did not model allocator rounding."
+    ],
+    "limitations": [
+      "Synthetic fixture only; no real code was reviewed.",
+      "Synthetic dynamic record; no target program was executed."
+    ],
+    "evidence_refs": [
+      "examples/synthetic/FIND-001/static.json",
+      "examples/synthetic/FIND-001/dynamic.json",
+      "examples/synthetic/FIND-001/verdict.json"
+    ],
+    "log_refs": [
+      "examples/synthetic/logs/FIND-001-test.log"
+    ]
+  },
+  {
+    "id": "FIND-002",
+    "title": "[SYNTHETIC] Use-after-free in parse_record",
+    "synthetic": true,
+    "note": "Synthetic public example fixture; no real finding or project.",
+    "description": "Synthetic fixture: a freed record is read on an error path. No real project is referenced.",
+    "source": "SARIF",
+    "source_ref": "/runs/0/results/2",
+    "version": "example-report-v1",
+    "readiness": "READY",
+    "classification": {
+      "type": "use-after-free",
+      "cwe": [
+        "CWE-416"
+      ],
+      "severity": "HIGH",
+      "rule_id": "SYNTH-R2"
+    },
+    "locations": [
+      {
+        "path": "synthetic/parser.c",
+        "function": "parse_record",
+        "role": "primary",
+        "start_line": 88,
+        "start_column": 5,
+        "end_line": 88,
+        "end_column": 23
+      }
+    ],
+    "duplicate_of": null,
+    "final_verdict": "LIKELY_TRUE",
+    "confirmation_type": "NONE",
+    "basis": "NONE",
+    "confidence": "MEDIUM",
+    "static_verdict": "LIKELY_TRUE",
+    "dynamic_verdict": "NOT_REPRODUCED",
+    "evidence_conflict": false,
+    "review_reasons": [],
+    "missing_info": [
+      "The synthetic test did not exercise the reported error path."
+    ],
+    "reason": "Static evidence is suggestive, while the dynamic test covered the target and did not reproduce.",
+    "static_status": "COMPLETED",
+    "dynamic_status": "COMPLETED",
+    "static_reason": "Synthetic static review: the read after free is plausible but the caller invariant is only partly modelled.",
+    "supporting": [
+      "Synthetic review: the error path reads the freed record."
+    ],
+    "counter": [],
+    "unknowns": [
+      "The synthetic caller contract is incomplete."
+    ],
+    "limitations": [
+      "Synthetic fixture only; no real code was reviewed.",
+      "Synthetic dynamic record; no target program was executed."
+    ],
+    "evidence_refs": [
+      "examples/synthetic/FIND-002/static.json",
+      "examples/synthetic/FIND-002/dynamic.json",
+      "examples/synthetic/FIND-002/verdict.json"
+    ],
+    "log_refs": [
+      "examples/synthetic/logs/FIND-002-test.log"
+    ]
+  },
+  {
+    "id": "FIND-003",
+    "title": "[SYNTHETIC] Null dereference in api_open",
+    "synthetic": true,
+    "note": "Synthetic public example fixture; no real finding or project.",
+    "description": "Synthetic fixture: a null pointer is dereferenced on an API open path. No real project is referenced.",
+    "source": "MARKDOWN",
+    "source_ref": "synthetic-report.md#L20-L24",
+    "version": "example-report-v1",
+    "readiness": "READY",
+    "classification": {
+      "type": "null-dereference",
+      "cwe": [
+        "CWE-476"
+      ],
+      "severity": "MEDIUM",
+      "rule_id": "SYNTH-MARKDOWN-1"
+    },
+    "locations": [
+      {
+        "path": "synthetic/api.c",
+        "function": "api_open",
+        "role": "primary",
+        "start_line": 12,
+        "start_column": 5,
+        "end_line": 12,
+        "end_column": 23
+      }
+    ],
+    "duplicate_of": null,
+    "final_verdict": "INCONCLUSIVE",
+    "confirmation_type": "NONE",
+    "basis": "NONE",
+    "confidence": "LOW",
+    "static_verdict": "CONFIRMED",
+    "dynamic_verdict": "INCONCLUSIVE",
+    "evidence_conflict": true,
+    "review_reasons": [
+      "EVIDENCE_CONFLICT"
+    ],
+    "missing_info": [
+      "Reliable non-coverage conflicts with the related anomaly claim."
+    ],
+    "reason": "An independent review could not resolve conflicting dynamic evidence; the claim remains inconclusive.",
+    "static_status": "COMPLETED",
+    "dynamic_status": "COMPLETED",
+    "static_reason": "Synthetic static review: the pointer can be null on the failing allocation path.",
+    "supporting": [
+      "Synthetic review: the failing allocation leaves the pointer null."
+    ],
+    "counter": [
+      "Synthetic dynamic record: reliable coverage says the target was not covered."
+    ],
+    "unknowns": [
+      "The synthetic independent review could not reconcile coverage with the reported anomaly."
+    ],
+    "limitations": [
+      "Synthetic fixture only; no real code was reviewed.",
+      "Synthetic dynamic record; no target program was executed."
+    ],
+    "evidence_refs": [
+      "examples/synthetic/FIND-003/static.json",
+      "examples/synthetic/FIND-003/dynamic.json",
+      "examples/synthetic/FIND-003/verdict.json"
+    ],
+    "log_refs": [
+      "examples/synthetic/logs/FIND-003-test.log"
+    ]
+  },
+  {
+    "id": "FIND-004",
+    "title": "[SYNTHETIC] Integer overflow in limits_check",
+    "synthetic": true,
+    "note": "Synthetic public example fixture; no real finding or project.",
+    "description": "Synthetic fixture: a size calculation is reported to overflow. No real project is referenced.",
+    "source": "MARKDOWN",
+    "source_ref": "synthetic-report.md#L40-L44",
+    "version": "example-report-v1",
+    "readiness": "READY",
+    "category": "integer-overflow",
+    "classification": {
+      "type": "integer-overflow",
+      "cwe": [
+        "CWE-190"
+      ],
+      "severity": "LOW",
+      "rule_id": "SYNTH-MARKDOWN-2"
+    },
+    "locations": [
+      {
+        "path": "synthetic/limits.c",
+        "function": "limits_check",
+        "role": "primary",
+        "start_line": 55,
+        "start_column": 5,
+        "end_line": 55,
+        "end_column": 23
+      }
+    ],
+    "duplicate_of": null,
+    "final_verdict": "LIKELY_FALSE",
+    "confirmation_type": "NONE",
+    "basis": "NONE",
+    "confidence": "MEDIUM",
+    "static_verdict": "LIKELY_FALSE",
+    "dynamic_verdict": "NOT_COVERED",
+    "evidence_conflict": false,
+    "review_reasons": [],
+    "missing_info": [
+      "The dynamic target was not covered."
+    ],
+    "reason": "Static review found a clamp; the dynamic target was not covered, so no positive dynamic claim is made.",
+    "static_status": "COMPLETED",
+    "dynamic_status": "COMPLETED",
+    "static_reason": "Synthetic static review: a clamp keeps the length in range.",
+    "supporting": [],
+    "counter": [
+      "Synthetic review: a bounds clamp prevents the reported overflow."
+    ],
+    "unknowns": [
+      "The synthetic fallback branch was not reviewed."
+    ],
+    "limitations": [
+      "Synthetic fixture only; no real code was reviewed.",
+      "Synthetic dynamic record; no target program was executed."
+    ],
+    "evidence_refs": [
+      "examples/synthetic/FIND-004/static.json",
+      "examples/synthetic/FIND-004/dynamic.json",
+      "examples/synthetic/FIND-004/verdict.json"
+    ],
+    "log_refs": [
+      "examples/synthetic/logs/FIND-004-test.log"
+    ]
+  },
+  {
+    "id": "FIND-005",
+    "title": "[SYNTHETIC] Duplicate claim for the parse_header issue",
+    "synthetic": true,
+    "note": "Synthetic duplicate fixture; it inherits references from FIND-001 and is not counted.",
+    "description": "Synthetic fixture duplicate of FIND-001 from another report section. No real project is referenced.",
+    "source": "SARIF",
+    "source_ref": "/runs/0/results/1",
+    "version": "example-report-v1",
+    "readiness": "READY",
+    "classification": {
+      "type": "heap-buffer-overflow",
+      "cwe": [
+        "CWE-787"
+      ],
+      "severity": "HIGH",
+      "rule_id": "SYNTH-R1"
+    },
+    "locations": [
+      {
+        "path": "synthetic/parser.c",
+        "function": "parse_header",
+        "role": "primary",
+        "start_line": 42,
+        "start_column": 5,
+        "end_line": 42,
+        "end_column": 23
+      }
+    ],
+    "duplicate_of": "FIND-001",
+    "final_verdict": "CONFIRMED",
+    "confirmation_type": "BOTH",
+    "basis": "BOTH",
+    "confidence": "HIGH",
+    "static_verdict": "CONFIRMED",
+    "dynamic_verdict": "REPRODUCED",
+    "evidence_conflict": false,
+    "review_reasons": [],
+    "missing_info": [],
+    "reason": "Duplicate of FIND-001; verdict fields are inherited for display only.",
+    "static_status": "COMPLETED",
+    "dynamic_status": "COMPLETED",
+    "static_reason": "Inherited from FIND-001 for display only.",
+    "supporting": [
+      "Inherited from FIND-001 for display only."
+    ],
+    "counter": [],
+    "unknowns": [],
+    "limitations": [
+      "Synthetic duplicate fixture; no independent review was performed."
+    ],
+    "evidence_refs": [
+      "examples/synthetic/FIND-001/static.json",
+      "examples/synthetic/FIND-001/dynamic.json",
+      "examples/synthetic/FIND-001/verdict.json"
+    ],
+    "log_refs": [
+      "examples/synthetic/logs/FIND-001-test.log"
+    ]
+  }
+]

@@ -1,0 +1,550 @@
+# Usage guide
+
+This guide describes the **offline MVP** in the current repository. It covers
+the Python APIs, the authorization gate, state/recovery behavior, the three
+report formats, and the standalone HTML UI. Every example here is a local
+record operation: nothing in this guide runs a build, target, fuzzer, agent or
+network service.
+
+**There is no CLI and no live test/fuzz executor in this revision.** Set
+`PYTHONPATH` to the scripts directory and use the project's approved Python
+interpreter (`.venv/bin/python` here):
+
+```bash
+export PYTHONPATH="$PWD/skills/report-to-crash-verify/scripts"
+```
+
+The only non-standard dependencies are the pinned `jsonschema` and `PyYAML`
+entries in `requirements.txt`. See the README for setup and test commands.
+
+## 1. Review modes
+
+The workflow has two caller-supplied modes. They are workflow policy labels;
+the Python helpers do not implement a prompt loop or automatically ask the
+user.
+
+- **`interactive`** — ask before parsing, independent review, execution and
+  verdict stages. In the execution gate this mode needs explicit
+  `authorized=True` confirmation even for an isolated environment.
+- **`auto`** — proceed only through already-authorized steps. It may proceed in
+  a verified user-specified or existing isolated environment without a new
+  confirmation, but it still stops for host use, missing authorization,
+  ambiguity, conflicts, or anything out of scope.
+
+Host execution is forbidden by default in both modes. A missing or malformed
+environment, unverified isolation/resource limits, or a missing compliant test
+entry is not a reason to guess: record the precise non-executable gate decision
+and pause or record a limitation. The gate request has no command field, and
+report text must never be converted into a command.
+
+## 2. Inputs, normalization, and schemas
+
+Keep an immutable copy of the source report under the run's `input/` directory
+and keep its digest in the run fingerprint. Use these intake adapters from
+`intake.py`:
+
+- `normalize_sarif(doc, *, version=None, origin='REPORT', supplements=())`
+  walks SARIF runs/results. A result message may be `message.text` or, when text
+  is absent/blank, `message.markdown`; the exact selected text is preserved.
+  Missing messages are returned as unresolved diagnostics, not invented text.
+  A rule/type/CWE and every source location are needed before an identity is
+  attached; external URIs are never dereferenced and unsafe paths are rejected.
+- `normalize_json(doc, requests, *, version=None, origin='REPORT',
+  supplements=())` takes `(json_pointer, context)` pairs or mappings with
+  `pointer`/`context`. A missing or non-string pointer target is a diagnostic.
+- `normalize_markdown(segments, ...)` / `normalize_text(segments, ...)` accept
+  role-extracted segments with `source_ref` and exact `original_text` (or
+  `text`) plus optional `context`. Nothing is guessed from prose; the caller
+  supplies the source locations, type/CWE/rule, title and description context.
+- Lower-level `sarif_claim`, `json_claim`, `markdown_claim`, `text_claim`, and
+  `normalize_claims` build and register candidates. Passing *all* candidates in
+  one `normalize_claims` call preserves one global ID sequence.
+- The result is an `IntakeResult` with `.findings` and `.unresolved` (and
+  `.as_dict()`). Unresolved items have an explicit reason/readiness and must
+  not be presented as reviewed findings.
+
+Useful context keys include `version`, `title`, `description`,
+`classification` (type/CWE/rule/severity/etc.), `locations`/`location`,
+`report_evidence`, `origin`, `supplements`, `extensions`, `ambiguity`, and
+`rejected_locations`. Paths must be safe project-relative paths; line numbers
+are never inferred. Keep original claims, evidence, and verdicts separate.
+
+Validate with the local schemas:
+
+```python
+from intake import normalize_sarif, validate_document, validate_verdict
+
+result = normalize_sarif(sarif_doc, version="source-rev-123")
+for finding in result.findings:
+    validate_document("finding", finding)   # local Draft 2020-12 schema
+```
+
+`validate_document(kind, data)` accepts `finding`, `evidence`, or `verdict`.
+`load_schema(kind)` loads the local schema; only local `$ref` values are
+resolved. The finding schema requires the fields listed in
+`schemas/finding.schema.json`; evidence and verdict schemas include cross-field
+rules. `validate_verdict(data)` is the verdict shortcut. Invalid data raises a
+`jsonschema.ValidationError`; do not repair an invalid record silently.
+
+Readiness (`READY`, `PARTIAL`, `AMBIGUOUS`, `UNRESOLVED`) describes
+reviewability, not truth. An exact-text duplicate is merged only with a complete
+equal canonical identity; uncertain context does not merge.
+
+## 3. Evidence, observations, and verdicts
+
+`observations.record_observation(collection_status, process_exit_code,
+target_status, covered, related)` records one dynamic observation without
+running anything. It returns:
+
+```python
+{
+  "collection_status": ...,       # COMPLETED | FAILED | INTERRUPTED
+  "process_exit_code": ...,       # int or None, kept separate from collection
+  "target_status": ...,           # normalized execution status
+  "covered": ...,                 # True | False | None
+  "related": ...,                 # True | False | None
+  "dynamic_verdict": ...,         # one of observations.DYNAMIC_VERDICTS
+  "evidence_conflict": ...,       # exact bool
+}
+```
+
+`covered=True` means the **target logic** was reliably covered. A function hit,
+partial coverage, or unknown line coverage is not reliable target coverage
+(use `observations.coverage_flag(level)`); reliable non-coverage is `False`.
+`related` is the independently reviewed judgement that an observed anomaly is
+this finding's target. `observations.assess(...)`/`classify(...)` implement the
+conservative matrix. In particular, `related=True` with reliable
+`covered=False` is **INCONCLUSIVE with `evidence_conflict=True`** and must not
+be reported as reproduced. Unknown coverage is not conflict and is not
+`NOT_REPRODUCED`.
+
+Static review evidence is recorded in the `static` review shape of
+`schemas/evidence.schema.json`; dynamic evidence is the `dynamic` review shape.
+Save them under `findings/<id>/static/result.json` and
+`findings/<id>/dynamic/result.json` and validate each with
+`validate_document("evidence", doc)`. Dynamic `log_refs` must name durable,
+non-empty log files actually produced by the approved service; a list alone is
+not proof.
+
+Verdict helpers:
+
+- `verdict.decide(static, dynamic, *, evidence_conflict=False,
+  review_reasons=())` returns a `(verdict, basis)` pair from the five final
+  categories or the internal `REVIEW` action.
+- `verdict.decide_assessment(static, assessment)` is preferred when you
+  already have `{'verdict': ..., 'evidence_conflict': ...}`; it does not drop
+  the conflict flag.
+- `verdict.resolve_assessment(static, assessment, *,
+  independent_review_done=False, missing_info=())` returns `verdict`, `basis`,
+  `review_required`, `review_reasons`, and `missing_info`. A first unresolved
+  review is `REVIEW`/`NONE`; after the single independent review it is
+  `INCONCLUSIVE`/`NONE`, preserving reasons and gaps. It never promotes an
+  unresolved conflict to a confirmed result.
+- `scheduler.final_decision(static_verdict, assessment, *, reviews=0,
+  missing_info=(), limitations=None, branch_statuses=None,
+  independent_review_available=True)` is the usual final wrapper. With
+  `independent_review_available=False`, a same-context re-check cannot count as
+  the independent review; an unresolved review becomes `INCONCLUSIVE` and
+  `INDEPENDENT_REVIEW_UNAVAILABLE` is added to `missing_info`.
+- `scheduler.next_action(static, dynamic, unresolved, reviews, ...)` is the
+  orchestration decision helper (`WAIT`, `BLOCKED`, `REVIEW`, `INCONCLUSIVE`,
+  `DECIDE`). It never computes the final verdict.
+
+Only `CONFIRMED` may use `STATIC_ONLY`, `DYNAMIC_ONLY`, or `BOTH`; every other
+final verdict uses `NONE`. `REVIEW` is an internal action, never a category in
+the five-way distribution. Confidence is `HIGH`/`MEDIUM`/`LOW` support for the
+current conclusion, not a probability. A terminal `FAILED`, `SKIPPED`, or
+`BLOCKED` branch does not get an invented branch verdict; use its status and a
+nonblank limitation, and the final result stays `INCONCLUSIVE`/`NONE`.
+
+## 4. Authorization gate and scheduling
+
+Before planning or performing any dynamic step, call
+`policy.execution_gate(request)`. The request accepts exactly these keys (no
+`command`, report text, or unknown key):
+
+```python
+import policy
+
+gate = policy.execution_gate({
+    "mode": "AUTO",                       # AUTO | INTERACTIVE
+    "environment": "specified_isolated",  # specified_isolated | existing_isolated | host | unknown
+    "authorized": False,                  # explicit confirmation/host authorization
+    "isolation_verified": True,           # reliable capability evidence
+    "test_available": True,               # an approved compliant entry exists
+    "service_required": False,
+    "service_available": None,
+})
+
+if gate["decision"] == policy.ALLOW:
+    ...  # only here may execution be considered at all
+else:
+    reason = gate["reason"]
+```
+
+Never use `if gate:`: the mapping is always truthy. Only
+`gate["decision"] == policy.ALLOW` permits execution. Keep the non-allow
+decisions distinct:
+
+- `policy.NEED_AUTHORIZATION` asks for explicit user authorization (including
+  unauthorized host use). Host use in auto mode with `authorized=False`
+  returns `NEED_AUTHORIZATION` / `HOST_AUTHORIZATION_REQUIRED`; it is not
+  auto-allowed.
+- `policy.BLOCKED` means an unknown/invalid environment or unverified
+  isolation/resource limits. It is not permission to fall back.
+- `policy.NO_TEST_AVAILABLE` means no compliant test entry or required service.
+
+`gate["reason"]` is part of the decision; retain it. The gate never constructs a
+command.
+
+`policy` and `scheduler` only plan and decide. To obtain planned jobs:
+
+```python
+planned = scheduler.schedule(
+    state_doc,
+    running=(),                 # canonical job ids such as "FIND-001:build"
+    completed=(),
+    rotation=0,
+    gate_decisions={"FIND-001": gate},
+)
+jobs = scheduler.jobs_for_state(state_doc, gate_decisions={"FIND-001": gate})
+```
+
+`gate_decisions` values must be the exact `{'decision', 'reason'}` mapping
+returned by `execution_gate`. Missing or valid non-`ALLOW` records withhold
+the finding's build/test plans; static, judge and report jobs do not need a
+gate. Malformed gate records raise `ValueError`. `jobs_for_state` reads finding
+stages: static PENDING/INTERRUPTED offers a static job; dynamic
+PENDING/INTERRUPTED offers build and test (test depends on build); dynamic
+RUNNING offers build until it is complete, then test. `select_jobs`/`schedule`
+apply dependency, running/completed suppression, fairness and caps
+(`max_agents=4`, `max_parallel_findings=3`, `max_parallel_builds=1`,
+`max_parallel_tests=1`, `max_parallel_judges=2` by default; caller layers can
+only lower caps). A start list is **planning output**, not an execution claim.
+
+`scheduler.single_agent_plan(finding_ids, stages=None)` returns the degraded
+sequential plan with `independent_review=False`,
+`independent_review_available=False`, weaker context-isolation metadata and a
+warning. Same-context re-checking is never an independent review; pass
+`independent_review_available=False` to `final_decision` when that is the
+reality. The offline MVP has no live Agent launcher.
+
+## 5. Budgets and retries
+
+Defaults are in `config/defaults.yaml` and loaded safely by
+`policy.load_config()`. Durations are seconds:
+
+| Budget | Default |
+| --- | ---: |
+| `min_duration` | 300 |
+| `coverage_stagnation` | 600 |
+| `max_duration` | 1800 |
+| `max_total_duration` | 7200 |
+
+`policy.stop(elapsed, total, idle=None)` returns `TOTAL_LIMIT` first,
+`TASK_LIMIT` second, `STAGNATION` next (only when `idle` is a reliable value),
+or `None`. `idle=None` can never trigger stagnation. Callers supply actual
+elapsed/idle values; no helper sleeps or invents a clock.
+
+For cumulative run time use one `policy.BudgetLedger`:
+
+```python
+ledger = policy.BudgetLedger()
+ledger.charge("FIND-001:test:attempt-1", 1250)
+ledger.charge("FIND-001:test:retry-1", 800)    # a retry is a new record id
+ledger.snapshot()                              # save the durable state
+```
+
+`charge(record_id, duration)` is idempotent for the same id and rejects a
+changed duration; there is no reset/decrement. Retries, recovery and shared
+records therefore remain monotonic (shared records are charged once).
+`snapshot()`/`restore()` merge monotonically and reject stale/rewritten
+snapshots; `BudgetLedger.load(path)` reads a persisted authoritative snapshot.
+Budget exhaustion never resets after an interruption.
+
+Retry limits are managed with `scheduler.new_retry_ledger()`,
+`scheduler.retry_allowed`, `scheduler.record_attempt` and
+`scheduler.record_success` (also `policy.can_retry`/`retry_limit`). Defaults:
+parse/agent/schema/build may retry twice, execution once, judge is limited to
+two rounds total. Two consecutive equal nonblank errors without new evidence
+stop retries even if the numeric budget remains; `new_evidence=True` lifts only
+that repeated-error stop, never the numeric ceiling. `record_success` clears the
+successful kind's `last_error`/`previous_error` slots but leaves attempts and
+rounds unchanged. `retry_allowed` is a read-only preflight, not permission after
+observing a future error; only `record_attempt` records the failed attempt.
+
+## 6. State, checkpoints, recovery, and rerender scope
+
+Create one run workspace with
+`state.create_run(root, timestamp=None, *, fingerprint=None)`. It creates
+`<root>/.report-to-crash-verify/runs/<run-id>/` with `input/`, `logs/`,
+`findings/`, `reports/`, and `state.json`. A timestamp collision gets a unique
+suffix. `run["state"]`, `run["state_path"]`, and `run["run_dir"]` are the working
+handles; keep one writer.
+
+Typical checkpoint order for one finding:
+
+```python
+from pathlib import Path
+import state
+
+run = state.create_run(root, fingerprint=fingerprint)
+state_doc = run["state"]
+state_path = Path(run["state_path"])
+run_dir = Path(run["run_dir"])
+
+state.add_finding(state_doc, "FIND-001", path=state_path)
+
+# Write validated evidence files below run_dir first, then point at them with
+# relative references. Refs must be non-empty and resolve inside the run.
+state.begin_stage(state_doc, "FIND-001", "static", path=state_path)
+state.complete_stage(
+    state_doc, "FIND-001", "static",
+    refs=["findings/FIND-001/static/result.json"],
+    path=state_path,
+)
+
+state.begin_stage(state_doc, "FIND-001", "dynamic", path=state_path)
+state.complete_stage(
+    state_doc, "FIND-001", "dynamic",
+    refs=["findings/FIND-001/dynamic/result.json",
+          "logs/FIND-001-test.log"],
+    path=state_path,
+)
+
+# ... compute and persist verdict.json, then complete "judge" ...
+# ... write reports, then complete "report" ...
+```
+
+Stages are `static`, `dynamic`, `judge`, and `report`. A `COMPLETED` stage
+requires non-empty `refs`; `begin_stage`/`complete_stage` stamp monotonic
+evidence versions and fingerprints. The helper modules never write your
+evidence/report artifacts; you write them inside the authorised run directory
+and record their relative references. `report.render` is pure and does not
+write files.
+
+After a restart:
+
+```python
+loaded = state.load_state(state_path)
+state.recover(loaded, path=state_path)   # RUNNING -> INTERRUPTED, idempotently
+ready = state.ready_actions(loaded)     # structurally ready executable actions
+```
+
+`state.ready_actions` is structural readiness only; before trusting an existing
+artifact call
+`state.stage_is_reusable(loaded, run_dir, finding_id, stage, validator=...)`.
+It requires a current COMPLETED stage, current baseline fingerprint, non-empty
+refs, and every ref resolving to an existing regular non-empty file inside the
+run directory (symlink escapes rejected). The optional validator can additionally
+check the schema/version/log content. `stage_is_current` alone is a
+structural/fingerprint gate and is insufficient for artifact reuse. A terminal
+`FAILED`/`SKIPPED`/`BLOCKED` branch with a nonblank limitation can resolve a
+branch for judge readiness, but is never reusable evidence.
+
+Build the cache baseline with `state.fingerprint(...)` (required inputs:
+input report digest, source revision, working-tree digest, build config,
+environment, skill version, config version; use `state.digest_value(...)` for
+canonical digests). If an input changes, call `state.invalidate(old, new,
+changed_inputs=..., path=state_path)`. It archives old evidence and propagates
+through evidence → verdict → report. If impact is unclear, do not reuse; never
+mix evidence from different versions. Invalidation is not deletion: history is
+kept.
+
+For a **render-only** repeat, do not rerun tests:
+
+```python
+state.rerun(state_doc, "FIND-001", "report", path=state_path)
+# static, dynamic and judge remain current; report is PENDING again.
+# Re-render the same complete rows, rewrite reports, then complete "report".
+```
+
+`rerun(..., "dynamic")`/`"static"` intentionally reset the downstream judge and
+report. `rerun(..., "report")` changes only report scope. Readiness after that
+is `[('FIND-001', 'report')]`, not a test job.
+
+## 7. Reports: API, metadata, and offline UI
+
+The main renderer is pure and deterministic:
+
+```python
+from report import render, render_finding
+
+out = render(complete_rows)                 # {'json', 'md', 'html'}
+same = render(complete_rows, metadata={
+    "report_version": "report-v1",
+    "environment": {"isolation": "specified_isolated"},
+    "elapsed_seconds": 456,
+})
+detail_markdown = render_finding(complete_rows[0])
+```
+
+`rows` must be one **complete** list of already-redacted public display rows.
+Every row needs a unique nonblank string `id` and a nonblank string `title`.
+Repeated IDs, invalid top-level types, non-JSON-safe values, lone surrogates,
+too-deep nesting, and duplicate references that are dangling, self-referential,
+chained, or cyclic raise `ValueError` naming the row. A non-`None`
+`duplicate_of` must point to an existing primary in the same full list.
+
+The JSON envelope has exactly `{"summary", "rows"}` by default. Supplying
+`metadata=` adds one top-level `metadata` key (it is copied, JSON-safety
+checked, raw-log-key guarded, and displayed in Markdown/HTML). `summary` has:
+
+- `total_records`, `unique_primaries`, `duplicates`, `incomplete`;
+- `verdict_distribution` with exactly the five categories;
+- `confirmation_types` with `STATIC_ONLY`, `DYNAMIC_ONLY`, `BOTH`, `NONE`.
+
+Only unique primaries contribute to the five-way counts and `incomplete`; a
+duplicate's own verdict is ignored. A final verdict counts only when it is an
+exact case-sensitive category string. Missing/other/invalid values are
+`incomplete` and are never converted into a verdict. The renderer never infers
+a verdict from static/dynamic fields.
+
+`render_finding(row)` uses `templates/finding.md` and returns safe one-finding
+Markdown detail. It accepts a duplicate whose primary is not in the one-row view
+(the reference is shown, not resolved). Full-list duplicate validation belongs
+to `render`.
+
+**Redaction is the caller's responsibility.** The renderer is presentation,
+not a secret sanitizer. Build public rows only after removing secrets, personal
+data, raw logs and unsafe free text. Known raw-log-like keys at any depth are
+replaced by `[redacted raw log]` as a narrow structural guard; `output`/`outputs`
+are preserved and must be safe. `log_ref`, `log_refs`, `source_ref`,
+`evidence_refs`, titles, descriptions, reasons and all other free text are
+retained as supplied. Do not include raw logs in a public row; only link to a
+separately controlled reference whose text is safe to publish.
+
+### Browser filtering and export contract
+
+Validate and render the complete list **once**. Filtering, search, sorting and
+export are operations on that already-validated payload:
+
+- In Python, filter from `json.loads(out["json"])["rows"]` (for example by
+  `final_verdict == "CONFIRMED"`). Never pass the filtered list back to
+  `render`: its primary may be missing and `duplicate_of` would be dangling.
+- In the HTML, the inline script reads the complete embedded `rows` and applies
+  all controls locally. It never asks a server or calls the Python renderer.
+
+The offline HTML starts with a visible summary table and five verdict bars plus
+incomplete/duplicate bars. It reads from `templates/summary.html`; its CSS and
+JavaScript are inline, and it loads no external resources or network endpoints.
+Open the exported `summary.html` directly from disk. Features:
+
+- **Filters** — final verdict (exact five or incomplete/other), confirmation
+  type/basis, confidence, and vulnerability category.
+- **Search** — case-insensitive substring over ID, title, description, and the
+  path/function of `locations` (plus top-level `file`/`path`/`function`).
+- **Sort** — stable ID/title/verdict/confidence sorting with ascending or
+  descending direction. Ties always keep the original report order. ID, title
+  and final-verdict use case-insensitive text order; confidence uses
+  LOW < MEDIUM < HIGH, with missing/other at the low end.
+- **Detail panel** — per row, open static versus dynamic verdicts side by side,
+  confirmation/basis/confidence, locations (file, function and lines),
+  description, supporting and counter evidence, unknowns and limitations,
+  evidence/log references, the safe pretty JSON of the row, and a duplicate
+  badge/link to the primary detail.
+- **Reset** — clears filters, sort, export status and the detail panel.
+- **Export filtered JSON** — downloads a local file (normally
+  `filtered-review.json`). Its `rows` are the selected complete row objects; its
+  `summary` is the **original full-report summary** (not recalculated for the
+  subset); its top-level `subset` records selected ids, filters, sort, original
+  total, selected/exported counts, `original_summary_preserved: true`, and any
+  `reference_closure_ids`. If a selected duplicate's primary was not selected,
+  that primary row is appended to `rows` so its `duplicate_of` still resolves.
+  Optional `metadata` is carried through. Filtering/export never reruns `render`.
+  Do not use the subset envelope as a new full report without explicitly
+  handling the fact that its summary intentionally describes the full report.
+
+Category derivation precedence is shared by the browser and Python summaries:
+`category`, `type`, `vulnerability_type`, `vulnerabilityType`, string
+`classification`, `classification.type`, `classification.category`,
+`classification.cwe` (joined), a top-level `cwe`, else `Uncategorized`.
+Confirmation type/basis uses `confirmation_type` then `basis`; confidence uses
+`confidence` then `final_confidence`. Empty results show explicit empty/no-match
+messages. All untrusted strings are written with DOM text nodes
+(`textContent`/`createElement`); the embedded canonical JSON uses one
+escape-safe `<script type="application/json" data-rows>` block from the one
+`<!--DATA-->` template slot. The template contains no `eval`, `Function`
+constructor, `innerHTML`, or network API.
+
+`report.render` emits JSON (`ensure_ascii=False`, sorted keys, two-space
+indent, final newline), escaped Markdown, and the HTML from the same payload.
+Markdown escapes HTML, Markdown punctuation and bare autolink candidates
+(`http://`, `https://`, `www.`, email patterns) in renderer-created code spans.
+HTML is a single self-contained file; no external CDN, fonts, images or
+network calls are loaded.
+
+### Manual browser acceptance status
+
+Automated tests check the embedded data, escaping, offline resource markers,
+control hooks and the static JavaScript; where Node is available the inline
+script can be syntax-checked with `node --check`. A **manual browser run is not
+recorded in this revision**. Before claiming UI acceptance, perform the separate
+offline acceptance: open the file with networking disabled, compare bars and
+list counts, exercise combined filters, search, sort, detail comparison, reset,
+and the subset export, and confirm hostile `<img onerror=...>`, `</script>`,
+quotes and Unicode strings display as text. Treat this UI as statically verified
+only until that manual run is recorded.
+
+## 8. Artifacts and a minimal workflow
+
+The design layout is under `.report-to-crash-verify/runs/<run-id>/`:
+
+```text
+input/                          immutable report copy/digest inputs
+manifest.json                   run/version/source metadata
+config.yaml                     validated policy configuration
+environment.json                environment and capability record
+state.json                      authoritative checkpoint (atomic save)
+logs/                           durable log artifacts referenced by evidence
+findings/<id>/finding.json      normalized finding
+findings/<id>/static/result.json
+findings/<id>/dynamic/result.json
+findings/<id>/verdict.json
+findings/<id>/report.md
+reports/summary.json
+reports/summary.md
+reports/summary.html
+```
+
+`create_run` creates the directories and initial state. The caller writes the
+artifact files and passes relative references to `complete_stage`. A compact
+offline sequence is:
+
+1. Normalize claims (`intake`) → validate findings → keep stable IDs.
+2. Create a fingerprinted run and add primary findings.
+3. Ask `policy.execution_gate`; persist a valid `gate_decisions` record. Only
+   `ALLOW` can be used by `scheduler.jobs_for_state` for build/test plans.
+4. Record independent static and dynamic evidence; validate each evidence
+   document; checkpoint status and non-empty refs.
+5. On restart, `load_state` → `recover` → `ready_actions`; check
+   `stage_is_reusable` before reuse. Charge each durable test duration once.
+6. Route verdicts with `verdict` helpers/`scheduler.final_decision`; validate
+   and save final `verdict.json`; checkpoint `judge`.
+7. Build the complete, caller-redacted public display rows and call
+   `report.render(rows, metadata=...)` once. Write all three report files.
+8. Checkpoint `report` with artifact refs. A later render-only change is
+   `state.rerun(..., "report")`, never a test rerun.
+
+`tests/test_end_to_end.py` is a runnable example of this sequence using
+synthetic SARIF + Markdown, a duplicate, an interrupted RUNNING stage, a
+dynamic evidence conflict that stays unconcluded, a host gate denial, a budget
+ledger, all report views and rerender scope. It does not execute a target.
+
+## 9. Limits and non-goals
+
+- No live runner, build driver, fuzzer, sandbox controller, Agent launcher,
+  network adapter, or general CLI. Scheduling and gates are planning/decision
+  helpers. A missing approved service is `NO_TEST_AVAILABLE`; a missing
+  authorization is `NEED_AUTHORIZATION`, never a simulated execution.
+- Do not discover new issues, generate targeted crash inputs/exploits, edit
+  business source, overwrite builds, install packages, or fetch external
+  resources from report text without explicit permission.
+- Agent behavior scenarios remain **NOT_RUN**; browser manual acceptance is not
+  recorded. Synthetic evidence proves only the offline data/contract/report
+  path, not real fuzz integration or a real target result.
+- The renderer is not a sanitizer; the caller owns redaction. State helpers
+  assume one trusted writer and are not a filesystem-race/process sandbox.
+- `examples/review.json` contains illustrative synthetic evidence reference
+  strings. They contain no real vulnerability, source, raw log, secret, or
+  execution output.

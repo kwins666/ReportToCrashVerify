@@ -24,11 +24,14 @@ report; invalidate stale evidence with `state.invalidate` and keep history.
 
 ## Safe rendering API
 
-`report.render(rows)` accepts one **complete list** of record mappings and
-returns exactly a dict with string keys `json`, `md`, and `html`. It is
-offline and deterministic: no network, no execution, no remote resources.
-It computes presentation summary counts and never computes a verdict from
-`static_verdict`, `dynamic_verdict`, or any other field.
+`report.render(rows, *, metadata=None)` accepts one **complete list** of record
+mappings and returns exactly a dict with string keys `json`, `md`, and `html`.
+It is offline and deterministic: no network, no execution, no remote
+resources. It computes presentation summary counts and never computes a
+verdict from `static_verdict`, `dynamic_verdict`, or any other field. The
+static templates live in `templates/summary.html`, `templates/summary.md`, and
+`templates/finding.md`; `report.render_finding(row)` renders the safe
+single-finding Markdown detail view.
 
 Input contract:
 
@@ -46,8 +49,11 @@ Input contract:
 - `final_verdict` and `confirmation_type` are optional. Missing, `None`,
   unknown, or wrongly typed values are not converted into a verdict.
 
-The JSON envelope is UTF-8 text with exactly top-level keys `summary` and
-`rows` (sorted keys, two-space indentation, final newline). `rows` are the
+The default JSON envelope is UTF-8 text with exactly top-level keys `summary`
+and `rows` (sorted keys, two-space indentation, final newline). Optional
+JSON-safe `metadata` (for example version, environment and elapsed time),
+when supplied as a keyword, adds one top-level `metadata` key and a displayed
+Metadata section; it never changes the default exact envelope. `rows` are the
 canonical copies in input order. `summary` has exactly these keys:
 `total_records`, `unique_primaries`, `duplicates`, `incomplete`,
 `verdict_distribution`, and `confirmation_types`.
@@ -65,14 +71,18 @@ counted separately over unique primaries: only an exact recognized string is
 counted, and missing/unrecognized/mistyped values are ignored there without
 changing `incomplete`.
 
-The Markdown output is human-readable summary plus per-row detail. Plain
-dynamic text is HTML-escaped, markdown punctuation is escaped, newlines become
-character references, and bare URL/email autolink candidates are neutralized
-inside renderer-created code spans. The HTML output is one self-contained
-document with inline CSS, escaped summary/detail text, and the canonical JSON
-in an escaped `<script type="application/json" data-rows>` block. It contains
-no executable JavaScript and loads no remote resources. Report text is shown
-as text.
+The Markdown output is human-readable summary plus per-row detail, including
+metadata/stat tables when metadata is supplied. Plain dynamic text is
+HTML-escaped, markdown punctuation is escaped, newlines become character
+references, and bare URL/email autolink candidates are neutralized inside
+renderer-created code spans. The HTML output is one self-contained document
+rendered from the static template, with inline CSS and one local inline
+JavaScript application. It contains chart bars, controls, a per-finding detail
+panel, and the canonical JSON in exactly one escaped
+`<script type="application/json" data-rows>` block from the template's one
+`<!--DATA-->` slot. It loads no remote resources or network endpoints.
+Untrusted values are written through text nodes (`textContent`/`createElement`),
+never raw HTML or executable string evaluation. Report text is shown as text.
 
 ## Full-list rendering, filtering, and export
 
@@ -91,11 +101,16 @@ export_rows = [row for row in payload["rows"] if row.get("final_verdict") == "CO
 Do the equivalent only inside the browser using the already-rendered complete
 rows. Never pass a filtered subset back to `report.render`: its primary row
 may be missing, leaving a `duplicate_of` reference dangling and the render
-correctly rejected. If you export a subset, preserve the original summary or
-explicitly mark it as a subset, and include the rows needed to resolve every
-reference. Do not recompute counts from a filtered subset as if it were the
-full report. No filtering UI is implemented in this revision of `report.py`;
-do not claim that one exists.
+correctly rejected. The offline HTML now implements local filter, search,
+sort, detail, reset and export controls against the complete embedded rows.
+Its export is a local JSON download containing the selected complete rows, the
+**original full-report summary**, and an explicit `subset` description of the
+filters, sort, counts and ids. It preserves the original summary semantics
+rather than recounting the subset, and appends a primary row when a selected
+duplicate would otherwise leave its reference unresolved (`reference_closure_ids`).
+Do not recompute counts from a filtered subset as if it were the full report.
+The UI is statically tested; a manual browser acceptance run must be recorded
+separately before claiming browser verification.
 
 ## Redaction is the caller's responsibility
 
@@ -117,7 +132,7 @@ unsafe free text. In particular:
 - Do not put raw logs in a public row at all. Link to a separately controlled
   log reference only after confirming the reference itself is safe to
   publish. The placeholder is a limited structural guard, not proof that the
-  row is redacted.
+  row is redacted. The browser UI's local export is not a redaction step.
 
 ## Final consistency checks
 

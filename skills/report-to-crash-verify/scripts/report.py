@@ -33,6 +33,12 @@ Input contract
   validated as a condition of rendering: a missing, ``None``, unknown or
   wrongly typed final verdict is simply counted as incomplete.  No verdict is
   computed from ``static_verdict``, ``dynamic_verdict`` or any other field.
+* ``render(rows, *, metadata=None)`` accepts optional JSON-safe metadata such
+  as report/skill version, environment and elapsed time.  Supplying it adds a
+  single top-level ``metadata`` key (preserving the default exact
+  ``{'summary','rows'}`` envelope) and displays an escaped Metadata section
+  in Markdown and HTML.  Metadata is copied and passed through the same raw
+  log-key placeholder guard as rows.
 * All nested values must be JSON-safe: strings, finite int/float numbers,
   booleans, ``None``, mappings with string keys, and lists/tuples.  Tuples
   are normalized to lists and mappings are copied to plain dicts.  Circular
@@ -120,12 +126,24 @@ no raw HTML and no remote resources.
 
 HTML output
 -----------
-``html`` is one self-contained document with inline CSS, a visible summary,
-the same per-row view and a safely HTML-escaped ``<pre>`` copy of the
-canonical JSON.  The canonical payload is also embedded as JSON in a single
-``<script type="application/json" data-rows>`` block with ``&``, ``<``, ``>``
-and line-separator characters escaped, so report text cannot close the block
-or inject markup.  There is no executable JavaScript and no network access.
+``html`` is one self-contained offline document rendered from the static
+``templates/summary.html`` template.  It has inline CSS and one local inline
+JavaScript application; no external resources, imports, fonts, images or
+network calls are loaded.  A visible summary, verdict/record bars, per-row
+table, filter/search/sort controls, a side-by-side static/dynamic finding
+detail panel and a safely HTML-escaped ``<pre>`` copy of the canonical JSON
+are included.  Controls operate only on the validated rows embedded by the
+Python renderer; filtering, sorting and export never call :func:`render` with
+a subset.  Export creates a local JSON download from the full rows with the
+original summary and explicit subset metadata, including any primary row
+needed to resolve a selected duplicate reference.  Untrusted strings are
+written with DOM text nodes (``textContent``/``createTextNode``), never raw
+HTML.  The canonical payload is embedded as JSON in exactly one
+``<script type="application/json" data-rows>`` block from the template's one
+``<!--DATA-->`` slot with ``&``, ``<``, ``>`` and line-separator characters
+escaped, so report text cannot close the block or inject markup.  The
+remaining executable script is fixed template code with no ``eval``,
+``Function`` constructor, or network API.
 """
 
 import html
@@ -133,6 +151,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
+from pathlib import Path
 
 
 VERDICTS = (
@@ -146,6 +165,10 @@ VERDICTS = (
 CONFIRMATION_TYPES = ('STATIC_ONLY', 'DYNAMIC_ONLY', 'BOTH', 'NONE')
 
 SCRIPT_START = '<script type="application/json" data-rows>'
+
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / 'templates'
+
+_PLACEHOLDER_RE = re.compile(r'\{\{([A-Z][A-Z0-9_]*)\}\}')
 
 REDACTED_LOG = '[redacted raw log]'
 
@@ -378,6 +401,354 @@ def _html_references(row):
         key + ': ' + _display(value) for key, value in references)
 
 
+def _load_template(name):
+    """Read one static UTF-8 template shipped beside the scripts."""
+    try:
+        return (TEMPLATES_DIR / name).read_text(encoding='utf-8')
+    except OSError as exc:
+        raise ValueError(f'cannot load report template {name}') from exc
+
+
+def _fill_template(template, values, name='template'):
+    """Substitute ``{{UPPER_NAME}}`` placeholders without rescanning values."""
+    def replace(match):
+        key = match.group(1)
+        if key not in values:
+            raise ValueError(f'{name} has unknown placeholder {key!r}')
+        return values[key]
+
+    return _PLACEHOLDER_RE.sub(replace, template)
+
+
+def _nonempty_text(value):
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _cwe_text(value):
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, (list, tuple)):
+        parts = [item.strip() for item in value
+                 if isinstance(item, str) and item.strip()]
+        return ', '.join(parts)
+    return ''
+
+
+def _category(row):
+    """Derive the display category used by filters and the detail view.
+
+    The precedence is shared with the browser script: direct category, type,
+    vulnerability_type/vulnerabilityType, classification.type/category,
+    classification.cwe, then a top-level cwe, and finally ``Uncategorized``.
+    """
+    for key in ('category', 'type', 'vulnerability_type',
+                'vulnerabilityType'):
+        value = _nonempty_text(row.get(key))
+        if value:
+            return value
+    classification = row.get('classification')
+    if isinstance(classification, str):
+        value = _nonempty_text(classification)
+        if value:
+            return value
+    if isinstance(classification, Mapping):
+        for key in ('type', 'category'):
+            value = _nonempty_text(classification.get(key))
+            if value:
+                return value
+        value = _cwe_text(classification.get('cwe'))
+        if value:
+            return value
+    value = _cwe_text(row.get('cwe'))
+    if value:
+        return value
+    return 'Uncategorized'
+
+
+def _first_value(row, keys):
+    for key in keys:
+        if key in row and row[key] is not None:
+            return row[key]
+    return None
+
+
+def _nested_mapping(row, keys):
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, Mapping):
+            return value
+    return {}
+
+
+def _static_verdict(row):
+    value = _first_value(row, ('static_verdict',))
+    if value is not None:
+        return value
+    return _nested_mapping(
+        row, ('static', 'static_review', 'static_result')).get('verdict')
+
+
+def _dynamic_verdict(row):
+    value = _first_value(row, ('dynamic_verdict',))
+    if value is not None:
+        return value
+    return _nested_mapping(
+        row, ('dynamic', 'dynamic_review', 'dynamic_result')).get('verdict')
+
+
+def _confidence(row):
+    return _first_value(row, ('confidence', 'final_confidence'))
+
+
+def _confirmation(row):
+    return _first_value(row, ('confirmation_type', 'basis'))
+
+
+def _line_range(value):
+    if not isinstance(value, Mapping):
+        return ''
+    start = value.get('start_line')
+    if start is None:
+        start = value.get('line')
+    end = value.get('end_line')
+    if start is not None and end is not None and start != end:
+        return f'{_display(start)}-{_display(end)}'
+    if start is not None:
+        return _display(start)
+    if end is not None:
+        return _display(end)
+    if value.get('lines') is not None:
+        return _display(value.get('lines'))
+    return ''
+
+
+def _location_lines(row):
+    result = []
+    locations = row.get('locations')
+    if isinstance(locations, (list, tuple)):
+        for location in locations:
+            if not isinstance(location, Mapping):
+                continue
+            path = _first_value(location, ('path', 'file', 'filename'))
+            parts = [_display(path) if path is not None
+                     else '(unknown file)']
+            function = _first_value(location, ('function',))
+            if function is not None:
+                parts.append(_display(function))
+            span = _line_range(location)
+            if span:
+                parts.append(span)
+            role = location.get('role')
+            if role is not None:
+                parts.append(f'({_display(role)})')
+            result.append(' - '.join(parts))
+    if not result:
+        path = _first_value(row, ('file', 'path', 'filename'))
+        function = _first_value(row, ('function',))
+        span = _line_range(row)
+        parts = []
+        if path is not None:
+            parts.append(_display(path))
+        if function is not None:
+            parts.append(_display(function))
+        if span:
+            parts.append(span)
+        if parts:
+            result.append(' - '.join(parts))
+    return result
+
+
+def _as_items(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _collect_fields(row, keys):
+    found = []
+    for key in keys:
+        if key in row and row[key] is not None:
+            found.extend(_as_items(row[key]))
+    for nested_key in ('static', 'static_review', 'static_result',
+                       'dynamic', 'dynamic_review', 'dynamic_result'):
+        nested = row.get(nested_key)
+        if isinstance(nested, Mapping):
+            for key in keys:
+                if key in nested and nested[key] is not None:
+                    found.extend(_as_items(nested[key]))
+    return found
+
+
+def _markdown_items(items):
+    if not items:
+        return 'none'
+    return '\n'.join('- ' + _md_text(_display(item)) for item in items)
+
+
+def _metadata_html(metadata):
+    if metadata is None:
+        return ''
+    parts = ['<section class="metadata" aria-label="Metadata">',
+             '<h2>Metadata</h2>']
+    if not metadata:
+        parts.append('<p>No metadata provided.</p>')
+    else:
+        parts.extend([
+            '<table>',
+            '<thead><tr><th scope="col">Field</th>'
+            '<th scope="col">Value</th></tr></thead>',
+            '<tbody>',
+        ])
+        for key in sorted(metadata):
+            parts.append(
+                f'<tr><th scope="row">{_escaped(str(key))}</th>'
+                f'<td>{_escaped(_display(metadata[key]))}</td></tr>')
+        parts.extend(['</tbody>', '</table>'])
+    parts.append('</section>')
+    return '\n'.join(parts)
+
+
+def _metadata_markdown(metadata):
+    if metadata is None:
+        return ''
+    lines = ['## Metadata', '']
+    if not metadata:
+        lines.append('No metadata provided.')
+        return '\n'.join(lines)
+    lines.extend(['| Field | Value |', '| --- | --- |'])
+    for key in sorted(metadata):
+        lines.append('| ' + _md_table_cell(str(key)) + ' | '
+                     + _md_table_cell(_display(metadata[key])) + ' |')
+    return '\n'.join(lines)
+
+
+def _stat_tables_markdown(summary):
+    lines = ['| Metric | Count |', '| --- | ---: |']
+    for label, key in (('Total records', 'total_records'),
+                       ('Unique primaries', 'unique_primaries'),
+                       ('Duplicates', 'duplicates'),
+                       ('Incomplete', 'incomplete')):
+        lines.append(f'| {label} | {summary[key]} |')
+    lines.extend(['', '| Verdict | Count |', '| --- | ---: |'])
+    for name, count in summary['verdict_distribution'].items():
+        lines.append(f'| {name} | {count} |')
+    lines.extend(['', '| Confirmation type | Count |',
+                  '| --- | ---: |'])
+    for name, count in summary['confirmation_types'].items():
+        lines.append(f'| {name} | {count} |')
+    return '\n'.join(lines)
+
+
+def _chart_html(summary):
+    rows = [(name, summary['verdict_distribution'][name], 'verdict')
+            for name in VERDICTS]
+    rows.append(('Incomplete (unique primaries)', summary['incomplete'],
+                 'incomplete'))
+    rows.append(('Duplicates (records)', summary['duplicates'], 'duplicates'))
+    maximum = max([count for _, count, _ in rows] + [1])
+    label = ', '.join(f'{name}: {count}' for name, count, _ in rows)
+    parts = ['<div class="chart" role="group" aria-label="'
+             + _escaped(label) + '">', '<ul class="chart-list">']
+    for name, count, kind in rows:
+        percent = (count * 100.0 / maximum) if count else 0.0
+        parts.append(
+            '<li class="chart-row">'
+            f'<span class="chart-label">{_escaped(name)}</span>'
+            '<span class="chart-track" aria-hidden="true">'
+            f'<span class="chart-fill chart-{kind}" '
+            f'style="width: {percent:.2f}%"></span></span>'
+            f'<span class="chart-count">{count}</span></li>')
+    parts.extend(['</ul>', '</div>'])
+    return '\n'.join(parts)
+
+
+def _summary_html(summary):
+    parts = ['<table class="summary-table">', '<tbody>']
+    for label, key in (('Total records', 'total_records'),
+                       ('Unique primaries', 'unique_primaries'),
+                       ('Duplicates', 'duplicates'),
+                       ('Incomplete', 'incomplete')):
+        parts.append(_table_row(label, summary[key]))
+    parts.extend([
+        '</tbody>', '</table>',
+        '<h3>Final verdict distribution</h3>',
+        '<table>',
+        '<thead><tr><th scope="col">Verdict</th>'
+        '<th scope="col">Count</th></tr></thead>',
+        '<tbody>',
+    ])
+    parts.extend(_table_row(name, count)
+                 for name, count in summary['verdict_distribution'].items())
+    parts.extend([
+        '</tbody>', '</table>',
+        '<h3>Confirmation types</h3>',
+        '<table>',
+        '<thead><tr><th scope="col">Confirmation type</th>'
+        '<th scope="col">Count</th></tr></thead>',
+        '<tbody>',
+    ])
+    parts.extend(_table_row(name, count)
+                 for name, count in summary['confirmation_types'].items())
+    parts.extend(['</tbody>', '</table>'])
+    return '\n'.join(parts)
+
+
+def _html_record_rows(rows):
+    parts = []
+    for row in rows:
+        duplicate_of = row.get('duplicate_of')
+        duplicate_text = ('none' if duplicate_of is None
+                          else _display(duplicate_of))
+        static_text = _static_verdict(row)
+        dynamic_text = _dynamic_verdict(row)
+        if static_text is None:
+            static_text = 'missing'
+        if dynamic_text is None:
+            dynamic_text = 'missing'
+        cells = [
+            row['id'],
+            row['title'],
+            _row_state(row),
+            duplicate_text,
+            _field_text(row, 'final_verdict'),
+            _field_text(row, 'confirmation_type'),
+            _field_text(row, 'confidence'),
+            _category(row),
+            _display(static_text) + ' / ' + _display(dynamic_text),
+            _html_references(row),
+        ]
+        button = (
+            '<button type="button" class="details-button" '
+            f'data-detail-id="{_escaped(row["id"])}" '
+            'aria-controls="detail-panel" aria-expanded="false" '
+            f'aria-label="Show details for {_escaped(row["id"])}">Details'
+            '</button>')
+        parts.append(
+            '<tr>' + ''.join(f'<td>{_escaped(cell)}</td>' for cell in cells)
+            + '<td>' + button + '</td></tr>')
+    return '\n'.join(parts)
+
+
+def _category_options_html(rows):
+    categories = sorted({_category(row) for row in rows})
+    parts = ['<option value="">All categories</option>']
+    for category in categories:
+        parts.append(
+            f'<option value="{_escaped(category)}">'
+            f'{_escaped(category)}</option>')
+    return '\n'.join(parts)
+
+
+def _empty_state_html(rows):
+    if rows:
+        return '<p id="empty-state" hidden>No records.</p>'
+    return '<p id="empty-state">No records.</p>'
+
+
 def _md_escape(text):
     text = text.replace('\\', '\\\\')
     for character in '`*_{}[]~$':
@@ -410,44 +781,76 @@ def _md_text(value):
     return ''.join(pieces)
 
 
+def _md_table_cell(value):
+    return _md_text(value).replace('|', '&#124;')
+
+
 def _markdown(payload):
     summary = payload['summary']
-    lines = [
-        '# Evidence summary', '',
-        '## Summary', '',
+    rows = payload['rows']
+    summary_bullets = '\n'.join([
         f'- Total records: {summary["total_records"]}',
         f'- Unique primaries: {summary["unique_primaries"]}',
         f'- Duplicates: {summary["duplicates"]}',
         f'- Incomplete: {summary["incomplete"]}',
-        '',
-        '### Final verdict distribution', '',
-    ]
-    lines.extend(f'- {name}: {count}'
-                 for name, count in summary['verdict_distribution'].items())
-    lines.extend(['', '### Confirmation types', ''])
-    lines.extend(f'- {name}: {count}'
-                 for name, count in summary['confirmation_types'].items())
-    lines.extend(['', '## Records', ''])
-    rows = payload['rows']
+    ])
+    verdict_bullets = '\n'.join(
+        f'- {name}: {count}'
+        for name, count in summary['verdict_distribution'].items())
+    confirmation_bullets = '\n'.join(
+        f'- {name}: {count}'
+        for name, count in summary['confirmation_types'].items())
     if not rows:
-        lines.append('No records.')
-    for index, row in enumerate(rows, 1):
-        duplicate_of = row.get('duplicate_of')
-        duplicate_text = ('none' if duplicate_of is None
-                          else _md_text(duplicate_of))
-        lines.extend([
-            f'### Record {index}', '',
-            f'- ID: {_md_text(row["id"])}',
-            f'- Title: {_md_text(row["title"])}',
-            f'- State: {_row_state(row)}',
-            f'- Duplicate of: {duplicate_text}',
-            f'- Final verdict: {_md_text(_field_text(row, "final_verdict"))}',
-            '- Confirmation type: '
-            + _md_text(_field_text(row, 'confirmation_type')),
-            f'- References: {_markdown_references(row)}',
-            '',
-        ])
-    return '\n'.join(lines).rstrip() + '\n'
+        records = 'No records.'
+    else:
+        lines = [
+            '### Record overview', '',
+            '| ID | Title | State | Final verdict | Confirmation type '
+            '| Duplicate of |',
+            '| --- | --- | --- | --- | --- | --- |',
+        ]
+        for row in rows:
+            duplicate_of = row.get('duplicate_of')
+            duplicate_text = ('none' if duplicate_of is None
+                              else _md_table_cell(_display(duplicate_of)))
+            lines.append('| ' + ' | '.join([
+                _md_table_cell(row['id']),
+                _md_table_cell(row['title']),
+                _row_state(row),
+                _md_table_cell(_field_text(row, 'final_verdict')),
+                _md_table_cell(_field_text(row, 'confirmation_type')),
+                duplicate_text,
+            ]) + ' |')
+        lines.extend(['', '### Record details', ''])
+        for index, row in enumerate(rows, 1):
+            duplicate_of = row.get('duplicate_of')
+            duplicate_text = ('none' if duplicate_of is None
+                              else _md_text(duplicate_of))
+            lines.extend([
+                f'#### Record {index}', '',
+                f'- ID: {_md_text(row["id"])}',
+                f'- Title: {_md_text(row["title"])}',
+                f'- State: {_row_state(row)}',
+                f'- Duplicate of: {duplicate_text}',
+                '- Final verdict: '
+                + _md_text(_field_text(row, 'final_verdict')),
+                '- Confirmation type: '
+                + _md_text(_field_text(row, 'confirmation_type')),
+                f'- References: {_markdown_references(row)}',
+                '',
+            ])
+        records = '\n'.join(lines).rstrip()
+    values = {
+        'SUMMARY_BULLETS': summary_bullets,
+        'VERDICT_BULLETS': verdict_bullets,
+        'CONFIRMATION_BULLETS': confirmation_bullets,
+        'STAT_TABLES': _stat_tables_markdown(summary),
+        'METADATA_SECTION': (_metadata_markdown(payload['metadata'])
+                             if 'metadata' in payload else ''),
+        'RECORDS': records,
+    }
+    template = _load_template('summary.md')
+    return _fill_template(template, values, 'summary.md').rstrip() + '\n'
 
 
 def _escaped(value):
@@ -467,117 +870,139 @@ def _scriptsafe(raw):
                .replace('\u2029', '\\u2029'))
 
 
+def _normalize_metadata(metadata):
+    if metadata is None:
+        return None
+    if not isinstance(metadata, Mapping):
+        raise ValueError('metadata must be a mapping')
+    try:
+        copied = _copy_json(metadata, 'metadata', set())
+    except RecursionError:
+        raise ValueError('metadata has excessive nesting') from None
+    try:
+        json.dumps(copied, ensure_ascii=False, allow_nan=False, sort_keys=True)
+    except (TypeError, ValueError, RecursionError, OverflowError) as exc:
+        raise ValueError(
+            f'metadata cannot be serialized as JSON: {exc}') from None
+    return _redact_raw_logs(copied)
+
+
 def _html(payload, raw):
     summary = payload['summary']
     rows = payload['rows']
-    parts = [
-        '<!doctype html>',
-        '<html lang="en">',
-        '<head>',
-        '<meta charset="utf-8">',
-        '<meta name="viewport" content="width=device-width, initial-scale=1">',
-        '<title>Evidence summary</title>',
-        '<style>',
-        'body { font-family: system-ui, sans-serif; line-height: 1.5;'
-        ' margin: 2rem; }',
-        'main { max-width: 72rem; }',
-        'table { border-collapse: collapse; margin: 1rem 0; width: 100%; }',
-        'th, td { border: 1px solid #888; padding: 0.35rem 0.5rem;'
-        ' text-align: left; vertical-align: top; }',
-        'thead th { background: #eee; }',
-        'pre { background: #f6f6f6; padding: 1rem; white-space: pre-wrap;'
-        ' overflow-wrap: anywhere; }',
-        '</style>',
-        '</head>',
-        '<body>',
-        '<main>',
-        '<h1>Evidence summary</h1>',
-        '<section>',
-        '<h2>Summary</h2>',
-        '<table>',
-        '<tbody>',
-    ]
-    parts.extend([
-        _table_row('Total records', summary['total_records']),
-        _table_row('Unique primaries', summary['unique_primaries']),
-        _table_row('Duplicates', summary['duplicates']),
-        _table_row('Incomplete', summary['incomplete']),
-        '</tbody>',
-        '</table>',
-        '<h3>Final verdict distribution</h3>',
-        '<table>',
-        '<thead><tr><th>Verdict</th><th>Count</th></tr></thead>',
-        '<tbody>',
-    ])
-    parts.extend(_table_row(name, count)
-                 for name, count in summary['verdict_distribution'].items())
-    parts.extend([
-        '</tbody>',
-        '</table>',
-        '<h3>Confirmation types</h3>',
-        '<table>',
-        '<thead><tr><th>Confirmation type</th><th>Count</th></tr></thead>',
-        '<tbody>',
-    ])
-    parts.extend(_table_row(name, count)
-                 for name, count in summary['confirmation_types'].items())
-    parts.extend([
-        '</tbody>',
-        '</table>',
-        '</section>',
-        '<section>',
-        '<h2>Records</h2>',
-    ])
-    if not rows:
-        parts.append('<p>No records.</p>')
-    else:
-        parts.extend([
-            '<table>',
-            '<thead><tr>'
-            '<th>ID</th><th>Title</th><th>State</th>'
-            '<th>Duplicate of</th><th>Final verdict</th>'
-            '<th>Confirmation type</th><th>References</th>'
-            '</tr></thead>',
-            '<tbody>',
-        ])
-        for row in rows:
-            duplicate_of = row.get('duplicate_of')
-            duplicate_text = ('none' if duplicate_of is None
-                              else _display(duplicate_of))
-            cells = [
-                row['id'],
-                row['title'],
-                _row_state(row),
-                duplicate_text,
-                _field_text(row, 'final_verdict'),
-                _field_text(row, 'confirmation_type'),
-                _html_references(row),
-            ]
-            parts.append(
-                '<tr>' + ''.join(f'<td>{_escaped(cell)}</td>'
-                                 for cell in cells) + '</tr>')
-        parts.extend(['</tbody>', '</table>'])
-    parts.extend([
-        '</section>',
-        '<section>',
-        '<h2>Canonical JSON</h2>',
-        '<details>',
-        '<summary>Show the canonical data</summary>',
-        f'<pre>{_escaped(raw)}</pre>',
-        '</details>',
-        '</section>',
-        f'{SCRIPT_START}',
-        _scriptsafe(raw),
-        '</script>',
-        '</main>',
-        '</body>',
-        '</html>',
-    ])
-    return '\n'.join(parts) + '\n'
+    template = _load_template('summary.html')
+    if template.count('<!--DATA-->') != 1:
+        raise ValueError(
+            'summary.html must contain exactly one <!--DATA--> slot')
+    values = {
+        'SUMMARY_HTML': _summary_html(summary),
+        'CHART_HTML': _chart_html(summary),
+        'METADATA_HTML': _metadata_html(payload.get('metadata')),
+        'RECORD_ROWS_HTML': _html_record_rows(rows),
+        'CATEGORY_OPTIONS_HTML': _category_options_html(rows),
+        'CANONICAL_JSON_HTML': _escaped(raw),
+        'EMPTY_STATE_HTML': _empty_state_html(rows),
+        'RESULT_COUNT': f'Showing {len(rows)} of {len(rows)} records.',
+    }
+    document = _fill_template(template, values, 'summary.html')
+    data_block = (SCRIPT_START + '\n' + _scriptsafe(raw) + '</script>')
+    return document.replace('<!--DATA-->', data_block, 1)
 
 
-def render(rows):
+def _validated_single_row(row):
+    if not isinstance(row, Mapping):
+        raise ValueError('row must be a mapping')
+    try:
+        copied = _copy_json(row, 'row 0', set())
+    except RecursionError:
+        raise ValueError('row 0 has excessive nesting') from None
+    record_id = copied.get('id')
+    if not isinstance(record_id, str) or not record_id.strip():
+        raise ValueError('row 0 needs a non-empty string id')
+    title = copied.get('title')
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError('row 0 needs a non-empty string title')
+    duplicate_of = copied.get('duplicate_of')
+    if (duplicate_of is not None
+            and (not isinstance(duplicate_of, str)
+                 or not duplicate_of.strip())):
+        raise ValueError(
+            'row 0 duplicate_of must be null or a non-empty string')
+    if duplicate_of == record_id:
+        raise ValueError('row 0 duplicate_of must not reference itself')
+    return _redact_raw_logs(copied)
+
+
+def _md_fenced_json(row):
+    text = json.dumps(row, ensure_ascii=False, sort_keys=True, indent=2,
+                      allow_nan=False)
+    text = html.escape(text, quote=False)
+    longest_run = max((len(match.group(0))
+                       for match in re.finditer(r'`+', text)), default=0)
+    fence = '`' * max(3, longest_run + 1)
+    return f'{fence}json\n{text}\n{fence}'
+
+
+def _display_or_missing(value):
+    return 'not recorded' if value is None else _md_text(_display(value))
+
+
+def render_finding(row):
+    """Render one validated, already-redacted finding as safe Markdown.
+
+    This single-finding detail view uses the static ``templates/finding.md``
+    template.  It accepts a duplicate whose primary is not included (the
+    reference is displayed, not resolved); full-report duplicate validation
+    belongs to :func:`render`.  All dynamic fields are escaped for Markdown,
+    including hostile HTML and GFM autolink candidates, and the available row
+    JSON is shown in a dynamically sized fence with HTML escaping.  The
+    caller is responsible for redaction, exactly as for :func:`render`.
+    """
+    canonical = _validated_single_row(row)
+    row = canonical
+    duplicate_of = row.get('duplicate_of')
+    description = _first_value(row, ('description',))
+    supporting = _collect_fields(
+        row, ('supporting_evidence', 'supporting', 'supportingEvidence'))
+    counter = _collect_fields(
+        row, ('counter_evidence', 'counter', 'counterEvidence'))
+    unknowns = _collect_fields(
+        row, ('unknowns', 'unknown', 'limitations', 'limitation',
+              'missing_info', 'static_limitation', 'dynamic_limitation',
+              'review_reasons'))
+    values = {
+        'ID': _md_text(row['id']),
+        'TITLE': _md_text(row['title']),
+        'STATE': _row_state(row),
+        'DUPLICATE_OF': (_md_text(duplicate_of)
+                         if duplicate_of is not None else 'none'),
+        'FINAL_VERDICT': _md_text(_field_text(row, 'final_verdict')),
+        'CONFIRMATION': _display_or_missing(_confirmation(row)),
+        'CONFIDENCE': _display_or_missing(_confidence(row)),
+        'CATEGORY': _md_text(_category(row)),
+        'STATIC_VERDICT': _display_or_missing(_static_verdict(row)),
+        'DYNAMIC_VERDICT': _display_or_missing(_dynamic_verdict(row)),
+        'DESCRIPTION': _display_or_missing(description),
+        'LOCATIONS': _markdown_items(_location_lines(row)),
+        'SUPPORTING': _markdown_items(supporting),
+        'COUNTER': _markdown_items(counter),
+        'UNKNOWNS': _markdown_items(unknowns),
+        'REFERENCES': _markdown_references(row),
+        'ROW_JSON': _md_fenced_json(row),
+    }
+    template = _load_template('finding.md')
+    return _fill_template(template, values, 'finding.md').rstrip() + '\n'
+
+
+def render(rows, *, metadata=None):
     """Return ``{'json': ..., 'md': ..., 'html': ...}`` for a complete row list.
+
+    ``metadata`` is optional.  When supplied it must be a JSON-safe mapping
+    (for example report/skill version, environment and elapsed time).  It is
+    copied and redacted like any other display data, included as an extra
+    top-level ``metadata`` key in the JSON envelope, and shown in Markdown
+    and HTML.  With ``metadata=None`` the envelope is exactly
+    ``{'summary', 'rows'}`` for backward compatibility.
 
     Rendering is presentation only.  The caller must pass already-redacted
     public display rows; arbitrary free text is not sanitized and the fixed
@@ -585,9 +1010,11 @@ def render(rows):
     require the complete list, so filtered exports must be derived from a
     full render rather than passed back as partial rows.  Validation, summary
     semantics and output guarantees are documented in the module docstring.
-    Invalid input raises ``ValueError`` naming the row.
+    Invalid input raises ``ValueError`` naming the row.  Use
+    :func:`render_finding` for a one-row Markdown detail view.
     """
     canonical = _validated_rows(rows)
+    normalized_metadata = _normalize_metadata(metadata)
     for index, row in enumerate(canonical):
         try:
             json.dumps(row, ensure_ascii=False, allow_nan=False,
@@ -596,6 +1023,8 @@ def render(rows):
             raise ValueError(
                 f'row {index} cannot be serialized as JSON: {exc}') from None
     payload = {'summary': _summary(canonical), 'rows': canonical}
+    if normalized_metadata is not None:
+        payload['metadata'] = normalized_metadata
     try:
         raw = json.dumps(payload, ensure_ascii=False, indent=2,
                          allow_nan=False, sort_keys=True) + '\n'

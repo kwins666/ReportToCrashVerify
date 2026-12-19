@@ -9,8 +9,6 @@
     "verdict",
     "basis",
     "confidence",
-    "static_verdict",
-    "dynamic_verdict",
     "evidence_conflict",
     "refs"
   ],
@@ -37,7 +35,8 @@
         "LIKELY_TRUE",
         "INCONCLUSIVE",
         "LIKELY_FALSE",
-        "FALSE_POSITIVE"
+        "FALSE_POSITIVE",
+        null
       ]
     },
     "dynamic_verdict": {
@@ -49,9 +48,18 @@
         "BUILD_FAILED",
         "EXECUTION_FAILED",
         "NO_TEST_AVAILABLE",
-        "INCONCLUSIVE"
+        "INCONCLUSIVE",
+        null
       ]
     },
+    "static_status": {
+      "enum": ["COMPLETED", "FAILED", "SKIPPED", "BLOCKED"]
+    },
+    "dynamic_status": {
+      "enum": ["COMPLETED", "FAILED", "SKIPPED", "BLOCKED"]
+    },
+    "static_limitation": {"$ref": "#/$defs/nonblankString"},
+    "dynamic_limitation": {"$ref": "#/$defs/nonblankString"},
     "evidence_conflict": {"type": "boolean"},
     "review_required": {"const": false},
     "review_reasons": {
@@ -76,6 +84,95 @@
     "extensions": {"type": "object"}
   },
   "allOf": [
+    {
+      "if": {
+        "required": ["static_status"],
+        "properties": {
+          "static_status": {"enum": ["FAILED", "SKIPPED", "BLOCKED"]}
+        }
+      },
+      "then": {
+        "required": ["static_limitation"],
+        "properties": {
+          "static_limitation": {"$ref": "#/$defs/nonblankString"},
+          "static_verdict": {"type": "null"}
+        }
+      },
+      "else": {
+        "required": ["static_verdict"],
+        "properties": {
+          "static_verdict": {
+            "enum": [
+              "CONFIRMED",
+              "LIKELY_TRUE",
+              "INCONCLUSIVE",
+              "LIKELY_FALSE",
+              "FALSE_POSITIVE"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["dynamic_status"],
+        "properties": {
+          "dynamic_status": {"enum": ["FAILED", "SKIPPED", "BLOCKED"]}
+        }
+      },
+      "then": {
+        "required": ["dynamic_limitation"],
+        "properties": {
+          "dynamic_limitation": {"$ref": "#/$defs/nonblankString"},
+          "dynamic_verdict": {"type": "null"}
+        }
+      },
+      "else": {
+        "required": ["dynamic_verdict"],
+        "properties": {
+          "dynamic_verdict": {
+            "enum": [
+              "REPRODUCED",
+              "NOT_REPRODUCED",
+              "NOT_COVERED",
+              "COVERAGE_UNKNOWN",
+              "BUILD_FAILED",
+              "EXECUTION_FAILED",
+              "NO_TEST_AVAILABLE",
+              "INCONCLUSIVE"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["static_status"],
+            "properties": {
+              "static_status": {
+                "enum": ["FAILED", "SKIPPED", "BLOCKED"]
+              }
+            }
+          },
+          {
+            "required": ["dynamic_status"],
+            "properties": {
+              "dynamic_status": {
+                "enum": ["FAILED", "SKIPPED", "BLOCKED"]
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "verdict": {"const": "INCONCLUSIVE"},
+          "basis": {"const": "NONE"}
+        }
+      }
+    },
     {
       "if": {
         "required": ["verdict"],
@@ -197,6 +294,7 @@
   ],
   "$defs": {
     "nonemptyString": {"type": "string", "minLength": 1},
+    "nonblankString": {"type": "string", "pattern": "\\S"},
     "findingId": {"type": "string", "pattern": "^FIND-[0-9]{3,}$"},
     "refs": {
       "type": "array",

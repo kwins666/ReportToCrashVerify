@@ -17,8 +17,9 @@ Final verdicts are the five static-category names only. `REVIEW` is an
 internal action, never a final category. Confidence is `HIGH`, `MEDIUM`, or
 `LOW` and measures support for the conclusion, not probability. Basis is
 `STATIC_ONLY`, `DYNAMIC_ONLY`, `BOTH`, or `NONE`; only `CONFIRMED` may use a
-non-`NONE` basis. Both original branch verdicts, conflicts, citations, and
-unresolved items are preserved.
+non-`NONE` basis. Each original branch verdict that exists is preserved,
+along with unavailable-branch status/limitations, conflicts, citations, and
+unresolved items.
 
 ## Matrix and review routing
 
@@ -58,18 +59,40 @@ review to `CONFIRMED`. If an actual review resolves the evidence upstream,
 feed the revised branch verdicts through this same matrix.
 
 `scheduler.final_decision(static_verdict, assessment, *, reviews=0,
-missing_info=())` is a thin wrapper over `resolve_assessment`:
-`reviews=0` means no independent review has happened, `reviews=1` means it
-has. Any other value (including booleans) raises `ValueError`. Only call it
-when a final matrix decision is intended; it is not a way to retry an explicit
-`INCONCLUSIVE` action.
+missing_info=(), limitations=None, branch_statuses=None,
+independent_review_available=True)` delegates normal cases to
+`resolve_assessment`: `reviews=0` means no independent review has happened,
+`reviews=1` means it has. Any other value (including booleans) raises
+`ValueError`. Only call it when a final matrix decision is intended; it is
+not a way to retry an explicit `INCONCLUSIVE` action.
+
+If a branch has no verdict (`static_verdict=None`, or `assessment` is
+`None`/has no or `None` verdict), never pass that gap into
+`verdict.resolve_assessment`. `final_decision` returns conservative
+`INCONCLUSIVE`/`NONE`, `review_required=False`, preserves `review_reasons`
+and `missing_info`, and appends the matching nonblank limitation from
+`limitations` (or an explicit missing-limitation note when absent). Declare
+the stage status through `branch_statuses={"static": "FAILED", ...}` when
+known; an unavailable status may not carry an invented branch verdict.
+`FAILED`, `SKIPPED` and `BLOCKED` branches never confirm.
+
+`independent_review_available=False` means only a same-context re-check was
+possible; it is never independent review and `reviews=1` is not treated as
+one. If the matrix would require review, `final_decision` returns
+`INCONCLUSIVE`/`NONE` with the reasons and gaps preserved and
+`INDEPENDENT_REVIEW_UNAVAILABLE` in `missing_info`. A non-review decision
+passes through normally. Never report that a review was performed when this
+flag is false; the single-agent plan sets `independent_review_available` to
+`false` and `dynamic_gate_required` to `true`. That plan only describes
+steps: a dynamic step still needs an allowed `policy.execution_gate` record
+and is not permission to execute.
 
 ## `scheduler.next_action`: status -> action
 
 `next_action(static, dynamic, unresolved, reviews, *, evidence_conflict=False,
-review_reasons=(), assessment=None)` is pure orchestration. `static` and
-`dynamic` are branch stage statuses (`PENDING`, `RUNNING`, `COMPLETED`,
-`BLOCKED`, `FAILED`, `SKIPPED`, `INTERRUPTED`):
+review_reasons=(), assessment=None, limitations=None)` is pure orchestration.
+`static` and `dynamic` are branch stage statuses (`PENDING`, `RUNNING`,
+`COMPLETED`, `BLOCKED`, `FAILED`, `SKIPPED`, `INTERRUPTED`):
 
 | condition | action |
 |---|---|
@@ -77,7 +100,8 @@ review_reasons=(), assessment=None)` is pure orchestration. `static` and
 | otherwise either branch is `PENDING`, `RUNNING`, or `INTERRUPTED` | `WAIT` |
 | both branches are terminal (`COMPLETED`, `FAILED`, `SKIPPED`), unresolved or trigger present, `reviews=0` | `REVIEW` |
 | same, `reviews=1` | `INCONCLUSIVE` |
-| both terminal, no trigger, `unresolved=False` | `DECIDE` |
+| both terminal, no trigger, `unresolved=False`, but a `FAILED`/`SKIPPED` branch has no recorded nonblank limitation | `BLOCKED` (record the limitation first) |
+| both terminal, no trigger, `unresolved=False`, every `FAILED`/`SKIPPED` branch has a nonblank limitation | `DECIDE` |
 
 The plan contract includes:
 
@@ -94,6 +118,14 @@ confirmation; pass `unresolved=True` (and/or explicit review reasons) when the
 branch has not supplied affirmative evidence. Missing evidence never becomes
 a static refutation. `FAILED`/`SKIPPED` terminal limitations do not block other
 findings, and `BLOCKED` is distinct from both: it awaits the user.
+
+`limitations` is `None` or a mapping with only the keys `static` and/or
+`dynamic`, each mapped to a nonblank string (for example
+`{"static": "source snapshot missing"}`). Missing or blank limitations for a
+`FAILED`/`SKIPPED` branch turn an otherwise `DECIDE` into `BLOCKED`; they do
+not suppress an unresolved `REVIEW`/`INCONCLUSIVE` path. A `COMPLETED` branch
+needs no limitation. Invalid limitation shapes or values raise `ValueError`
+before status shortcuts.
 
 `reviews` counts independent review rounds already held and must be exactly
 `0` or `1` (not bool); more than one is rejected. `policy.retry_limit("judge")`
@@ -116,9 +148,26 @@ test or build.
 
 Use `intake.validate_document("verdict", document)` on the final verdict
 artifact (`findings/<id>/verdict.json`). Required fields include `finding_id`,
-source `version` string, `verdict`, `basis`, `confidence`, both branch
-verdicts, `evidence_conflict`, non-empty unique `refs`, and (when present)
-`review_reasons`/`missing_info`/`reason`. A final document must have
+source `version` string, `verdict`, `basis`, `confidence`,
+`evidence_conflict`, non-empty unique `refs`, and (when present)
+`review_reasons`/`missing_info`/`reason`. A branch with a verdict keeps its
+`static_verdict`/`dynamic_verdict` enum value.
+
+## Unavailable branch representation
+
+If a static or dynamic stage is `FAILED`, `SKIPPED` or `BLOCKED`, do not
+invent a branch verdict for it. The final artifact uses
+`static_status`/`dynamic_status` in `FAILED`, `SKIPPED` or `BLOCKED` plus a
+nonblank `static_limitation`/`dynamic_limitation`, and leaves the matching
+`static_verdict`/`dynamic_verdict` `null` or absent. The schema permits that
+only with the matching status and limitation and requires the final verdict
+to be `INCONCLUSIVE` with basis `NONE`. A `BLOCKED` branch means the user must
+act; `FAILED`/`SKIPPED` are recorded limitations, never evidence of success
+or a false positive. Normal branches keep their enum verdict and optional
+`*_status: "COMPLETED"`; `COMPLETED` needs no limitation. Never record
+`review_required=true` or `REVIEW` in a final artifact.
+
+A final document must have
 `review_required=false`; the internal `REVIEW` result is not schema-valid as a
 final verdict. Record reviewer/judge role context and the evidence identifiers
 used. Do not modify the evidence to fit a desired verdict.

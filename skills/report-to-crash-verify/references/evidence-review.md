@@ -69,7 +69,12 @@ otherwise look confirmatory. If you pass an assessment through
 assessment=assessment)` likewise routes to `REVIEW` and never to `DECIDE`.
 Before one independent review the action is `REVIEW`; after it, an unresolved
 trigger becomes `INCONCLUSIVE`. Passing `reviews=2` is rejected: one review
-is the maximum. Do not call a second review to seek confirmation.
+is the maximum. Do not call a second review to seek confirmation. A terminal
+`FAILED`/`SKIPPED` branch without a recorded nonblank limitation is withheld
+from `DECIDE` (`BLOCKED`) by `limitations={"static": ..., "dynamic": ...}`;
+`COMPLETED` needs none. A same-context re-check never counts as the one
+independent review: pass `independent_review_available=False` to
+`scheduler.final_decision` and never claim a review was performed.
 
 ## Judge decision boundary
 
@@ -83,20 +88,30 @@ decision returns the internal `REVIEW` action (`review_required=True` in
 `verdict.resolve_assessment`, not a final verdict). After the single review,
 use `scheduler.final_decision(static_verdict, assessment, reviews=1,
 missing_info=[...])` to obtain `INCONCLUSIVE` with the preserved reasons and
-missing information. Never reinterpret absence of evidence as a false
-positive.
+missing information. With `independent_review_available=False`, an
+unresolved review trigger never uses `reviews=1` as an independent review:
+the same call returns `INCONCLUSIVE`/`NONE` and lists
+`INDEPENDENT_REVIEW_UNAVAILABLE` in `missing_info`. Never reinterpret absence
+of evidence as a false positive. A missing branch verdict (for example a
+`FAILED`/`SKIPPED`/`BLOCKED` branch) is never passed into
+`verdict.resolve_assessment`: `final_decision` returns conservative
+`INCONCLUSIVE`/`NONE` and preserves the branch limitation in `missing_info`.
 
 Required output is a final verdict document conforming to
 `schemas/verdict.schema.json`: `finding_id`, source `version` string,
-`verdict`, `basis`, `confidence`, both original `static_verdict` and
-`dynamic_verdict`, `evidence_conflict`, non-empty unique `refs`, and relevant
-`review_reasons`/`missing_info`/`reason`. `review_required` must be `false`
-in a final document; `REVIEW` is never a five-way category. Confirmation
-basis is `STATIC_ONLY`, `DYNAMIC_ONLY`, or `BOTH` only for `CONFIRMED`; all
-other final verdicts use `NONE`. Confidence communicates support, not
-probability. Preserve both original branch verdicts, citations, conflicts,
-and unresolved items. If information is missing, list it and return
-`INCONCLUSIVE` rather than guessing.
+`verdict`, `basis`, `confidence`, `evidence_conflict`, non-empty unique
+`refs`, and relevant `review_reasons`/`missing_info`/`reason`. Branch
+verdicts (`static_verdict`/`dynamic_verdict`) are required when a branch has
+a verdict. An unavailable branch (`FAILED`, `SKIPPED` or `BLOCKED`) instead
+uses its `<branch>_status` and nonblank `<branch>_limitation` with the branch
+verdict `null` or omitted; the schema then requires `INCONCLUSIVE`/`NONE`.
+A completed branch needs no limitation. `review_required` must be `false` in
+a final document; `REVIEW` is never a five-way category. Confirmation basis
+is `STATIC_ONLY`, `DYNAMIC_ONLY`, or `BOTH` only for `CONFIRMED`; all other
+final verdicts use `NONE`. Confidence communicates support, not probability.
+Preserve branch verdicts when present, unavailable-branch status/limitations,
+citations, conflicts, and unresolved items. If information is missing, list
+it and return `INCONCLUSIVE` rather than guessing.
 
 ## Redaction responsibility
 

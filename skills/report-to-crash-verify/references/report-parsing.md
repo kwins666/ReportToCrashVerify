@@ -129,7 +129,11 @@ or candidate: record the reason in `missing_fields`, `unresolved`, or a stage
 limitation instead of aborting unrelated findings. Retry parsing/schema work
 only through `scheduler.record_attempt` / `policy.can_retry` (defaults: two
 parse and two schema retries, and no new attempt for the same error twice
-without new evidence).
+without new evidence). After a successful retry call
+`scheduler.record_success(ledger, kind)` to clear the consecutive-error
+slots without reducing attempts/rounds; the numeric limit still applies.
+`scheduler.retry_allowed` is a read-only preflight check, not permission
+obtained after observing a future error.
 
 Finish this phase only after every surviving finding validates against
 `schemas/finding.schema.json`, every original claim remains traceable, and

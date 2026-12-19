@@ -34,6 +34,16 @@ def complete_both_branches(document, finding_id):
                          refs=[f'findings/{finding_id}/dynamic/result.json'])
 
 
+def allow_gates(*finding_ids, reason='USER_SPECIFIED_ISOLATED'):
+    """Return valid ALLOW gate decision records keyed by finding."""
+    if not finding_ids:
+        finding_ids = ('FIND-001',)
+    return {
+        finding_id: {'decision': policy.ALLOW, 'reason': reason}
+        for finding_id in finding_ids
+    }
+
+
 class NextActionTests(unittest.TestCase):
     def test_contract_examples(self):
         self.assertEqual(
@@ -46,14 +56,78 @@ class NextActionTests(unittest.TestCase):
         for left in ('COMPLETED', 'FAILED', 'SKIPPED'):
             for right in ('COMPLETED', 'FAILED', 'SKIPPED'):
                 with self.subTest(left=left, right=right):
+                    limitations = {
+                        branch: 'recorded terminal limitation'
+                        for branch, value in (('static', left),
+                                              ('dynamic', right))
+                        if value in ('FAILED', 'SKIPPED')
+                    }
                     self.assertEqual(
-                        scheduler.next_action(left, right, False, 0),
+                        scheduler.next_action(left, right, False, 0,
+                                              limitations=limitations),
                         'DECIDE')
                     self.assertEqual(
-                        scheduler.next_action(left, right, True, 0), 'REVIEW')
+                        scheduler.next_action(left, right, True, 0,
+                                              limitations=limitations),
+                        'REVIEW')
+                    self.assertEqual(
+                        scheduler.next_action(left, right, True, 1,
+                                              limitations=limitations),
+                        'INCONCLUSIVE')
+
+    def test_terminal_limitations_required_before_decide(self):
+        for terminal in ('FAILED', 'SKIPPED'):
+            for left, right in ((terminal, 'COMPLETED'),
+                                ('COMPLETED', terminal),
+                                (terminal, terminal)):
+                by_branch = {
+                    'static': 'static source unavailable',
+                    'dynamic': 'approved test entry unavailable',
+                }
+                limitations = {
+                    branch: by_branch[branch]
+                    for branch, status in (('static', left),
+                                           ('dynamic', right))
+                    if status == terminal
+                }
+                with self.subTest(left=left, right=right):
+                    self.assertEqual(
+                        scheduler.next_action(left, right, False, 0),
+                        'BLOCKED')
+                    self.assertEqual(
+                        scheduler.next_action(left, right, False, 0,
+                                              limitations=limitations),
+                        'DECIDE')
+                    # An unresolved review path still reports the review
+                    # outcome instead of being hidden by the missing text.
+                    self.assertEqual(
+                        scheduler.next_action(left, right, True, 0),
+                        'REVIEW')
                     self.assertEqual(
                         scheduler.next_action(left, right, True, 1),
                         'INCONCLUSIVE')
+
+    def test_completed_branches_need_no_limitation(self):
+        self.assertEqual(
+            scheduler.next_action('COMPLETED', 'COMPLETED', False, 0),
+            'DECIDE')
+        self.assertEqual(
+            scheduler.next_action('COMPLETED', 'BLOCKED', False, 0),
+            'BLOCKED')
+
+    def test_invalid_limitations_raise_before_shortcuts(self):
+        for bad in ([], 'static', {'static': ''}, {'static': '   '},
+                    {'static': None}, {'static': 3},
+                    {'other': 'reason'}, {'static': 'ok', 'extra': 'no'}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    scheduler.next_action(
+                        'COMPLETED', 'COMPLETED', False, 0,
+                        limitations=bad)
+                with self.assertRaises(ValueError):
+                    scheduler.next_action(
+                        'RUNNING', 'COMPLETED', False, 0,
+                        limitations=bad)
 
     def test_nonterminal_statuses_wait(self):
         for waiting in ('PENDING', 'RUNNING', 'INTERRUPTED'):
@@ -230,6 +304,78 @@ class NextActionTests(unittest.TestCase):
         result['missing_info'].append('local change')
         self.assertEqual(gaps, ['missing log'])
 
+    def test_final_decision_handles_unavailable_branches_without_inventing_verdicts(self):
+        assessment = {'verdict': 'REPRODUCED', 'evidence_conflict': False}
+        result = scheduler.final_decision(
+            None, assessment, reviews=0,
+            missing_info=['static branch failed'],
+            limitations={'static': 'source snapshot unavailable'},
+            branch_statuses={'static': 'FAILED'})
+        self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(result['basis'], 'NONE')
+        self.assertFalse(result['review_required'])
+        self.assertIn('static branch failed', result['missing_info'])
+        self.assertIn('source snapshot unavailable', result['missing_info'])
+
+        dynamic_missing = scheduler.final_decision(
+            'CONFIRMED',
+            {'verdict': None, 'evidence_conflict': False},
+            missing_info=['dynamic branch skipped'],
+            limitations={'dynamic': 'approved test entry unavailable'},
+            branch_statuses={'dynamic': 'SKIPPED'})
+        self.assertEqual(dynamic_missing['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(dynamic_missing['basis'], 'NONE')
+        self.assertIn('dynamic branch skipped',
+                      dynamic_missing['missing_info'])
+        self.assertIn('approved test entry unavailable',
+                      dynamic_missing['missing_info'])
+
+        no_assessment = scheduler.final_decision('CONFIRMED', None)
+        self.assertEqual(no_assessment['verdict'], 'INCONCLUSIVE')
+        self.assertEqual(no_assessment['basis'], 'NONE')
+        self.assertFalse(no_assessment['review_required'])
+
+        with self.assertRaises(ValueError):
+            scheduler.final_decision(
+                'CONFIRMED', assessment,
+                limitations={'static': 'source snapshot unavailable'},
+                branch_statuses={'static': 'FAILED'})
+
+    def test_final_decision_does_not_claim_unavailable_independent_review(self):
+        assessment = {
+            'verdict': 'REPRODUCED',
+            'evidence_conflict': True,
+            'review_reasons': ['EVIDENCE_CONFLICT'],
+        }
+        for reviews in (0, 1):
+            with self.subTest(reviews=reviews):
+                result = scheduler.final_decision(
+                    'CONFIRMED', assessment, reviews=reviews,
+                    missing_info=['missing counter-evidence review'],
+                    independent_review_available=False)
+                self.assertEqual(result['verdict'], 'INCONCLUSIVE')
+                self.assertEqual(result['basis'], 'NONE')
+                self.assertFalse(result['review_required'])
+                self.assertEqual(result['review_reasons'],
+                                 ('EVIDENCE_CONFLICT',))
+                self.assertIn('missing counter-evidence review',
+                              result['missing_info'])
+                self.assertIn('INDEPENDENT_REVIEW_UNAVAILABLE',
+                              result['missing_info'])
+
+        not_review = scheduler.final_decision(
+            'CONFIRMED',
+            {'verdict': 'REPRODUCED', 'evidence_conflict': False},
+            independent_review_available=False)
+        self.assertEqual(not_review['verdict'], 'CONFIRMED')
+        self.assertEqual(not_review['basis'], 'BOTH')
+
+        for bad in (0, 1, 'no', None):
+            with self.assertRaises(ValueError):
+                scheduler.final_decision(
+                    'CONFIRMED', assessment,
+                    independent_review_available=bad)
+
 
 class LimitTests(unittest.TestCase):
     def test_defaults_and_lower_platform_and_global_caps(self):
@@ -283,7 +429,8 @@ class LimitTests(unittest.TestCase):
 class JobPlanTests(unittest.TestCase):
     def test_job_shape_and_static_dynamic_isolation(self):
         document = make_state('FIND-001')
-        jobs = scheduler.jobs_for_state(document)
+        gates = allow_gates()
+        jobs = scheduler.jobs_for_state(document, gate_decisions=gates)
         self.assertEqual([job['kind'] for job in jobs],
                          ['static', 'build', 'test'])
         self.assertEqual([job['id'] for job in jobs], [
@@ -312,12 +459,15 @@ class JobPlanTests(unittest.TestCase):
                              for item in static_job['inputs']))
         self.assertFalse(any('static/result.json' in item
                              for item in test_job['inputs']))
-        self.assertEqual(jobs, scheduler.jobs_for_state(document))
+        self.assertEqual(
+            jobs, scheduler.jobs_for_state(document, gate_decisions=gates))
 
     def test_judge_waits_for_both_branches_and_report_for_judge(self):
         document = make_state('FIND-001')
+        gates = allow_gates()
         kinds = lambda: [job['kind']
-                         for job in scheduler.jobs_for_state(document)]
+                         for job in scheduler.jobs_for_state(
+                             document, gate_decisions=gates)]
         self.assertNotIn('judge', kinds())
         self.assertNotIn('report', kinds())
         state.complete_stage(document, 'FIND-001', 'static',
@@ -327,7 +477,8 @@ class JobPlanTests(unittest.TestCase):
                              refs=['findings/FIND-001/dynamic/result.json'])
         self.assertIn('judge', kinds())
         self.assertNotIn('report', kinds())
-        judge_job = next(job for job in scheduler.jobs_for_state(document)
+        judge_job = next(job for job in scheduler.jobs_for_state(
+                             document, gate_decisions=gates)
                          if job['kind'] == 'judge')
         self.assertEqual(judge_job['context_scope'], 'JUDGE')
         self.assertIn('static/result.json', judge_job['inputs'])
@@ -335,27 +486,31 @@ class JobPlanTests(unittest.TestCase):
         state.complete_stage(document, 'FIND-001', 'judge',
                              refs=['findings/FIND-001/verdict.json'])
         self.assertIn('report', kinds())
-        report_job = next(job for job in scheduler.jobs_for_state(document)
+        report_job = next(job for job in scheduler.jobs_for_state(
+                              document, gate_decisions=gates)
                           if job['kind'] == 'report')
         self.assertEqual(report_job['context_scope'], 'REPORT')
         self.assertIn('verdict.json', report_job['inputs'])
 
     def test_build_must_complete_before_test_is_selected(self):
         document = make_state('FIND-001')
-        first = scheduler.schedule(document)
+        gates = allow_gates()
+        first = scheduler.schedule(document, gate_decisions=gates)
         self.assertNotIn('test', [job['kind'] for job in first['start']])
         self.assertIn('build', [job['kind'] for job in first['start']])
         second = scheduler.schedule(
-            document, completed={'FIND-001:build'})
+            document, completed={'FIND-001:build'}, gate_decisions=gates)
         self.assertIn('test', [job['kind'] for job in second['start']])
         self.assertNotIn('build', [job['kind'] for job in second['start']])
         third = scheduler.schedule(
-            document, completed={'FIND-001:build', 'FIND-001:test'})
+            document, completed={'FIND-001:build', 'FIND-001:test'},
+            gate_decisions=gates)
         self.assertNotIn('test', [job['kind'] for job in third['start']])
 
     def test_default_finding_and_agent_caps(self):
         document = make_state(*[f'FIND-{n:03d}' for n in range(1, 6)])
-        result = scheduler.schedule(document)
+        result = scheduler.schedule(
+            document, gate_decisions=allow_gates(*document['findings']))
         started = result['start']
         self.assertEqual(result['rotation'], 1)
         self.assertEqual({job['finding_id'] for job in started},
@@ -376,7 +531,8 @@ class JobPlanTests(unittest.TestCase):
         for finding_id in document['findings']:
             state.checkpoint(document, finding_id, 'static', 'FAILED',
                              error='static source unavailable')
-        result = scheduler.schedule(document)
+        result = scheduler.schedule(
+            document, gate_decisions=allow_gates(*document['findings']))
         self.assertEqual(
             sum(job['kind'] == 'build' for job in result['start']), 1)
         self.assertNotIn('test', [job['kind'] for job in result['start']])
@@ -389,7 +545,8 @@ class JobPlanTests(unittest.TestCase):
         result = scheduler.schedule(
             document,
             completed={f'{finding_id}:build'
-                       for finding_id in document['findings']})
+                       for finding_id in document['findings']},
+            gate_decisions=allow_gates(*document['findings']))
         self.assertEqual(
             sum(job['kind'] == 'test' for job in result['start']), 1)
         self.assertLessEqual(
@@ -400,31 +557,37 @@ class JobPlanTests(unittest.TestCase):
         document = make_state('FIND-001', 'FIND-002', 'FIND-003')
         for finding_id in document['findings']:
             complete_both_branches(document, finding_id)
-        default = scheduler.schedule(document)
+        gates = allow_gates(*document['findings'])
+        default = scheduler.schedule(document, gate_decisions=gates)
         judges = [job for job in default['start'] if job['kind'] == 'judge']
         self.assertEqual(len(judges), 2)
         lowered = scheduler.schedule(
-            document, platform_limits={'max_parallel_judges': 1})
+            document, platform_limits={'max_parallel_judges': 1},
+            gate_decisions=gates)
         self.assertEqual(
             sum(job['kind'] == 'judge' for job in lowered['start']), 1)
         zero = scheduler.schedule(
-            document, platform_limits={'max_parallel_judges': 0})
+            document, platform_limits={'max_parallel_judges': 0},
+            gate_decisions=gates)
         self.assertFalse(any(job['kind'] == 'judge'
                              for job in zero['start']))
 
     def test_agent_cap_can_be_lowered_or_zero(self):
         document = make_state('FIND-001')
+        gates = allow_gates()
         lowered = scheduler.schedule(
-            document, platform_limits={'max_agents': 1})
+            document, platform_limits={'max_agents': 1},
+            gate_decisions=gates)
         self.assertLessEqual(
             sum(job['kind'] in ('static', 'test', 'judge')
                 for job in lowered['start']), 1)
         zero = scheduler.schedule(
-            document, limits={'max_agents': 0})
+            document, limits={'max_agents': 0}, gate_decisions=gates)
         self.assertFalse(any(job['kind'] in ('static', 'test', 'judge')
                              for job in zero['start']))
         no_finding = scheduler.schedule(
-            document, global_limits={'max_parallel_findings': 0})
+            document, global_limits={'max_parallel_findings': 0},
+            gate_decisions=gates)
         self.assertEqual(no_finding['start'], [])
 
     def test_limits_are_validated_even_when_nothing_can_start(self):
@@ -440,10 +603,12 @@ class JobPlanTests(unittest.TestCase):
 
     def test_running_jobs_consume_capacity_and_are_not_reselected(self):
         document = make_state('FIND-001', 'FIND-002')
-        running = scheduler.jobs_for_state(document, completed=())[:1]
+        gates = allow_gates('FIND-001', 'FIND-002')
+        running = scheduler.jobs_for_state(
+            document, completed=(), gate_decisions=gates)[:1]
         self.assertEqual(running[0]['id'], 'FIND-001:static')
         result = scheduler.schedule(
-            document, running=running,
+            document, running=running, gate_decisions=gates,
             platform_limits={'max_agents': 1,
                              'max_parallel_findings': 1})
         self.assertNotIn(running[0]['id'],
@@ -470,14 +635,17 @@ class JobPlanTests(unittest.TestCase):
     def test_completed_jobs_are_not_selected_again(self):
         document = make_state('FIND-001')
         completed = {'FIND-001:static', 'FIND-001:build'}
-        jobs = scheduler.jobs_for_state(document, completed=completed)
+        gates = allow_gates()
+        jobs = scheduler.jobs_for_state(
+            document, completed=completed, gate_decisions=gates)
         self.assertNotIn('FIND-001:static', [job['id'] for job in jobs])
         self.assertNotIn('FIND-001:build', [job['id'] for job in jobs])
         self.assertIn('FIND-001:test', [job['id'] for job in jobs])
         self.assertNotIn('FIND-001:static',
                          [job['id'] for job in
                           scheduler.schedule(document,
-                                             completed=completed)['start']])
+                                             completed=completed,
+                                             gate_decisions=gates)['start']])
 
     def test_dependencies_require_completion_not_selection(self):
         candidates = [
@@ -562,6 +730,156 @@ class JobPlanTests(unittest.TestCase):
             scheduler.make_job('FIND-001', 'static', depends_on='oops')
 
 
+class DynamicGateTests(unittest.TestCase):
+    def test_dynamic_running_state_schedules_one_phase_at_a_time(self):
+        document = make_state('FIND-001')
+        state.complete_stage(
+            document, 'FIND-001', 'static',
+            refs=['findings/FIND-001/static/result.json'])
+        state.begin_stage(document, 'FIND-001', 'dynamic')
+        gates = allow_gates()
+
+        first = scheduler.schedule(document, gate_decisions=gates)
+        self.assertEqual([job['id'] for job in first['start']],
+                         ['FIND-001:build'])
+        running_build = scheduler.make_job('FIND-001', 'build')
+        self.assertEqual(
+            scheduler.schedule(
+                document, running=[running_build],
+                gate_decisions=gates)['start'], [])
+
+        second = scheduler.schedule(
+            document, completed={'FIND-001:build'}, gate_decisions=gates)
+        self.assertEqual([job['id'] for job in second['start']],
+                         ['FIND-001:test'])
+        running_test = scheduler.make_job('FIND-001', 'test')
+        self.assertEqual(
+            scheduler.schedule(
+                document, running=[running_test],
+                completed={'FIND-001:build'},
+                gate_decisions=gates)['start'], [])
+        self.assertEqual(
+            scheduler.jobs_for_state(
+                document, running=[running_test],
+                completed={'FIND-001:build'},
+                gate_decisions=gates), [])
+        self.assertEqual(
+            scheduler.schedule(
+                document,
+                completed={'FIND-001:build', 'FIND-001:test'},
+                gate_decisions=gates)['start'], [])
+
+    def test_missing_or_non_allow_gate_withholds_build_and_test(self):
+        document = make_state('FIND-001')
+        denied = [
+            ('NEED_AUTHORIZATION', policy.NEED_AUTHORIZATION,
+             'HOST_AUTHORIZATION_REQUIRED'),
+            ('BLOCKED', policy.BLOCKED, 'ISOLATION_UNVERIFIED'),
+            ('NO_TEST_AVAILABLE', policy.NO_TEST_AVAILABLE,
+             'NO_TEST_ENTRY'),
+        ]
+        cases = [None, {}]
+        cases.extend({
+            'FIND-001': {'decision': decision, 'reason': reason},
+        } for _, decision, reason in denied)
+        for gates in cases:
+            with self.subTest(gates=gates):
+                jobs = scheduler.jobs_for_state(
+                    document, gate_decisions=gates)
+                self.assertEqual(
+                    [job['id'] for job in jobs], ['FIND-001:static'])
+                result = scheduler.schedule(
+                    document, gate_decisions=gates)
+                self.assertEqual(
+                    [job['id'] for job in result['start']],
+                    ['FIND-001:static'])
+                # A completed build alone never bypasses the gate for test.
+                self.assertEqual(
+                    [job['id'] for job in scheduler.jobs_for_state(
+                        document, completed={'FIND-001:build'},
+                        gate_decisions=gates)],
+                    ['FIND-001:static'])
+
+    def test_valid_allow_gate_enables_build_then_test(self):
+        document = make_state('FIND-001')
+        gates = allow_gates(reason='EXISTING_ISOLATION_VERIFIED')
+        jobs = scheduler.jobs_for_state(document, gate_decisions=gates)
+        self.assertEqual(
+            [job['id'] for job in jobs],
+            ['FIND-001:static', 'FIND-001:build', 'FIND-001:test'])
+        first = scheduler.schedule(document, gate_decisions=gates)
+        first_ids = [job['id'] for job in first['start']]
+        self.assertIn('FIND-001:build', first_ids)
+        self.assertNotIn('FIND-001:test', first_ids)
+        second = scheduler.schedule(
+            document, completed={'FIND-001:build'}, gate_decisions=gates)
+        second_ids = [job['id'] for job in second['start']]
+        self.assertIn('FIND-001:test', second_ids)
+        self.assertNotIn('FIND-001:build', second_ids)
+
+    def test_malformed_gate_records_raise(self):
+        document = make_state('FIND-001')
+        bad_values = [
+            [],
+            'ALLOW',
+            True,
+            {'FIND-001': 'ALLOW'},
+            {'FIND-001': True},
+            {'FIND-001': None},
+            {'FIND-001': {}},
+            {'FIND-001': {'decision': policy.ALLOW}},
+            {'FIND-001': {'reason': 'USER_SPECIFIED_ISOLATED'}},
+            {'FIND-001': {'decision': policy.ALLOW,
+                          'reason': 'USER_SPECIFIED_ISOLATED',
+                          'extra': True}},
+            {'FIND-001': {'decision': 'allow', 'reason': 'reason'}},
+            {'FIND-001': {'decision': policy.ALLOW, 'reason': '   '}},
+            {'FIND-001': {'decision': policy.ALLOW, 'reason': 3}},
+            {'FIND-999': {'decision': policy.ALLOW,
+                          'reason': 'USER_SPECIFIED_ISOLATED'}},
+            {'bad id': {'decision': policy.ALLOW,
+                        'reason': 'USER_SPECIFIED_ISOLATED'}},
+        ]
+        for gates in bad_values:
+            with self.subTest(gates=gates):
+                with self.assertRaises(ValueError):
+                    scheduler.jobs_for_state(
+                        document, gate_decisions=gates)
+        with self.assertRaises(ValueError):
+            scheduler.schedule(document, gate_decisions='ALLOW')
+
+    def test_alias_job_ids_are_rejected_in_running_completed_and_candidates(self):
+        document = make_state('FIND-001')
+        gates = allow_gates()
+        canonical = scheduler.jobs_for_state(
+            document, gate_decisions=gates)
+        self.assertEqual(len(canonical), len({job['id'] for job in canonical}))
+        self.assertEqual(
+            scheduler.jobs_for_state(document, gate_decisions=gates),
+            canonical)
+        alias = copy.deepcopy(canonical[0])
+        alias['id'] = 'FIND-001:static-alias'
+        with self.assertRaises(ValueError):
+            scheduler.schedule(
+                document, running=[alias], gate_decisions=gates)
+        with self.assertRaises(ValueError):
+            scheduler.jobs_for_state(
+                document, running=[alias], gate_decisions=gates)
+        with self.assertRaises(ValueError):
+            scheduler.select_jobs([alias])
+        for completed in ('FIND-001', 'FIND-001:alias',
+                          'FIND-001:build:extra', 'FIND-001:BUILD'):
+            with self.subTest(completed=completed):
+                with self.assertRaises(ValueError):
+                    scheduler.jobs_for_state(
+                        document, completed={completed},
+                        gate_decisions=gates)
+                with self.assertRaises(ValueError):
+                    scheduler.schedule(
+                        document, completed={completed},
+                        gate_decisions=gates)
+
+
 class BlockedAndLimitationTests(unittest.TestCase):
     def test_blocked_branch_awaits_user_and_does_not_schedule_judge(self):
         document = make_state('FIND-001')
@@ -573,7 +891,8 @@ class BlockedAndLimitationTests(unittest.TestCase):
         # limitation, but the scheduler keeps the finding awaiting the user.
         self.assertIn(('FIND-001', 'judge'),
                       state.ready_actions(document))
-        kinds = [job['kind'] for job in scheduler.jobs_for_state(document)]
+        kinds = [job['kind'] for job in scheduler.jobs_for_state(
+            document, gate_decisions=allow_gates())]
         self.assertNotIn('judge', kinds)
         self.assertEqual(
             scheduler.next_action('BLOCKED', 'COMPLETED', True, 1),
@@ -591,7 +910,8 @@ class BlockedAndLimitationTests(unittest.TestCase):
                 self.assertIn(
                     'judge',
                     [job['kind'] for job in
-                     scheduler.jobs_for_state(document)])
+                     scheduler.jobs_for_state(
+                         document, gate_decisions=allow_gates())])
                 self.assertEqual(
                     scheduler.next_action(terminal, 'COMPLETED', True, 1),
                     'INCONCLUSIVE')
@@ -602,7 +922,8 @@ class BlockedAndLimitationTests(unittest.TestCase):
                          error='awaiting authorization')
         state.checkpoint(document, 'FIND-002', 'static', 'FAILED',
                          error='compiler unavailable')
-        result = scheduler.schedule(document)
+        gates = allow_gates(*document['findings'])
+        result = scheduler.schedule(document, gate_decisions=gates)
         started_findings = {job['finding_id'] for job in result['start']}
         self.assertIn('FIND-003', started_findings)
         # FIND-003 is untouched by the blocked and failed findings.
@@ -613,7 +934,8 @@ class BlockedAndLimitationTests(unittest.TestCase):
         # dynamic work from the candidate set.
         self.assertIn(
             'FIND-002:build',
-            [job['id'] for job in scheduler.jobs_for_state(document)])
+            [job['id'] for job in scheduler.jobs_for_state(
+                document, gate_decisions=gates)])
 
 
 class SingleAgentPlanTests(unittest.TestCase):
@@ -621,10 +943,13 @@ class SingleAgentPlanTests(unittest.TestCase):
         plan = scheduler.single_agent_plan(['FIND-001', 'FIND-002'])
         self.assertEqual(plan['mode'], 'SINGLE_AGENT')
         self.assertIs(plan['independent_review'], False)
+        self.assertIs(plan['independent_review_available'], False)
+        self.assertIs(plan['dynamic_gate_required'], True)
         self.assertEqual(plan['context_isolation'],
                          scheduler.SINGLE_AGENT_CONTEXT_ISOLATION)
         self.assertEqual(plan['warning'], scheduler.SINGLE_AGENT_WARNING)
         self.assertIn('isolation', plan['warning'].lower())
+        self.assertIn('independent review', plan['warning'].lower())
         steps = plan['steps']
         self.assertEqual(len(steps), 8)
         self.assertEqual([step['order'] for step in steps],
@@ -790,6 +1115,67 @@ class RetryLedgerTests(unittest.TestCase):
             scheduler.new_retry_ledger()['kinds']['parse']['attempts'], 0)
         scheduler.retry_allowed(updated, 'parse', 'bad json')
         self.assertEqual(updated['kinds']['parse']['attempts'], 1)
+
+    def test_success_clears_consecutive_error_slots_without_resetting_budget(self):
+        config = policy.load_config()
+        config['retries']['build'] = 5
+        ledger = scheduler.new_retry_ledger()
+        ledger, allowed = scheduler.record_attempt(
+            ledger, 'build', 'A', config=config)
+        self.assertTrue(allowed)
+        self.assertFalse(scheduler.retry_allowed(
+            ledger, 'build', 'A', config=config))
+        snapshot = copy.deepcopy(ledger)
+        after_success = scheduler.record_success(ledger, 'build')
+        self.assertEqual(ledger, snapshot)
+        self.assertIsNot(after_success, ledger)
+        self.assertEqual(after_success['kinds']['build']['attempts'], 1)
+        self.assertIsNone(after_success['kinds']['build']['last_error'])
+        self.assertIsNone(after_success['kinds']['build']['previous_error'])
+        json.dumps(after_success, allow_nan=False)
+        self.assertTrue(scheduler.retry_allowed(
+            after_success, 'build', 'A', config=config))
+        after_success, allowed = scheduler.record_attempt(
+            after_success, 'build', 'A', config=config)
+        self.assertTrue(allowed)
+        self.assertEqual(after_success['kinds']['build']['attempts'], 2)
+        after_success, allowed = scheduler.record_attempt(
+            after_success, 'build', 'A', config=config)
+        self.assertFalse(allowed)
+        self.assertEqual(after_success['kinds']['build']['attempts'], 3)
+
+    def test_success_never_raises_the_numeric_retry_limit(self):
+        ledger = scheduler.new_retry_ledger()
+        ledger, allowed = scheduler.record_attempt(ledger, 'build', 'A')
+        self.assertTrue(allowed)
+        ledger = scheduler.record_success(ledger, 'build')
+        self.assertTrue(scheduler.retry_allowed(ledger, 'build', 'A'))
+        ledger, allowed = scheduler.record_attempt(ledger, 'build', 'A')
+        self.assertTrue(allowed)
+        self.assertEqual(ledger['kinds']['build']['attempts'], 2)
+        ledger, allowed = scheduler.record_attempt(ledger, 'build', 'B')
+        self.assertFalse(allowed)
+        self.assertFalse(scheduler.retry_allowed(
+            ledger, 'build', 'C', new_evidence=True))
+        ledger = scheduler.record_success(ledger, 'build')
+        self.assertEqual(ledger['kinds']['build']['attempts'], 3)
+        self.assertFalse(scheduler.retry_allowed(
+            ledger, 'build', 'C', new_evidence=True))
+        judge = scheduler.new_retry_ledger()
+        judge, _ = scheduler.record_attempt(judge, 'judge', 'A')
+        judge, _ = scheduler.record_attempt(judge, 'judge', 'B')
+        judge = scheduler.record_success(judge, 'judge')
+        self.assertEqual(judge['kinds']['judge']['attempts'], 2)
+        self.assertFalse(scheduler.retry_allowed(
+            judge, 'judge', 'C', new_evidence=True))
+
+    def test_success_validates_kind_and_ledger_like_other_ledger_helpers(self):
+        ledger = scheduler.new_retry_ledger()
+        with self.assertRaises(ValueError):
+            scheduler.record_success(ledger, 'unknown')
+        with self.assertRaises(ValueError):
+            scheduler.record_success({'version': 2, 'kinds': ledger['kinds']},
+                                     'build')
 
     def test_invalid_ledgers_errors_kinds_and_config(self):
         ledger = scheduler.new_retry_ledger()

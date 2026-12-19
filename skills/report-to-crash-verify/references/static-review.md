@@ -104,4 +104,8 @@ status you should invent).
 Return only the static result and its limitations. The judge, not this role,
 combines static and dynamic evidence. Apply retry limits through
 `scheduler.record_attempt` (`agent`/`schema` defaults: two retries each; stop
-on the same error twice without new evidence).
+on the same error twice without new evidence). After a successful retry call
+`scheduler.record_success(ledger, kind)` to clear the consecutive-error
+slots; it leaves attempts/rounds unchanged and never restores numeric
+budget. `scheduler.retry_allowed` is a read-only preflight check of stored
+history, not authorization obtained after observing a future error.

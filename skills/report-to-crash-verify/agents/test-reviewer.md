@@ -33,15 +33,29 @@ service integration or its records are missing, report that gap; do not claim
 a run happened.
 
 No execution may proceed unless the orchestrator's
-`policy.execution_gate` returns exactly `ALLOW`. `NEED_AUTHORIZATION` asks for
-permission (host use always needs explicit authorization); `BLOCKED` means
-unknown/invalid environment or unverified isolation/resource limits;
-`NO_TEST_AVAILABLE` means no approved entry or required service. Any non-ALLOW
-decision is non-executable. Auto mode does not create host authorization. Do
-not silently fall back to the host. Respect the configured CPU/memory/time
-limits, default-off network, and cumulative test budget; use
-`policy.BudgetLedger` and `policy.stop` rather than inventing time. If a
-precondition fails, record the limitation and stop.
+`policy.execution_gate` returns exactly `ALLOW`. The gate returns a mapping,
+so test the field, never the mapping's truthiness:
+
+```python
+gate = policy.execution_gate(request)
+if gate["decision"] == policy.ALLOW:
+    pass
+else:
+    reason = gate["reason"]
+```
+
+`if gate:` is always true. `NEED_AUTHORIZATION` asks for permission (host use
+always needs explicit authorization); `BLOCKED` means unknown/invalid
+environment or unverified isolation/resource limits; `NO_TEST_AVAILABLE`
+means no approved entry or required service. Any non-ALLOW decision is
+non-executable; inspect `gate["reason"]` for the precise reason. Auto mode
+does not create host authorization. Do not silently fall back to the host.
+Respect the configured CPU/memory/time limits, default-off network, and
+cumulative test budget; use `policy.BudgetLedger` and `policy.stop` rather
+than inventing time. If a precondition fails, record the limitation and
+stop. A scheduled build/test job is only a plan: this MVP has no live
+runner, and the orchestrator must supply a valid ALLOW gate record for each
+dynamic candidate.
 
 ## Observation rules
 
@@ -65,7 +79,11 @@ target coverage and no related anomaly; `COVERAGE_UNKNOWN` is not
 `INCONCLUSIVE` with `evidence_conflict=True` and must go to review. Missing
 logs mean the execution claim is unsupported; never fabricate a result.
 Respect retry limits through `scheduler.record_attempt` (build 2 retries,
-execution 1; stop on the same error twice without new evidence).
+execution 1; stop on the same error twice without new evidence). After a
+successful build or test, call `scheduler.record_success(ledger, kind)` to
+clear the consecutive-error slots; this does not reduce attempts or restore
+numeric budget. `scheduler.retry_allowed` is a read-only preflight check of
+the stored history, not permission obtained after observing a future error.
 
 ## Output schema
 
@@ -90,4 +108,8 @@ execution claim needs durable logs and a reusable artifact; if unavailable,
 leave the gap visible. Do not execute the judge's combined decision, do not
 turn an unreproduced or unknown result into a false-positive verdict, and do
 not perform the static review. Do not schedule more reviews: at most one
-independent review is permitted.
+independent review is permitted. A same-context re-check never counts as
+that independent review. If this branch cannot produce a verdict, do not
+invent one: record a nonblank limitation and let the judge's final artifact
+use `dynamic_status`/`dynamic_limitation` with the branch verdict null or
+omitted, and `INCONCLUSIVE`/`NONE`.

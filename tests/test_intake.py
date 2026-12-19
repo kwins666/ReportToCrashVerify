@@ -1909,3 +1909,108 @@ class VerdictSchemaTests(unittest.TestCase):
         bad['unexpected'] = True
         with self.assertRaises(ValidationError):
             validate_verdict(bad)
+
+    def test_unavailable_static_branch_uses_status_and_limitation_not_a_verdict(self):
+        base = verdict_document(
+            verdict='INCONCLUSIVE', basis='NONE',
+            static_verdict='LIKELY_TRUE', dynamic_verdict='REPRODUCED')
+        for status in ('FAILED', 'SKIPPED', 'BLOCKED'):
+            with self.subTest(status=status):
+                present_null = copy.deepcopy(base)
+                present_null['static_verdict'] = None
+                present_null['static_status'] = status
+                present_null['static_limitation'] = 'source snapshot missing'
+                self.assertIsNone(validate_verdict(present_null))
+                absent = copy.deepcopy(base)
+                del absent['static_verdict']
+                absent['static_status'] = status
+                absent['static_limitation'] = 'source snapshot missing'
+                self.assertIsNone(validate_verdict(absent))
+
+    def test_unavailable_dynamic_branch_uses_status_and_limitation_not_a_verdict(self):
+        base = verdict_document(
+            verdict='INCONCLUSIVE', basis='NONE',
+            static_verdict='CONFIRMED', dynamic_verdict='REPRODUCED')
+        for status in ('FAILED', 'SKIPPED', 'BLOCKED'):
+            with self.subTest(status=status):
+                present_null = copy.deepcopy(base)
+                present_null['dynamic_verdict'] = None
+                present_null['dynamic_status'] = status
+                present_null['dynamic_limitation'] = (
+                    'approved test entry unavailable')
+                self.assertIsNone(validate_verdict(present_null))
+                absent = copy.deepcopy(base)
+                del absent['dynamic_verdict']
+                absent['dynamic_status'] = status
+                absent['dynamic_limitation'] = (
+                    'approved test entry unavailable')
+                self.assertIsNone(validate_verdict(absent))
+
+    def test_both_unavailable_branches_still_need_only_inconclusive_none(self):
+        document = verdict_document(
+            verdict='INCONCLUSIVE', basis='NONE',
+            static_verdict='CONFIRMED', dynamic_verdict='REPRODUCED')
+        document['static_verdict'] = None
+        document['static_status'] = 'FAILED'
+        document['static_limitation'] = 'source snapshot missing'
+        document['dynamic_verdict'] = None
+        document['dynamic_status'] = 'SKIPPED'
+        document['dynamic_limitation'] = 'no approved test entry'
+        document['missing_info'] = [
+            'source snapshot missing', 'no approved test entry']
+        self.assertIsNone(validate_verdict(document))
+        for verdict in ('CONFIRMED', 'LIKELY_TRUE', 'LIKELY_FALSE',
+                        'FALSE_POSITIVE', 'REVIEW'):
+            with self.subTest(verdict=verdict):
+                bad = copy.deepcopy(document)
+                bad['verdict'] = verdict
+                with self.assertRaises(ValidationError):
+                    validate_verdict(bad)
+
+    def test_unavailable_branch_requires_status_and_nonblank_limitation(self):
+        base = verdict_document(
+            verdict='INCONCLUSIVE', basis='NONE',
+            static_verdict='CONFIRMED', dynamic_verdict='REPRODUCED')
+        invalid = []
+        no_status = copy.deepcopy(base)
+        no_status['static_verdict'] = None
+        invalid.append(no_status)
+        no_limitation = copy.deepcopy(base)
+        no_limitation['static_verdict'] = None
+        no_limitation['static_status'] = 'FAILED'
+        invalid.append(no_limitation)
+        for limitation in ('', '   ', '\n\t'):
+            bad = copy.deepcopy(no_limitation)
+            bad['static_limitation'] = limitation
+            invalid.append(bad)
+        invented = copy.deepcopy(base)
+        invented['static_status'] = 'FAILED'
+        invented['static_limitation'] = 'source snapshot missing'
+        invalid.append(invented)
+        invalid_status = copy.deepcopy(no_limitation)
+        invalid_status['static_limitation'] = 'source snapshot missing'
+        invalid_status['static_status'] = 'RUNNING'
+        invalid.append(invalid_status)
+        completed_without_verdict = copy.deepcopy(no_limitation)
+        completed_without_verdict['static_limitation'] = (
+            'source snapshot missing')
+        completed_without_verdict['static_status'] = 'COMPLETED'
+        invalid.append(completed_without_verdict)
+        still_confirming = copy.deepcopy(base)
+        still_confirming.update({
+            'verdict': 'LIKELY_TRUE', 'basis': 'NONE',
+            'static_verdict': None, 'static_status': 'FAILED',
+            'static_limitation': 'source snapshot missing',
+        })
+        invalid.append(still_confirming)
+        for document in invalid:
+            with self.subTest(document=document):
+                with self.assertRaises(ValidationError):
+                    validate_verdict(document)
+        dynamic_invented = copy.deepcopy(base)
+        dynamic_invented['dynamic_status'] = 'SKIPPED'
+        dynamic_invented['dynamic_limitation'] = 'no approved test entry'
+        dynamic_invented['verdict'] = 'INCONCLUSIVE'
+        dynamic_invented['basis'] = 'NONE'
+        with self.assertRaises(ValidationError):
+            validate_verdict(dynamic_invented)

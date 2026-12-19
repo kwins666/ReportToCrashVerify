@@ -44,6 +44,19 @@ non-`ALLOW` decision is non-executable; never merge these labels or describe
 them as approved. `scheduler.next_action` returning `BLOCKED` means the
 finding awaits user action; it is not a verdict.
 
+The gate returns a mapping. Test it explicitly, never by truthiness:
+
+```python
+gate = policy.execution_gate(request)
+if gate["decision"] == policy.ALLOW:
+    pass
+else:
+    reason = gate["reason"]
+```
+
+`if gate:` is always true and would treat every denied decision as allowed.
+Inspect `gate["reason"]` to report the precise decision reason.
+
 ## Workflow
 
 Read only the reference for the current phase, then act. Keep original claims,
@@ -60,14 +73,23 @@ evidence, and verdicts separate.
    from a validated finding and valid cache fingerprint. A static reviewer
    never sees the dynamic verdict; a test reviewer never sees the static
    verdict. Dynamic work also needs an `ALLOW` gate and recorded observations;
-   build before test and enforce the documented budgets.
+   build before test and enforce the documented budgets. `scheduler` only
+   plans: pass its `gate_decisions` mapping for every dynamic candidate, and
+   do not treat a planned job as authorization or execution. A static
+   `COMPLETED` branch plus a dynamic `RUNNING` stage advances build then test
+   from the recorded build state; no live runner exists.
 3. **Evidence review and verdicts** —
    [`references/evidence-review.md`](references/evidence-review.md),
    [`references/verdict-rules.md`](references/verdict-rules.md). Validate
    references, versions, coverage, conflicts, and counter-evidence. Route
    triggers through `verdict`/`scheduler`; never auto-confirm a conflict. At
    most one independent review is allowed, then unresolved means
-   `INCONCLUSIVE`.
+   `INCONCLUSIVE`. A same-context re-check is never an independent review;
+   for single-agent work pass `independent_review_available=False` to
+   `scheduler.final_decision` and preserve `INDEPENDENT_REVIEW_UNAVAILABLE`.
+   A FAILED/SKIPPED/BLOCKED branch has no invented branch verdict: the final
+   artifact uses its status and nonblank limitation fields and stays
+   `INCONCLUSIVE`/`NONE`.
 4. **Reports** — [`references/report-generation.md`](references/report-generation.md).
    Render one complete, validated, already-redacted row list into JSON,
    Markdown, and HTML from the same payload.
@@ -105,8 +127,12 @@ Isolate errors per item: a blocked, skipped, or failed finding must not stop
 other findings. A `BLOCKED` branch awaits the user; a terminal limitation is
 not evidence of success. `scheduler` bounds agents, findings, builds, tests,
 and judges, enforces dependency order and fairness, and tracks retries through
-`policy.can_retry`. A single-agent fallback must follow
-`scheduler.single_agent_plan(...)` and disclose weaker context isolation.
+`policy.can_retry` and `scheduler.record_attempt`; after a successful attempt
+use `scheduler.record_success` to clear only the consecutive-error slots.
+`scheduler.retry_allowed` is a read-only preflight check, not authorization
+after observing a future error. A single-agent fallback must follow
+`scheduler.single_agent_plan(...)` and disclose weaker context isolation and
+the absence of independent review.
 
 Report invariants: render the full record list once, then filter/export; never
 order a subset back into `report.render`. Redacting secrets, personal data,

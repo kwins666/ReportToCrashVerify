@@ -8,7 +8,7 @@ MVP has no live runner), collect durable evidence, and checkpoint the state.
 Finding actions
 ---------------
 ``next_action(static, dynamic, unresolved, reviews, *, evidence_conflict=False,
-review_reasons=(), assessment=None)``
+review_reasons=(), assessment=None, limitations=None)``
     Return the next orchestration action for one finding.  ``static`` and
     ``dynamic`` are branch stage statuses from ``state.STATUSES``:
     ``PENDING``, ``RUNNING``, ``COMPLETED``, ``BLOCKED``, ``FAILED``,
@@ -19,8 +19,10 @@ review_reasons=(), assessment=None)``
     exact integer ``0`` or ``1`` (never a bool).  The optional
     ``evidence_conflict`` exact bool, validated distinct ``review_reasons``
     (``verdict.REVIEW_REASONS``) and optional ``assessment`` mapping (the same
-    shape accepted by ``verdict.decide_assessment``) also force review.  A
-    conflicting assessment is never auto-confirmed.
+    shape accepted by ``verdict.decide_assessment``) also force review.  The
+    optional ``limitations`` mapping documents a terminal branch with
+    ``{"static": <nonblank text>, "dynamic": <nonblank text>}`` (either key
+    may be absent).  A conflicting assessment is never auto-confirmed.
 
     ``COMPLETED``, ``FAILED`` and ``SKIPPED`` are terminal branch statuses.
     ``BLOCKED`` is deliberately distinct: it returns ``BLOCKED`` (awaiting
@@ -31,11 +33,19 @@ review_reasons=(), assessment=None)``
     ``REVIEW`` before one review and ``INCONCLUSIVE`` after it.  With no
     trigger and ``unresolved=False`` it is ``DECIDE``.  Exactly one review is
     permitted; passing ``reviews=2`` or a boolean raises ``ValueError``.
+    A terminal ``FAILED`` or ``SKIPPED`` branch without a recorded nonblank
+    limitation is withheld from ``DECIDE`` and returns ``BLOCKED`` so the
+    caller records the gap first.  It does not hide an unresolved review
+    path: with a trigger or ``unresolved=True`` the result remains ``REVIEW``
+    or ``INCONCLUSIVE`` as above.  Limitation reasons are documented input;
+    this helper never invents them and a completed branch needs none.
     All arguments are validated before a status shortcut, so invalid flags
     are never hidden by ``BLOCKED`` or ``WAIT``.  This helper does not compute
     or validate a final verdict; use ``final_decision`` for that.
 
-``final_decision(static_verdict, assessment, *, reviews=0, missing_info=())``
+``final_decision(static_verdict, assessment, *, reviews=0, missing_info=(),
+limitations=None, branch_statuses=None,
+independent_review_available=True)``
     Delegate a final combined verdict to ``verdict.resolve_assessment`` with
     ``independent_review_done=(reviews == 1)``.  The result has exactly
     ``verdict``, ``basis``, ``review_required``, ``review_reasons`` and
@@ -43,6 +53,23 @@ review_reasons=(), assessment=None)``
     action, never a final five-way category); the second call with
     ``reviews=1`` is ``INCONCLUSIVE`` and preserves the reasons and gaps.
     Never use it to upgrade an explicit ``INCONCLUSIVE`` action.
+
+    A missing branch verdict (``static_verdict=None`` or an assessment with
+    no/``None`` verdict) is never handed to ``verdict.resolve_assessment``.
+    The result is conservatively ``INCONCLUSIVE``/``NONE`` with
+    ``review_required=False``; the matching nonblank limitation from
+    ``limitations`` is appended to ``missing_info`` and explicit missing
+    notes are added when it is absent.  ``branch_statuses`` optionally maps
+    ``static``/``dynamic`` to ``COMPLETED``, ``FAILED``, ``SKIPPED`` or
+    ``BLOCKED``; an unavailable status may not carry an invented branch
+    verdict.  The final verdict schema records ``<branch>_status`` and
+    ``<branch>_limitation`` with the branch verdict null/absent.
+
+    ``independent_review_available=False`` never lets ``reviews=1`` count as
+    an independent review.  If the matrix needs review, the result is
+    ``INCONCLUSIVE``/``NONE`` with the reasons and gaps preserved and
+    ``INDEPENDENT_REVIEW_UNAVAILABLE`` appended to ``missing_info``.  A
+    same-context re-check is not independent review.
 
 Execution limits and jobs
 -------------------------
@@ -75,17 +102,33 @@ Execution limits and jobs
     ``REPORT`` for report; static and dynamic reviewer scopes are distinct.
     ``inputs`` is a descriptive list of artifacts, never a command string.
 
-``jobs_for_state(state, *, completed=())``
-    Map ``state.ready_actions`` to candidate jobs in state insertion and
-    stage order.  ``static`` yields one static job.  ``dynamic`` yields a
-    build job and a test job (test waits for its build).  ``judge`` and
-    ``report`` are yielded only when ``ready_actions`` says they are
-    structurally ready, and are withheld for a finding with a BLOCKED branch
-    (awaiting the user) even if ``state.branch_resolved`` treats its recorded
-    limitation as resolved for structural readiness.  FAILED and SKIPPED
-    terminal limitations are not BLOCKED and do not withhold judge.  Jobs in
-    ``completed`` are omitted.  This function validates state through
-    ``ready_actions`` and never changes it.
+``jobs_for_state(state, *, completed=(), running=(), gate_decisions=None)``
+    Inspect finding stages directly for branch jobs, in state insertion and
+    stage order.  A static ``PENDING``/``INTERRUPTED`` stage yields one
+    static job and needs no gate.  A dynamic ``PENDING``/``INTERRUPTED``
+    stage yields build and test candidates (test depends on build).  A
+    dynamic ``RUNNING`` stage is two-phase: if its build job is not complete
+    it offers build; once build is complete it offers test only when test is
+    not already running or complete.  Running/completed job IDs therefore
+    suppress duplicates rather than being offered again.  Judge and report
+    are yielded only when ``state.ready_actions`` says they are structurally
+    ready, and are withheld for a finding with a BLOCKED branch (awaiting the
+    user) even if ``state.branch_resolved`` treats its recorded limitation as
+    resolved for structural readiness.  FAILED and SKIPPED terminal
+    limitations are not BLOCKED and do not withhold judge.
+
+    Every build/test candidate requires a valid gate record: pass
+    ``gate_decisions={finding_id: {"decision": ..., "reason": ...}}``.  A
+    value must have exactly the keys returned by
+    ``policy.execution_gate``, a known decision and a nonblank reason.
+    Malformed containers/records raise ``ValueError``.  A missing record or a
+    valid non-ALLOW decision simply withholds that finding's build/test
+    candidates (static/judge/report still plan normally); only
+    ``decision == policy.ALLOW`` enables dynamic candidates.  This helper
+    only plans jobs; it never calls the gate or executes anything.  Call
+    ``policy.execution_gate`` separately and pass its decision mapping.
+    This function validates state through ``ready_actions`` and never
+    changes it.
 
 ``select_jobs(candidates, running=(), *, completed=(), rotation=0,
 limits=None, platform_limits=None, global_limits=None)``
@@ -106,29 +149,38 @@ limits=None, platform_limits=None, global_limits=None)``
     across running plus selected jobs and across all findings.
 
 ``schedule(state, running=(), *, completed=(), rotation=0, limits=None,
-platform_limits=None, global_limits=None)``
-    ``select_jobs(jobs_for_state(state, completed=completed), ...)``.
-    Dependencies, state readiness and caps therefore hold together.  This
-    only plans; marking a job RUNNING, calling ``execution_gate`` and
-    checkpointing results remain explicit caller actions.
+platform_limits=None, global_limits=None, gate_decisions=None)``
+    ``select_jobs(jobs_for_state(state, completed=completed, running=running,
+    gate_decisions=gate_decisions), ...)``.  Dependencies, state readiness,
+    dynamic gate records and caps therefore hold together.  This only
+    plans; marking a job RUNNING, calling ``execution_gate`` and
+    checkpointing results remain explicit caller actions.  The offline MVP
+    has no live runner: a scheduled job is a candidate descriptor, not
+    execution.
 
 ``single_agent_plan(finding_ids, *, stages=None)``
     Degradation plan for one agent: a sequential static -> dynamic -> judge
     -> report sequence per finding, each step listing the files it may read
     and the one result file it writes.  The returned mapping contains
     ``mode='SINGLE_AGENT'``, ``independent_review=False``,
-    ``context_isolation='WEAKER_SINGLE_AGENT_CONTEXT'``, ``warning`` and
-    ``steps``.  The warning explicitly declares weaker context isolation:
-    steps are file-separated but share one agent context, so independent
-    reviewer isolation must not be claimed.  Static reads never include the
-    dynamic result; dynamic reads never include the static result; judge
-    reads both; report reads the verdict.  ``stages`` may name a non-empty
-    subset of the four stage names for a resumed plan (always emitted in the
-    canonical stage order).  No file is created or read by this function.
+    ``context_isolation='WEAKER_SINGLE_AGENT_CONTEXT'``,
+    ``independent_review_available=False``, ``dynamic_gate_required=True``,
+    ``warning`` and ``steps``.  The warning explicitly declares weaker
+    context isolation: steps are file-separated but share one agent
+    context, so independent reviewer isolation must not be claimed and a
+    same-context re-check never counts as independent review.  Static reads
+    never include the dynamic result; dynamic reads never include the static
+    result; judge reads both; report reads the verdict.  Dynamic steps still
+    require a valid ``policy.execution_gate`` ALLOW record before scheduling
+    or execution; this plan is not authorization.  ``stages`` may name a
+    non-empty subset of the four stage names for a resumed plan (always
+    emitted in the canonical stage order).  No file is created or read by
+    this function.
 
 Retry budgets
 -------------
-``new_retry_ledger()``, ``retry_allowed(...)`` and ``record_attempt(...)``
+``new_retry_ledger()``, ``retry_allowed(...)``, ``record_attempt(...)`` and
+``record_success(...)``
     A JSON-safe, caller-persisted ledger with ``version=1`` and one record
     per ``policy.RETRY_KINDS`` entry (including ``judge``).  Each record has
     exact keys ``attempts``, ``last_error`` and ``previous_error``.
@@ -146,7 +198,20 @@ Retry budgets
     non-blank errors with ``new_evidence=False`` stop even when numeric budget
     remains, and new evidence never raises a numeric ceiling.  Errors are
     whitespace-stripped for comparison.  ``retry_limit(kind, *, config=None)``
-    is a thin policy delegate.  No real execution or retry is performed here.
+    is a thin policy delegate.  ``record_success(ledger, kind)`` returns a
+    fresh JSON-safe ledger with that kind's ``last_error`` and
+    ``previous_error`` cleared while ``attempts`` (failed attempts or judge
+    rounds) stays unchanged, so a success permits the same error again but
+    never restores numeric retry/round capacity.
+
+    ``retry_allowed`` is a read-only preflight check of whether another
+    attempt/round may start from the stored history; with ``error`` it
+    compares the prospective next error against the stored last one.  It
+    never mutates the ledger and never authorizes an attempt after a future
+    error has been observed.  Only ``record_attempt`` records the failed
+    attempt and returns the post-attempt allowance; do not call the
+    preflight check with a newly observed error to bypass the recorded
+    budget or repeat stop.  No real execution or retry is performed here.
 """
 
 from collections.abc import Mapping
@@ -209,7 +274,11 @@ SINGLE_AGENT_WARNING = (
     'Single-agent degradation: stages run sequentially and read/write '
     'separate files, but share one agent context; context isolation is '
     'weaker than separate static-reviewer, test-reviewer and judge roles. '
-    'Do not claim independent context isolation.'
+    'Do not claim independent context isolation. A same-context re-check '
+    'never counts as independent review; pass '
+    'independent_review_available=False to scheduler.final_decision and '
+    'report INDEPENDENT_REVIEW_UNAVAILABLE when review is needed. Dynamic '
+    'steps still require an allowed policy.execution_gate record.'
 )
 _SINGLE_AGENT_READS = {
     'static': ('findings/{id}/finding.json', 'input/report.original'),
@@ -236,6 +305,15 @@ _JUDGE_KIND = 'judge'
 _LEDGER_KEYS = frozenset({'version', 'kinds'})
 _ATTEMPT_KEYS = frozenset({'attempts', 'last_error', 'previous_error'})
 _REVIEW_REASON_SET = frozenset(verdict.REVIEW_REASONS)
+BRANCH_NAMES = ('static', 'dynamic')
+UNAVAILABLE_BRANCH_STATUSES = frozenset({'FAILED', 'SKIPPED', 'BLOCKED'})
+BRANCH_STATUSES = frozenset({'COMPLETED'}) | UNAVAILABLE_BRANCH_STATUSES
+INDEPENDENT_REVIEW_UNAVAILABLE = 'INDEPENDENT_REVIEW_UNAVAILABLE'
+_GATE_KEYS = frozenset({'decision', 'reason'})
+_GATE_DECISIONS = frozenset({
+    policy.ALLOW, policy.NEED_AUTHORIZATION, policy.BLOCKED,
+    policy.NO_TEST_AVAILABLE,
+})
 
 
 def _normalize_reviews(reviews):
@@ -262,9 +340,90 @@ def _normalize_review_reasons(review_reasons):
     return reasons
 
 
+def _normalize_limitations(limitations):
+    if limitations is None:
+        return {}
+    if not isinstance(limitations, Mapping):
+        raise ValueError('limitations must be a mapping')
+    result = {}
+    for branch, reason in limitations.items():
+        if branch not in BRANCH_NAMES:
+            raise ValueError('unknown limitation branch')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('limitation must be a non-blank string')
+        try:
+            reason.encode('utf-8')
+        except UnicodeEncodeError:
+            raise ValueError('limitation must be valid UTF-8 text') from None
+        result[branch] = reason.strip()
+    return result
+
+
+def _normalize_branch_statuses(branch_statuses):
+    if branch_statuses is None:
+        return {}
+    if not isinstance(branch_statuses, Mapping):
+        raise ValueError('branch_statuses must be a mapping')
+    result = {}
+    for branch, status in branch_statuses.items():
+        if branch not in BRANCH_NAMES:
+            raise ValueError('unknown branch status name')
+        if not isinstance(status, str) or status not in BRANCH_STATUSES:
+            raise ValueError('invalid branch status')
+        result[branch] = status
+    return result
+
+
+def _normalize_missing_info(missing_info):
+    if missing_info is None:
+        return []
+    if not isinstance(missing_info, (list, tuple)):
+        raise ValueError('invalid missing info')
+    for item in missing_info:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError('invalid missing info')
+    return list(missing_info)
+
+
+def _append_missing_info(gaps, note):
+    if note not in gaps:
+        gaps.append(note)
+    return gaps
+
+
+def _allowed_gate_findings(state, gate_decisions):
+    """Return findings with a valid ALLOW record; validate every supplied one."""
+    if gate_decisions is None:
+        return set()
+    if not isinstance(gate_decisions, Mapping):
+        raise ValueError('gate_decisions must be a mapping')
+    findings = state['findings']
+    allowed = set()
+    for finding_id, gate in gate_decisions.items():
+        state_module.validate_finding_id(finding_id)
+        if finding_id not in findings:
+            raise ValueError(f'gate decision for unknown finding: {finding_id}')
+        if not isinstance(gate, Mapping) or set(gate) != _GATE_KEYS:
+            raise ValueError(
+                'gate decision must contain exactly decision and reason')
+        decision = gate['decision']
+        reason = gate['reason']
+        if not isinstance(decision, str) or decision not in _GATE_DECISIONS:
+            raise ValueError('invalid gate decision')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError('gate reason must be a non-blank string')
+        try:
+            reason.encode('utf-8')
+        except UnicodeEncodeError:
+            raise ValueError('gate reason must be valid UTF-8 text') from None
+        if decision == policy.ALLOW:
+            allowed.add(finding_id)
+    return allowed
+
+
 def next_action(static, dynamic, unresolved, reviews, *,
                 evidence_conflict=False, review_reasons=(),
-                assessment=None):
+                assessment=None, limitations=None):
     """Return WAIT, BLOCKED, REVIEW, INCONCLUSIVE or DECIDE for one finding.
 
     See the module docstring for the exact status semantics, review bound,
@@ -277,6 +436,7 @@ def next_action(static, dynamic, unresolved, reviews, *,
         raise ValueError('unresolved must be a boolean')
     _normalize_reviews(reviews)
     reasons = _normalize_review_reasons(review_reasons)
+    limitation_text = _normalize_limitations(limitations)
     # Validate the exact bool conflict flag and reasons through the same
     # implementation used for verdict routing.
     verdict.decide('INCONCLUSIVE', 'INCONCLUSIVE',
@@ -303,16 +463,94 @@ def next_action(static, dynamic, unresolved, reviews, *,
         return WAIT
     if unresolved or triggered:
         return INCONCLUSIVE if reviews == 1 else REVIEW
+    missing_limitation = any(
+        status in ('FAILED', 'SKIPPED') and branch not in limitation_text
+        for branch, status in (('static', static), ('dynamic', dynamic)))
+    if missing_limitation:
+        return BLOCKED
     return DECIDE
 
 
-def final_decision(static_verdict, assessment, *, reviews=0, missing_info=()):
+def final_decision(static_verdict, assessment, *, reviews=0, missing_info=(),
+                   limitations=None, branch_statuses=None,
+                   independent_review_available=True):
     """Resolve a final assessment with at most one independent review."""
     _normalize_reviews(reviews)
-    return verdict.resolve_assessment(
+    if type(independent_review_available) is not bool:
+        raise ValueError('independent_review_available must be a boolean')
+    gaps = _normalize_missing_info(missing_info)
+    limitation_text = _normalize_limitations(limitations)
+    statuses = _normalize_branch_statuses(branch_statuses)
+
+    if static_verdict is not None:
+        verdict.decide(static_verdict, 'INCONCLUSIVE')
+    if statuses.get('static') in UNAVAILABLE_BRANCH_STATUSES \
+            and static_verdict is not None:
+        raise ValueError(
+            'an unavailable static branch must not carry a verdict')
+    static_unavailable = static_verdict is None
+
+    dynamic_unavailable = assessment is None
+    review_reasons = []
+    if assessment is not None:
+        if not isinstance(assessment, Mapping):
+            raise ValueError('assessment must be a mapping')
+        review_reasons = list(_normalize_review_reasons(
+            assessment.get('review_reasons', ())))
+        if 'evidence_conflict' in assessment:
+            if type(assessment['evidence_conflict']) is not bool:
+                raise ValueError('invalid evidence_conflict flag')
+        if statuses.get('dynamic') in UNAVAILABLE_BRANCH_STATUSES:
+            if assessment.get('verdict') is not None:
+                raise ValueError(
+                    'an unavailable dynamic branch must not carry a verdict')
+            dynamic_unavailable = True
+        elif 'verdict' not in assessment or assessment['verdict'] is None:
+            dynamic_unavailable = True
+        else:
+            verdict.decide_assessment('INCONCLUSIVE', assessment)
+
+    if static_unavailable or dynamic_unavailable:
+        for branch, is_unavailable in (('static', static_unavailable),
+                                       ('dynamic', dynamic_unavailable)):
+            if not is_unavailable:
+                continue
+            if branch in limitation_text:
+                _append_missing_info(gaps, limitation_text[branch])
+            else:
+                _append_missing_info(
+                    gaps,
+                    f'{branch.upper()}_BRANCH_UNAVAILABLE_WITHOUT_LIMITATION')
+        if not independent_review_available:
+            _append_missing_info(gaps, INDEPENDENT_REVIEW_UNAVAILABLE)
+        return {
+            'verdict': INCONCLUSIVE,
+            'basis': 'NONE',
+            'review_required': False,
+            'review_reasons': tuple(review_reasons),
+            'missing_info': gaps,
+        }
+
+    if independent_review_available:
+        return verdict.resolve_assessment(
+            static_verdict, assessment,
+            independent_review_done=(reviews == 1),
+            missing_info=gaps)
+    # A same-context re-check is never an independent review, regardless of
+    # the caller-supplied reviews count.  If the matrix would need review,
+    # stop at an honest inconclusive result instead of scheduling or
+    # pretending that review happened.
+    result = verdict.resolve_assessment(
         static_verdict, assessment,
-        independent_review_done=(reviews == 1),
-        missing_info=missing_info)
+        independent_review_done=False,
+        missing_info=gaps)
+    if result['verdict'] == REVIEW:
+        result['verdict'] = INCONCLUSIVE
+        result['basis'] = 'NONE'
+        result['review_required'] = False
+        _append_missing_info(
+            result['missing_info'], INDEPENDENT_REVIEW_UNAVAILABLE)
+    return result
 
 
 def _limit_layer(value, label):
@@ -411,6 +649,8 @@ def _validate_job(job, label='job'):
     kind = job['kind']
     if not isinstance(kind, str) or kind not in JOB_KINDS:
         raise ValueError('unknown job kind')
+    if job_id != f'{finding_id}:{kind}':
+        raise ValueError('job id must be canonical: <finding_id>:<kind>')
     if job['stage'] != _STAGE_FOR_KIND[kind]:
         raise ValueError('job stage does not match its kind')
     if job['context_scope'] != _CONTEXT_SCOPE[kind]:
@@ -471,7 +711,18 @@ def _completed_ids(completed):
         items = list(completed)
     except TypeError:
         raise ValueError('completed must be an iterable of job ids') from None
-    return {_job_id_text(item, 'completed job id') for item in items}
+    result = set()
+    for item in items:
+        value = _job_id_text(item, 'completed job id')
+        finding_id, separator, kind = value.rpartition(':')
+        if not separator or kind not in JOB_KINDS:
+            raise ValueError('completed job id must be canonical')
+        try:
+            state_module.validate_finding_id(finding_id)
+        except ValueError:
+            raise ValueError('completed job id must be canonical') from None
+        result.add(value)
+    return result
 
 
 def _validate_rotation(rotation):
@@ -585,10 +836,15 @@ def select_jobs(candidates, running=(), *, completed=(), rotation=0,
     }
 
 
-def jobs_for_state(state, *, completed=()):
+def jobs_for_state(state, *, completed=(), running=(), gate_decisions=None):
     """Return canonical ready job descriptors for a validated state."""
     completed_ids = _completed_ids(completed)
-    ready = state_module.ready_actions(state)
+    running_jobs = _normalize_jobs(running, 'running job')
+    running_ids = {job['id'] for job in running_jobs}
+    if running_ids & completed_ids:
+        raise ValueError('a job cannot be both running and completed')
+    ready = set(state_module.ready_actions(state))
+    allowed_gates = _allowed_gate_findings(state, gate_decisions)
     blocked_findings = set()
     for finding_id, finding in state['findings'].items():
         stages = finding['stages']
@@ -596,30 +852,48 @@ def jobs_for_state(state, *, completed=()):
                for stage in ('static', 'dynamic')):
             blocked_findings.add(finding_id)
     jobs = []
-    for finding_id, stage in ready:
-        if stage == 'static':
-            candidate = [make_job(finding_id, 'static')]
-        elif stage == 'dynamic':
-            candidate = [make_job(finding_id, 'build'),
-                         make_job(finding_id, 'test')]
-        elif stage == 'judge':
-            if finding_id in blocked_findings:
-                continue
-            candidate = [make_job(finding_id, 'judge')]
-        elif stage == 'report':
-            if finding_id in blocked_findings:
-                continue
-            candidate = [make_job(finding_id, 'report')]
-        else:  # pragma: no cover - ready_actions only returns known stages
-            raise ValueError('unknown stage in ready_actions')
-        jobs.extend(job for job in candidate if job['id'] not in completed_ids)
+    for finding_id, finding in state['findings'].items():
+        stages = finding['stages']
+        for stage in state_module.STAGES:
+            if stage == 'static':
+                if stages['static']['status'] not in (
+                        'PENDING', 'INTERRUPTED'):
+                    continue
+                candidate = [make_job(finding_id, 'static')]
+            elif stage == 'dynamic':
+                if finding_id not in allowed_gates:
+                    continue
+                status = stages['dynamic']['status']
+                if status in ('PENDING', 'INTERRUPTED'):
+                    candidate = [make_job(finding_id, 'build'),
+                                 make_job(finding_id, 'test')]
+                elif status == 'RUNNING':
+                    if f'{finding_id}:build' not in completed_ids:
+                        candidate = [make_job(finding_id, 'build')]
+                    else:
+                        candidate = [make_job(finding_id, 'test')]
+                else:
+                    continue
+            elif stage in ('judge', 'report'):
+                if (finding_id, stage) not in ready \
+                        or finding_id in blocked_findings:
+                    continue
+                candidate = [make_job(finding_id, stage)]
+            else:  # pragma: no cover - state.STAGES only has known stages
+                raise ValueError('unknown state stage')
+            jobs.extend(
+                job for job in candidate
+                if job['id'] not in completed_ids
+                and job['id'] not in running_ids)
     return jobs
 
 
 def schedule(state, running=(), *, completed=(), rotation=0, limits=None,
-             platform_limits=None, global_limits=None):
+             platform_limits=None, global_limits=None, gate_decisions=None):
     """Plan startable jobs for a state, enforcing readiness, caps and fairness."""
-    candidates = jobs_for_state(state, completed=completed)
+    candidates = jobs_for_state(
+        state, completed=completed, running=running,
+        gate_decisions=gate_decisions)
     return select_jobs(
         candidates, running, completed=completed, rotation=rotation,
         limits=limits, platform_limits=platform_limits,
@@ -683,6 +957,8 @@ def single_agent_plan(finding_ids, *, stages=None):
     return {
         'mode': 'SINGLE_AGENT',
         'independent_review': False,
+        'independent_review_available': False,
+        'dynamic_gate_required': True,
         'context_isolation': SINGLE_AGENT_CONTEXT_ISOLATION,
         'warning': SINGLE_AGENT_WARNING,
         'steps': steps,
@@ -756,7 +1032,12 @@ def retry_limit(kind, *, config=None):
 
 
 def retry_allowed(ledger, kind, error=None, *, new_evidence=False, config=None):
-    """Ask whether another attempt/round may start after the ledger history."""
+    """Preflight whether another attempt/round may start from the history.
+
+    This is read-only and never grants permission after a future error has
+    already been observed.  Only ``record_attempt`` records that failure and
+    returns the post-attempt allowance.
+    """
     records = _normalize_ledger(ledger)
     if not isinstance(kind, str) or kind not in RETRY_KINDS:
         raise ValueError('unknown retry kind')
@@ -777,6 +1058,20 @@ def retry_allowed(ledger, kind, error=None, *, new_evidence=False, config=None):
         kind, attempts, last_error=last_error,
         previous_error=previous_error, new_evidence=new_evidence,
         config=config)
+
+
+def _copy_ledger(records):
+    return {
+        'version': RETRY_LEDGER_VERSION,
+        'kinds': {
+            name: {
+                'attempts': records[name]['attempts'],
+                'last_error': records[name]['last_error'],
+                'previous_error': records[name]['previous_error'],
+            }
+            for name in RETRY_KINDS
+        },
+    }
 
 
 def record_attempt(ledger, kind, error=None, *, new_evidence=False,
@@ -801,20 +1096,26 @@ def record_attempt(ledger, kind, error=None, *, new_evidence=False,
         kind, attempts, last_error=current,
         previous_error=record['last_error'], new_evidence=new_evidence,
         config=config)
-    updated = {
-        'version': RETRY_LEDGER_VERSION,
-        'kinds': {
-            name: {
-                'attempts': records[name]['attempts'],
-                'last_error': records[name]['last_error'],
-                'previous_error': records[name]['previous_error'],
-            }
-            for name in RETRY_KINDS
-        },
-    }
+    updated = _copy_ledger(records)
     updated['kinds'][kind] = {
         'attempts': record['attempts'] + 1,
         'last_error': current,
         'previous_error': record['last_error'],
     }
     return updated, bool(allowed)
+
+
+def record_success(ledger, kind):
+    """Clear one kind's consecutive error slots without using up the budget.
+
+    Returns a fresh JSON-safe ledger.  ``attempts`` (failed attempts or judge
+    rounds) is preserved, so a success lets the same error occur again but
+    never restores numeric retry or review-round capacity.
+    """
+    records = _normalize_ledger(ledger)
+    if not isinstance(kind, str) or kind not in RETRY_KINDS:
+        raise ValueError('unknown retry kind')
+    updated = _copy_ledger(records)
+    updated['kinds'][kind]['last_error'] = None
+    updated['kinds'][kind]['previous_error'] = None
+    return updated

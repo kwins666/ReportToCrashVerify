@@ -69,6 +69,21 @@ citation refs are not the state stage's numeric version/fingerprint. If
 source access is missing, record a non-blank limitation and fail/skip the
 stage rather than inventing a verdict; leave `BLOCKED` only when the user must
 act. A blocked/limited branch is not evidence of a confirmed or false
-vulnerability. Do not perform dynamic testing or the judge's combined
+vulnerability.
+
+Do not invent a branch verdict for an unavailable static branch. In the
+judge's final verdict artifact, the static branch is represented by
+`static_status` in `FAILED`/`SKIPPED`/`BLOCKED` and a nonblank
+`static_limitation`, with `static_verdict` set to `null` or omitted; the
+schema requires the final verdict then to be `INCONCLUSIVE` with basis
+`NONE`. Normal completed branches keep a static-verdict enum value.
+
+Apply retry limits through `scheduler.record_attempt` (`agent`/`schema`
+defaults: two retries each; stop on the same error twice without new
+evidence). After a successful retry call `scheduler.record_success(ledger,
+kind)` to clear the consecutive-error slots without reducing attempts/rounds;
+the numeric limit still applies. `scheduler.retry_allowed` is a read-only
+preflight check of stored history, not permission obtained after observing a
+future error. Do not perform dynamic testing or the judge's combined
 decision, and do not schedule a second independent review; the judge stage is
-bounded to one.
+bounded to one. A same-context re-check never counts as independent review.

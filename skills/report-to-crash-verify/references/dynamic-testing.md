@@ -27,7 +27,7 @@ Before scheduling or running any dynamic step, call
 including any `command`, fail closed as `BLOCKED`/`INVALID_REQUEST`):
 
 ```python
-decision = policy.execution_gate({
+gate = policy.execution_gate({
     "mode": "AUTO",                    # or "INTERACTIVE"
     "environment": "specified_isolated",  # existing_isolated | host | unknown
     "authorized": False,               # explicit user/interactive confirmation
@@ -36,9 +36,16 @@ decision = policy.execution_gate({
     "service_required": False,
     "service_available": None,
 })
+if gate["decision"] == policy.ALLOW:
+    pass  # only here may execution be considered at all
+else:
+    reason = gate["reason"]
 ```
 
-`ALLOW` is the only executable decision. Keep the non-allow decisions
+The gate returns a mapping, so never test it by truthiness: `if gate:` is
+always true and would treat a denial as permission. Compare
+`gate["decision"] == policy.ALLOW` and inspect `gate["reason"]` to report the
+precise reason. `ALLOW` is the only executable decision. Keep the non-allow decisions
 distinct: `NEED_AUTHORIZATION` asks for explicit permission (including any
 host execution; never call it already authorized); `BLOCKED` covers an
 unknown/invalid environment or unverified isolation/resource limits, and
@@ -83,21 +90,48 @@ Retry limits are enforced through `scheduler.record_attempt` /
 retries, execution allows one retry, and judge is limited to two rounds total.
 Two consecutive equal non-blank errors with no new evidence stop retrying even
 if numeric budget remains; new evidence lifts only that repeated-error stop,
-never the numeric limit. Use `scheduler.new_retry_ledger()` and persist its
-JSON-safe result.
+never the numeric limit. After a successful build/test attempt, call
+`scheduler.record_success(ledger, kind)`: it clears the consecutive
+`last_error`/`previous_error` slots while leaving `attempts`/rounds unchanged,
+so the same error can occur again within the original numeric limit but the
+success never restores budget. `scheduler.retry_allowed` is a read-only
+preflight check of the stored history (with an optional prospective next
+error); it is not authorization after observing a future error and never
+consumes an attempt. Only `record_attempt` records one failed attempt/round
+and returns the post-attempt allowance. Use `scheduler.new_retry_ledger()`
+and persist its JSON-safe result.
 
 ## Scheduling build and test
 
 `scheduler.schedule(state, running=..., completed=..., rotation=...,
-platform_limits=..., global_limits=...)` returns `{"start", "rotation",
-"limits"}`. It maps `state.ready_actions` to jobs: a `build` job precedes the
-`test` job (the test's dependency is build completion, not mere selection).
+platform_limits=..., global_limits=..., gate_decisions=...)` returns
+`{"start", "rotation", "limits"}`. The scheduler reads finding stages
+directly for branch work: static `PENDING`/`INTERRUPTED` yields a static job;
+dynamic `PENDING`/`INTERRUPTED` yields build and test candidates with test
+depending on build completion (not mere selection). While dynamic is
+`RUNNING`, a build not yet completed/running is offered first; once build is
+completed, test is offered only if it is not already running/completed.
+Running/completed job IDs suppress duplicates.
+
+Every dynamic candidate needs a valid gate decision record: pass
+`gate_decisions={<finding_id>: gate}` where `gate` is the exact mapping from
+`policy.execution_gate` with decision `ALLOW` and a nonblank reason (for
+example `{'decision': policy.ALLOW, 'reason': 'USER_SPECIFIED_ISOLATED'}`).
+Missing or valid non-ALLOW records (including `NEED_AUTHORIZATION`, `BLOCKED`,
+`NO_TEST_AVAILABLE`) withhold build/test; static/judge/report still plan
+without a gate. Strings, booleans, unknown keys, unknown findings or other
+malformed records raise `ValueError`. `schedule` never calls the gate and
+never executes; it only plans. The offline MVP has no live runner, so a
+planned job is not an execution claim.
+
 Defaults cap 4 agent jobs (static/test/judge), 3 active findings, 1 build, 1
 test, and 2 judges; platform/global limits can only lower these. Zero caps
 are valid. Persist `rotation` for round-robin fairness. `jobs_for_state`/
 `schedule` must not yield a judge while a branch is PENDING, RUNNING, or
 INTERRUPTED; a BLOCKED branch awaits the user. `state.ready_actions` is
-structural readiness, not proof that logs or results are reusable.
+structural readiness, not proof that logs or results are reusable. Job IDs
+must be canonical `<finding_id>:<kind>`; aliases in running, completed or
+candidate inputs raise `ValueError` and cannot suppress a canonical job.
 
 ## Recording an execution honestly
 
@@ -168,3 +202,10 @@ is a recorded gap, not a reproduced vulnerability. Preserve the exact error
 for retry decisions: use `scheduler.record_attempt` before another attempt,
 and stop on the same error twice without new evidence. Any schema error is
 isolated to that record; never silently rewrite or fabricate it.
+
+An unavailable branch (`FAILED`, `SKIPPED` or `BLOCKED`) has no invented
+branch verdict. In the final verdict artifact set e.g. `dynamic_status` and a
+nonblank `dynamic_limitation`, with `dynamic_verdict` null or omitted; the
+final verdict must be `INCONCLUSIVE` with `basis: "NONE"`. The schema rejects
+an unavailable status with a fabricated verdict, missing/blank limitation or
+any confirming outcome.

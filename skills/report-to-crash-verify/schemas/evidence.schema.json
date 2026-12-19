@@ -1,0 +1,449 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Static and dynamic evidence for a finding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "finding_id", "version", "provenance", "refs"],
+  "properties": {
+    "id": {"$ref": "#/$defs/nonemptyString"},
+    "finding_id": {"$ref": "#/$defs/findingId"},
+    "version": {"$ref": "#/$defs/nonemptyString"},
+    "provenance": {"$ref": "#/$defs/provenance"},
+    "refs": {"$ref": "#/$defs/refs"},
+    "static": {"$ref": "#/$defs/staticReview"},
+    "dynamic": {"$ref": "#/$defs/dynamicReview"},
+    "extensions": {"type": "object"}
+  },
+  "anyOf": [
+    {"required": ["static"]},
+    {"required": ["dynamic"]}
+  ],
+  "$defs": {
+    "nonemptyString": {"type": "string", "minLength": 1},
+    "findingId": {"type": "string", "pattern": "^FIND-[0-9]{3,}$"},
+    "refs": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/nonemptyString"}
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["kind", "source"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "STATIC_REVIEW",
+            "DYNAMIC_TEST",
+            "REPORT",
+            "SUPPLEMENT",
+            "OTHER"
+          ]
+        },
+        "source": {"$ref": "#/$defs/nonemptyString"}
+      }
+    },
+    "staticEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "statement", "refs", "limitations"],
+      "properties": {
+        "id": {"$ref": "#/$defs/nonemptyString"},
+        "kind": {"enum": ["FACT", "ASSUMPTION"]},
+        "statement": {"$ref": "#/$defs/nonemptyString"},
+        "refs": {"$ref": "#/$defs/refs"},
+        "limitations": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        }
+      }
+    },
+    "staticReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "confidence",
+        "reason",
+        "supporting",
+        "counter",
+        "unknown"
+      ],
+      "properties": {
+        "verdict": {
+          "enum": [
+            "CONFIRMED",
+            "LIKELY_TRUE",
+            "INCONCLUSIVE",
+            "LIKELY_FALSE",
+            "FALSE_POSITIVE"
+          ]
+        },
+        "confidence": {"enum": ["HIGH", "MEDIUM", "LOW"]},
+        "reason": {"$ref": "#/$defs/nonemptyString"},
+        "supporting": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/staticEntry"}
+        },
+        "counter": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/staticEntry"}
+        },
+        "unknown": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/staticEntry"}
+        },
+        "levels": {
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": {"enum": ["L1", "L2", "L3"]}
+        },
+        "limitations": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        },
+        "extensions": {"type": "object"}
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["level"],
+      "properties": {
+        "level": {
+          "enum": [
+            "full",
+            "fully_covered",
+            "target_covered",
+            "uncovered",
+            "none",
+            "function_only",
+            "partial",
+            "unknown"
+          ]
+        },
+        "details": {"type": "object"},
+        "refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        }
+      }
+    },
+    "observation": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "collection_status",
+        "process_exit_code",
+        "target_status",
+        "covered",
+        "related",
+        "dynamic_verdict",
+        "evidence_conflict"
+      ],
+      "properties": {
+        "collection_status": {
+          "enum": ["COMPLETED", "FAILED", "INTERRUPTED"]
+        },
+        "process_exit_code": {"type": ["integer", "null"]},
+        "target_status": {
+          "enum": [
+            "COMPLETED",
+            "BUILD_FAILED",
+            "EXECUTION_FAILED",
+            "NO_TEST_AVAILABLE",
+            "INTERRUPTED",
+            "BLOCKED",
+            "FAILED",
+            "SKIPPED",
+            "PENDING",
+            "RUNNING",
+            "INCONCLUSIVE"
+          ]
+        },
+        "covered": {"type": ["boolean", "null"]},
+        "related": {"type": ["boolean", "null"]},
+        "dynamic_verdict": {
+          "enum": [
+            "REPRODUCED",
+            "NOT_REPRODUCED",
+            "NOT_COVERED",
+            "COVERAGE_UNKNOWN",
+            "BUILD_FAILED",
+            "EXECUTION_FAILED",
+            "NO_TEST_AVAILABLE",
+            "INCONCLUSIVE"
+          ]
+        },
+        "evidence_conflict": {"type": "boolean"},
+        "coverage": {"$ref": "#/$defs/coverage"}
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["coverage"],
+            "properties": {
+              "coverage": {
+                "required": ["level"],
+                "properties": {
+                  "level": {
+                    "enum": ["full", "fully_covered", "target_covered"]
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {"covered": {"const": true}}
+          }
+        },
+        {
+          "if": {
+            "required": ["coverage"],
+            "properties": {
+              "coverage": {
+                "required": ["level"],
+                "properties": {
+                  "level": {"enum": ["uncovered", "none"]}
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {"covered": {"const": false}}
+          }
+        },
+        {
+          "if": {
+            "required": ["coverage"],
+            "properties": {
+              "coverage": {
+                "required": ["level"],
+                "properties": {
+                  "level": {
+                    "enum": ["function_only", "partial", "unknown"]
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {"covered": {"type": "null"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["related", "covered"],
+            "properties": {
+              "related": {"const": true},
+              "covered": {"const": false}
+            }
+          },
+          "then": {
+            "properties": {"evidence_conflict": {"const": true}}
+          },
+          "else": {
+            "properties": {"evidence_conflict": {"const": false}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status"],
+            "properties": {"collection_status": {"const": "FAILED"}}
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "EXECUTION_FAILED"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status"],
+            "properties": {"collection_status": {"const": "INTERRUPTED"}}
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "BUILD_FAILED"}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "BUILD_FAILED"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "EXECUTION_FAILED"}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "EXECUTION_FAILED"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "NO_TEST_AVAILABLE"}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "NO_TEST_AVAILABLE"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {
+                "enum": [
+                  "INTERRUPTED", "BLOCKED", "FAILED", "SKIPPED",
+                  "PENDING", "RUNNING", "INCONCLUSIVE"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["collection_status", "target_status", "related"],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": null}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": true},
+              "covered": {"const": false}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "INCONCLUSIVE"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": true},
+              "covered": {"enum": [true, null]}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "REPRODUCED"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": false},
+              "covered": {"const": true}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "NOT_REPRODUCED"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": false},
+              "covered": {"const": false}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "NOT_COVERED"}}
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "collection_status", "target_status", "related", "covered"
+            ],
+            "properties": {
+              "collection_status": {"const": "COMPLETED"},
+              "target_status": {"const": "COMPLETED"},
+              "related": {"const": false},
+              "covered": {"const": null}
+            }
+          },
+          "then": {
+            "properties": {"dynamic_verdict": {"const": "COVERAGE_UNKNOWN"}}
+          }
+        }
+      ]
+    },
+    "dynamicReview": {
+      "allOf": [
+        {"$ref": "#/$defs/observation"},
+        {
+          "type": "object",
+          "properties": {
+            "duration_ms": {
+              "type": ["integer", "null"],
+              "minimum": 0
+            },
+            "stop_reason": {
+              "type": ["string", "null"],
+              "minLength": 1
+            },
+            "log_refs": {"$ref": "#/$defs/refs"},
+            "limitations": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/nonemptyString"}
+            },
+            "environment": {"type": "object"},
+            "configuration": {"type": "object"},
+            "observations": {
+              "type": "array",
+              "items": {"$ref": "#/$defs/observation"}
+            },
+            "extensions": {"type": "object"}
+          }
+        }
+      ]
+    }
+  }
+}

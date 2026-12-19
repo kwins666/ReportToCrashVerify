@@ -35,7 +35,7 @@
 
 单任务最多 30 分钟，至少运行 5 分钟后才考虑连续 10 分钟无新增覆盖的提前停止；整份报告累计测试预算 2 小时，重试、恢复不重置。硬上限、异常或用户中断优先。无可靠覆盖数据时只按硬上限停止。共享测试只计费一次，各 Finding 单独审查关联性。
 
-分开记录执行状态（完成、构建失败、执行失败、中断、无测试）、时长、停止原因、退出码、覆盖情况（函数、行及未知）、异常观察和原始日志引用。动态结论包括 REPRODUCED、NOT_REPRODUCED、NOT_COVERED、COVERAGE_UNKNOWN、BUILD_FAILED、EXECUTION_FAILED、NO_TEST_AVAILABLE、INCONCLUSIVE。只有可靠覆盖且未观察到相关异常才能报 NOT_REPRODUCED；无关异常单独记录，不能据此确认。不得查看静态判定后再决定测试结果。
+分开记录执行状态（完成、构建失败、执行失败、中断、无测试）、时长、停止原因、退出码、覆盖情况（函数、行及未知）、异常观察和原始日志引用；采集状态与被测程序退出码独立保留。动态结论包括 REPRODUCED、NOT_REPRODUCED、NOT_COVERED、COVERAGE_UNKNOWN、BUILD_FAILED、EXECUTION_FAILED、NO_TEST_AVAILABLE、INCONCLUSIVE。只有可靠覆盖且未观察到相关异常才能报 NOT_REPRODUCED；无关异常单独记录，不能据此确认。观察到相关异常但可靠证据表明目标未被覆盖属于证据冲突，记 INCONCLUSIVE 并标记 evidence_conflict 交独立复审，不能报 REPRODUCED；覆盖未知不等于已覆盖，也不等于证据冲突。不得查看静态判定后再决定测试结果。
 
 ## 5. 综合裁决
 
@@ -53,7 +53,7 @@
 
 每次创建唯一的 `.report-to-crash-verify/runs/<run-id>/`，时间戳冲突时追加唯一后缀。保存 `input/`、`manifest.json`、`config.yaml`、`environment.json`、`state.json`、`logs/`。`findings/<id>/` 下保存 `finding.json`、`static/result.json`、`dynamic/result.json`、覆盖数据及日志引用、`verdict.json`、`report.md`。共享证据单份保存，各自引用。
 
-`reports/summary.{md,json,html}` 同源生成。汇总展示版本、环境、耗时、总数、重复、未完成数和五分类分布；详情包含原文、位置、正反证、未知项、测试配置与覆盖、裁决依据、局限、修复建议和证据索引。离线单文件 HTML 支持图表、筛选、搜索、排序、展开、静动态对比和导出筛选 JSON。嵌入数据安全转义，原文按文本显示，不加载远程资源；展示前脱敏，不内嵌敏感原始日志。
+`reports/summary.{md,json,html}` 同源生成。汇总展示版本、环境、耗时、总数、重复、未完成数和五分类分布；详情包含原文、位置、正反证、未知项、测试配置与覆盖、裁决依据、局限、修复建议和证据索引。离线单文件 HTML 支持图表、筛选、搜索、排序、展开、静动态对比和导出筛选 JSON；筛选和导出只能从完整校验并渲染的 rows 过滤，不能把部分行再次传给 render。`duplicate_of` 必须在完整列表内指向一个存在的唯一主记录，悬空、链和环必须拒绝并指明行号，不能静默漏计主记录。嵌入数据安全转义，原文按文本显示，不加载远程资源；展示前由调用方完成脱敏并只传已脱敏的公开展示行，渲染器的日志字段占位不是完整秘密清理，不内嵌敏感原始日志。
 
 ## 7. 状态与恢复
 

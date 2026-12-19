@@ -1,0 +1,16 @@
+# Default review policy for report-to-crash-verify.
+# Durations are seconds; retry counts are the number of retries allowed
+# after an initial failure (judge_rounds is the total number of rounds).
+version: 1
+budgets:
+  min_duration: 300          # at least 5 minutes before stagnation may stop
+  coverage_stagnation: 600   # 10 consecutive minutes without new coverage
+  max_duration: 1800         # 30 minute hard limit per task
+  max_total_duration: 7200   # 2 hour cumulative test budget for the run
+retries:
+  parse: 2
+  agent: 2
+  schema: 2
+  build: 2
+  execution: 1
+  judge_rounds: 2

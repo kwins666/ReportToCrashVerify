@@ -1,0 +1,318 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Final combined finding verdict",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "finding_id",
+    "version",
+    "verdict",
+    "basis",
+    "confidence",
+    "evidence_conflict",
+    "refs"
+  ],
+  "properties": {
+    "id": {"$ref": "#/$defs/nonemptyString"},
+    "finding_id": {"$ref": "#/$defs/findingId"},
+    "version": {"$ref": "#/$defs/nonemptyString"},
+    "verdict": {
+      "enum": [
+        "CONFIRMED",
+        "LIKELY_TRUE",
+        "INCONCLUSIVE",
+        "LIKELY_FALSE",
+        "FALSE_POSITIVE"
+      ]
+    },
+    "basis": {
+      "enum": ["STATIC_ONLY", "DYNAMIC_ONLY", "BOTH", "NONE"]
+    },
+    "confidence": {"enum": ["HIGH", "MEDIUM", "LOW"]},
+    "static_verdict": {
+      "enum": [
+        "CONFIRMED",
+        "LIKELY_TRUE",
+        "INCONCLUSIVE",
+        "LIKELY_FALSE",
+        "FALSE_POSITIVE",
+        null
+      ]
+    },
+    "dynamic_verdict": {
+      "enum": [
+        "REPRODUCED",
+        "NOT_REPRODUCED",
+        "NOT_COVERED",
+        "COVERAGE_UNKNOWN",
+        "BUILD_FAILED",
+        "EXECUTION_FAILED",
+        "NO_TEST_AVAILABLE",
+        "INCONCLUSIVE",
+        null
+      ]
+    },
+    "static_status": {
+      "enum": ["COMPLETED", "FAILED", "SKIPPED", "BLOCKED"]
+    },
+    "dynamic_status": {
+      "enum": ["COMPLETED", "FAILED", "SKIPPED", "BLOCKED"]
+    },
+    "static_limitation": {"$ref": "#/$defs/nonblankString"},
+    "dynamic_limitation": {"$ref": "#/$defs/nonblankString"},
+    "evidence_conflict": {"type": "boolean"},
+    "review_required": {"const": false},
+    "review_reasons": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "INVALID_EVIDENCE_REFERENCE",
+          "VERSION_MISMATCH",
+          "MISSING_COUNTER_EVIDENCE_REVIEW",
+          "EVIDENCE_CONFLICT"
+        ]
+      }
+    },
+    "missing_info": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/nonemptyString"}
+    },
+    "reason": {"$ref": "#/$defs/nonemptyString"},
+    "refs": {"$ref": "#/$defs/refs"},
+    "extensions": {"type": "object"}
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["static_status"],
+        "properties": {
+          "static_status": {"enum": ["FAILED", "SKIPPED", "BLOCKED"]}
+        }
+      },
+      "then": {
+        "required": ["static_limitation"],
+        "properties": {
+          "static_limitation": {"$ref": "#/$defs/nonblankString"},
+          "static_verdict": {"type": "null"}
+        }
+      },
+      "else": {
+        "required": ["static_verdict"],
+        "properties": {
+          "static_verdict": {
+            "enum": [
+              "CONFIRMED",
+              "LIKELY_TRUE",
+              "INCONCLUSIVE",
+              "LIKELY_FALSE",
+              "FALSE_POSITIVE"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["dynamic_status"],
+        "properties": {
+          "dynamic_status": {"enum": ["FAILED", "SKIPPED", "BLOCKED"]}
+        }
+      },
+      "then": {
+        "required": ["dynamic_limitation"],
+        "properties": {
+          "dynamic_limitation": {"$ref": "#/$defs/nonblankString"},
+          "dynamic_verdict": {"type": "null"}
+        }
+      },
+      "else": {
+        "required": ["dynamic_verdict"],
+        "properties": {
+          "dynamic_verdict": {
+            "enum": [
+              "REPRODUCED",
+              "NOT_REPRODUCED",
+              "NOT_COVERED",
+              "COVERAGE_UNKNOWN",
+              "BUILD_FAILED",
+              "EXECUTION_FAILED",
+              "NO_TEST_AVAILABLE",
+              "INCONCLUSIVE"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["static_status"],
+            "properties": {
+              "static_status": {
+                "enum": ["FAILED", "SKIPPED", "BLOCKED"]
+              }
+            }
+          },
+          {
+            "required": ["dynamic_status"],
+            "properties": {
+              "dynamic_status": {
+                "enum": ["FAILED", "SKIPPED", "BLOCKED"]
+              }
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "verdict": {"const": "INCONCLUSIVE"},
+          "basis": {"const": "NONE"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["verdict"],
+        "properties": {"verdict": {"const": "CONFIRMED"}}
+      },
+      "then": {
+        "properties": {
+          "basis": {"enum": ["STATIC_ONLY", "DYNAMIC_ONLY", "BOTH"]}
+        }
+      },
+      "else": {
+        "properties": {"basis": {"const": "NONE"}}
+      }
+    },
+    {
+      "if": {
+        "required": ["basis"],
+        "properties": {"basis": {"const": "STATIC_ONLY"}}
+      },
+      "then": {
+        "properties": {
+          "static_verdict": {"const": "CONFIRMED"},
+          "dynamic_verdict": {
+            "enum": [
+              "NOT_REPRODUCED",
+              "NOT_COVERED",
+              "COVERAGE_UNKNOWN",
+              "BUILD_FAILED",
+              "EXECUTION_FAILED",
+              "NO_TEST_AVAILABLE",
+              "INCONCLUSIVE"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["basis"],
+        "properties": {"basis": {"const": "DYNAMIC_ONLY"}}
+      },
+      "then": {
+        "properties": {
+          "static_verdict": {
+            "enum": ["LIKELY_TRUE", "INCONCLUSIVE"]
+          },
+          "dynamic_verdict": {"const": "REPRODUCED"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["basis"],
+        "properties": {"basis": {"const": "BOTH"}}
+      },
+      "then": {
+        "properties": {
+          "static_verdict": {"const": "CONFIRMED"},
+          "dynamic_verdict": {"const": "REPRODUCED"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["static_verdict", "dynamic_verdict"],
+        "properties": {
+          "static_verdict": {"const": "CONFIRMED"},
+          "dynamic_verdict": {"const": "REPRODUCED"}
+        },
+        "not": {
+          "anyOf": [
+            {
+              "required": ["evidence_conflict"],
+              "properties": {"evidence_conflict": {"const": true}}
+            },
+            {
+              "required": ["review_reasons"],
+              "properties": {"review_reasons": {"minItems": 1}}
+            }
+          ]
+        }
+      },
+      "then": {
+        "properties": {
+          "verdict": {"const": "CONFIRMED"},
+          "basis": {"const": "BOTH"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["static_verdict", "dynamic_verdict"],
+        "properties": {
+          "static_verdict": {
+            "enum": ["LIKELY_FALSE", "FALSE_POSITIVE"]
+          },
+          "dynamic_verdict": {"const": "REPRODUCED"}
+        }
+      },
+      "then": {
+        "properties": {
+          "verdict": {"const": "INCONCLUSIVE"},
+          "basis": {"const": "NONE"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["evidence_conflict"],
+        "properties": {"evidence_conflict": {"const": true}}
+      },
+      "then": {
+        "properties": {
+          "verdict": {"const": "INCONCLUSIVE"},
+          "basis": {"const": "NONE"}
+        }
+      }
+    },
+    {
+      "if": {
+        "required": ["review_reasons"],
+        "properties": {"review_reasons": {"minItems": 1}}
+      },
+      "then": {
+        "properties": {
+          "verdict": {"const": "INCONCLUSIVE"},
+          "basis": {"const": "NONE"}
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "nonemptyString": {"type": "string", "minLength": 1},
+    "nonblankString": {"type": "string", "pattern": "\\S"},
+    "findingId": {"type": "string", "pattern": "^FIND-[0-9]{3,}$"},
+    "refs": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/nonemptyString"}
+    }
+  }
+}

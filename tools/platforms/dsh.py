@@ -28,13 +28,8 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-import re
+import plistlib
 from typing import Mapping
-
-try:  # POSIX account database; used only to recognize the real ~/.dsh.
-    import pwd
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    pwd = None  # type: ignore[assignment]
 
 
 SKILL_NAME = 'report-to-crash-verify'
@@ -73,15 +68,6 @@ def _absolute(raw: os.PathLike[str] | str) -> Path:
     return Path(os.path.abspath(os.path.expanduser(os.fspath(raw))))
 
 
-def _account_home() -> Path | None:
-    if pwd is None:
-        return None
-    try:
-        return Path(pwd.getpwuid(os.getuid()).pw_dir)
-    except (KeyError, OSError):
-        return None
-
-
 @dataclass(frozen=True)
 class DshPlatform:
     name: str
@@ -103,58 +89,57 @@ def resolve(
 
     ``platform_dir`` is the platform's skill registration root (normally
     ``<dshHome>/skills``); the skill is installed at ``platform_dir/SKILL.md``'s
-    enclosing directory ``<platform_dir>/report-to-crash-verify``.  For an
-    explicitly supplied ``--home`` the ambient ``DSH_HOME`` is ignored so a
-    sandbox cannot be redirected into the real profile; an explicit
-    ``--platform-dir`` always wins.
+    enclosing directory ``<platform_dir>/report-to-crash-verify``.
+
+    An ambient ``DSH_HOME`` is honored only when it resolves inside the
+    selected HOME (a sandbox or an explicitly matching ``--home``).  An
+    external ambient value is never followed implicitly: an explicit
+    ``--platform-dir`` always determines the registration root itself, and a
+    deliberately external ``DSH_HOME`` requires the explicit opt-in
+    ``RTC_ALLOW_EXTERNAL_DSH_HOME=1``.  Otherwise an implicit HOME refuses
+    with ``PLATFORM_MISMATCH`` and an explicit non-matching ``--home`` ignores
+    the ambient value in favor of its own ``<home>/.dsh``.
     """
     env = os.environ if env is None else env
     home_path = _absolute(home)
+    home_resolved = home_path.resolve(strict=False)
     dsh_env = (env.get('DSH_HOME') or '').strip()
-    external_dsh_home: Path | None = None
-    if dsh_env and not home_explicit:
-        candidate = _absolute(dsh_env)
+    candidate = _absolute(dsh_env) if dsh_env else None
+    allow_external = (env.get('RTC_ALLOW_EXTERNAL_DSH_HOME') or '').strip() == '1'
+
+    def inside_selected_home(path: Path) -> bool:
         try:
-            candidate.resolve(strict=False).relative_to(home_path.resolve(strict=False))
+            path.resolve(strict=False).relative_to(home_resolved)
         except (OSError, ValueError):
-            # A custom DSH_HOME outside the selected HOME is a legitimate
-            # override, but the account's real ~/.dsh inherited from an
-            # ambient environment must not redirect a temp/sandboxed HOME.
-            real_home = _account_home()
-            real_default: Path | None = None
-            if real_home is not None:
-                real_default = real_home / '.dsh'
-            if real_default is not None and candidate.resolve(strict=False) == real_default.resolve(strict=False):
-                external_dsh_home = candidate
-            else:
-                dsh_env = str(candidate)
-        else:
-            dsh_env = str(candidate)
+            return False
+        return True
+
+    use_ambient = candidate is not None and (inside_selected_home(candidate) or allow_external)
     if platform_dir is not None:
         raw_root = os.fspath(platform_dir)
         if not raw_root.strip():
             raise PlatformError('BAD_PLATFORM_DIR', '--platform-dir must not be empty')
         platform_root = _absolute(raw_root)
         explicit = True
-        if external_dsh_home is not None:
-            dsh_home = external_dsh_home
-        elif dsh_env and not home_explicit:
-            dsh_home = _absolute(dsh_env)
-        else:
-            dsh_home = home_path / '.dsh'
-    elif external_dsh_home is not None:
-        raise PlatformError(
-            'PLATFORM_MISMATCH',
-            f'DSH_HOME={dsh_env} is the real account DSH root, which lies outside the selected HOME '
-            f'{home_path}. Refusing to use an ambient real-host root from a sandboxed or redirected '
-            'HOME; pass --platform-dir '
-            'explicitly (for example --platform-dir "$DSH_HOME/skills") or select the matching --home.',
-        )
-    elif dsh_env and not home_explicit:
-        dsh_home = _absolute(dsh_env)
+        # An explicit registration root always wins.  DSH_HOME is recorded
+        # only when it is genuinely selected or explicitly opted into.
+        dsh_home = candidate if use_ambient and candidate is not None else home_path / '.dsh'
+    elif candidate is not None and use_ambient:
+        dsh_home = candidate
         platform_root = dsh_home / 'skills'
         explicit = False
+    elif candidate is not None and not home_explicit:
+        raise PlatformError(
+            'PLATFORM_MISMATCH',
+            f'ambient DSH_HOME={dsh_env} lies outside the selected HOME {home_path}. '
+            'Refusing to let an inherited DSH_HOME redirect a sandboxed or redirected HOME. '
+            'Pass --platform-dir explicitly (for example --platform-dir "$DSH_HOME/skills"), '
+            'select a matching --home that contains DSH_HOME, or deliberately opt in with '
+            'RTC_ALLOW_EXTERNAL_DSH_HOME=1.',
+        )
     else:
+        # No ambient value, or an explicit non-matching --home owns its own
+        # <home>/.dsh profile.
         dsh_home = home_path / '.dsh'
         platform_root = dsh_home / 'skills'
         explicit = False
@@ -195,11 +180,15 @@ def inspect_host(platform: DshPlatform, env: Mapping[str, str] | None = None) ->
     """Check the readable DSH installation/profile before touching the target.
 
     Returns evidence recorded in the install manifest.  Raises
-    :class:`PlatformError` (fail closed) for a readable installation of another
-    package or an unverified version, or for a profile that changes the local
-    skill discovery layout.  Packaged ASAR paths are not readable by the
-    bootstrap Python; for those the pinned, verified baseline is reported as
-    the version source and the doctor still says host loading is unverified.
+    :class:`PlatformError` with code ``PLATFORM_UNVERIFIED`` (fail closed) when
+    no readable host evidence proves the installed DSH version: an unset or
+    missing ``DSH_INSTALL_DIR``, an unreadable/mismatched package manifest for
+    a normal install, or a missing/unreadable bundle archive or
+    ``Contents/Info.plist`` without a matching ``CFBundleShortVersionString``
+    for a packaged macOS application.  The pinned constant alone is never
+    accepted as evidence.  A profile that changes the local skill discovery
+    layout raises ``PLATFORM_MISMATCH``.  The doctor still says host loading is
+    unverified because no running DSH session is queried.
     """
     env = os.environ if env is None else env
     facts: dict = {
@@ -214,70 +203,146 @@ def inspect_host(platform: DshPlatform, env: Mapping[str, str] | None = None) ->
 
     install_raw = (env.get('DSH_INSTALL_DIR') or '').strip()
     facts['dsh_install_dir'] = install_raw or None
-    if install_raw:
-        install_path = Path(install_raw)
-        if any(part.endswith('.asar') for part in install_path.parts):
-            # Desktop packages live inside app.asar, which ordinary Python file
-            # APIs cannot traverse.  The adapter baseline is the version that
-            # was verified from the running runtime and packaged manifest.
-            facts['dsh_version'] = VERIFIED_DSH_VERSION
-            facts['version_source'] = (
-                'pinned verification baseline (packaged ASAR DSH_INSTALL_DIR is '
-                'not inspected by bootstrap Python)')
-            facts['dsh_version_readable'] = False
-        elif not install_path.is_dir():
+    if not install_raw:
+        raise PlatformError(
+            'PLATFORM_UNVERIFIED',
+            'DSH_INSTALL_DIR is not set; the installed DSH package or application bundle '
+            'cannot be verified. Set DSH_INSTALL_DIR to the installed DSH package directory '
+            'or to the packaged app bundle path. Refusing to install.',
+        )
+    install_path = _absolute(install_raw)
+    parts = install_path.parts
+    asar_index = next((index for index, part in enumerate(parts) if part.endswith('.asar')), None)
+    app_index = next((index for index, part in enumerate(parts) if part.endswith('.app')), None)
+    if asar_index is not None or app_index is not None:
+        # A packaged macOS app stores its JS code inside app.asar, which is a
+        # regular file, not a traversable directory.  Verify the real bundle
+        # archive and its Info.plist as host evidence instead of trusting a
+        # constant or assuming an arbitrary ".asar" path exists.
+        if app_index is None:
             raise PlatformError(
-                'PLATFORM_MISMATCH',
+                'PLATFORM_UNVERIFIED',
+                f'DSH_INSTALL_DIR={install_raw} names a .asar path that is not inside a macOS .app '
+                'bundle; the installed DSH application metadata cannot be verified. Refusing to install.',
+            )
+        bundle = Path(*parts[:app_index + 1])
+        archive = (Path(*parts[:asar_index + 1]) if asar_index is not None
+                   else bundle / 'Contents' / 'Resources' / 'app.asar')
+        if not archive.is_file():
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'packaged DSH bundle archive {archive} is missing or not a regular file; '
+                'the installed DSH application cannot be verified. Refusing to install.',
+            )
+        try:
+            with open(archive, 'rb') as handle:
+                first_byte = handle.read(1)
+        except OSError as error:
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'cannot read packaged DSH bundle archive {archive}: {type(error).__name__}; '
+                'the installed DSH application cannot be verified. Refusing to install.',
+            ) from error
+        if not first_byte:
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'packaged DSH bundle archive {archive} is empty; the installed DSH application '
+                'cannot be verified. Refusing to install.',
+            )
+        metadata_path = bundle / 'Contents' / 'Info.plist'
+        if not metadata_path.is_file():
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'packaged DSH bundle metadata {metadata_path} is missing or not a regular file; '
+                'the installed DSH version cannot be verified. Refusing to install.',
+            )
+        try:
+            with open(metadata_path, 'rb') as handle:
+                metadata = plistlib.load(handle)
+        except Exception as error:
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'cannot read packaged DSH bundle metadata {metadata_path}: {type(error).__name__}; '
+                'the installed DSH version cannot be verified. Refusing to install.',
+            ) from error
+        if not isinstance(metadata, dict):
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'packaged DSH bundle metadata {metadata_path} is not a property-list dictionary; '
+                'the installed DSH version cannot be verified. Refusing to install.',
+            )
+        version = metadata.get('CFBundleShortVersionString')
+        if not isinstance(version, str) or not version.strip():
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'packaged DSH bundle metadata {metadata_path} has no readable '
+                'CFBundleShortVersionString; the installed DSH version cannot be verified. '
+                'Refusing to install.',
+            )
+        if version not in SUPPORTED_DSH_VERSIONS:
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'packaged DSH bundle reports CFBundleShortVersionString {version} at {bundle}; '
+                f'this adapter was verified only against {VERIFIED_DSH_VERSION}. '
+                'The installed DSH version cannot be verified as a supported target; re-verify skill discovery '
+                'and update tools/platforms/dsh.py before installing.',
+            )
+        facts['dsh_version'] = version
+        facts['version_source'] = (
+            f'CFBundleShortVersionString {version} from {metadata_path}')
+        facts['dsh_version_readable'] = True
+        facts['dsh_bundle_path'] = str(bundle)
+        facts['dsh_bundle_archive'] = str(archive)
+        facts['dsh_metadata_path'] = str(metadata_path)
+    else:
+        if not install_path.is_dir():
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
                 f'DSH_INSTALL_DIR={install_raw} does not exist or is not a readable directory; '
                 'the installed DSH package cannot be verified. Refusing to install.',
             )
-        else:
-            manifest_path = install_path / 'package.json'
-            if not manifest_path.is_file():
-                raise PlatformError(
-                    'PLATFORM_MISMATCH',
-                    f'DSH_INSTALL_DIR={install_raw} has no readable package.json; '
-                    'the installed DSH package cannot be verified. Refusing to install.',
-                )
-            try:
-                package = json.loads(manifest_path.read_text(encoding='utf-8'))
-            except (OSError, UnicodeError, json.JSONDecodeError) as error:
-                raise PlatformError(
-                    'PLATFORM_MISMATCH',
-                    f'cannot read DSH package manifest {manifest_path}: {error}. '
-                    'Refusing to install.',
-                ) from error
-            if not isinstance(package, dict):
-                raise PlatformError(
-                    'PLATFORM_MISMATCH',
-                    f'DSH package manifest {manifest_path} is not a JSON object; '
-                    'refusing to install.',
-                )
-            name = package.get('name')
-            version = package.get('version')
-            if name != DSH_PACKAGE_NAME:
-                raise PlatformError(
-                    'PLATFORM_MISMATCH',
-                    f'DSH_INSTALL_DIR={install_raw} describes {name!r}, not '
-                    f'{DSH_PACKAGE_NAME}; refusing to install.',
-                )
-            if version not in SUPPORTED_DSH_VERSIONS:
-                raise PlatformError(
-                    'UNSUPPORTED_DSH_VERSION',
-                    f'DSH {version} at {install_raw} is not a verified target. '
-                    f'This adapter was verified only against {VERIFIED_DSH_VERSION}; '
-                    're-verify skill discovery and update tools/platforms/dsh.py '
-                    'before installing.',
-                )
-            facts['dsh_version'] = version
-            facts['version_source'] = f'package.json at {manifest_path}'
-            facts['dsh_version_readable'] = True
-    else:
-        facts['dsh_version'] = VERIFIED_DSH_VERSION
-        facts['version_source'] = (
-            'pinned verification baseline (verified against installed DSH '
-            f'{VERIFIED_DSH_VERSION}; no readable DSH_INSTALL_DIR supplied)')
-        facts['dsh_version_readable'] = False
+        manifest_path = install_path / 'package.json'
+        if not manifest_path.is_file():
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'DSH_INSTALL_DIR={install_raw} has no readable package.json; '
+                'the installed DSH package cannot be verified. Refusing to install.',
+            )
+        try:
+            package = json.loads(manifest_path.read_text(encoding='utf-8'))
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'cannot read DSH package manifest {manifest_path}: {error}. '
+                'The installed DSH package cannot be verified. Refusing to install.',
+            ) from error
+        if not isinstance(package, dict):
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'DSH package manifest {manifest_path} is not a JSON object; '
+                'the installed DSH package cannot be verified. Refusing to install.',
+            )
+        name = package.get('name')
+        version = package.get('version')
+        if name != DSH_PACKAGE_NAME:
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'DSH_INSTALL_DIR={install_raw} describes {name!r}, not '
+                f'{DSH_PACKAGE_NAME}; the installed DSH package identity cannot be verified. '
+                'Refusing to install.',
+            )
+        if version not in SUPPORTED_DSH_VERSIONS:
+            raise PlatformError(
+                'PLATFORM_UNVERIFIED',
+                f'DSH {version} at {install_raw} is not a verified target. '
+                f'This adapter was verified only against {VERIFIED_DSH_VERSION}; the installed version '
+                'cannot be verified as supported; '
+                're-verify skill discovery and update tools/platforms/dsh.py '
+                'before installing.',
+            )
+        facts['dsh_version'] = version
+        facts['version_source'] = f'package.json at {manifest_path}'
+        facts['dsh_version_readable'] = True
 
     profile_raw = (env.get('DSH_PROFILE_DIR') or '').strip()
     facts['profile_dir'] = profile_raw or None

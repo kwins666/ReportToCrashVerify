@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import stat
 import subprocess
@@ -71,6 +72,7 @@ UV = _script([
     '    /bin/mkdir -p "$target/bin" || exit 70',
     '    /bin/cp "$FAKE_RUNTIME_SHIM" "$target/bin/python" || exit 71',
     '    /bin/chmod 755 "$target/bin/python" || exit 72',
+    r'    printf "%s\n" "uv = fake-uv" > "$target/pyvenv.cfg" || exit 73',
     '    exit 0',
     '    ;;',
     '  pip)',
@@ -98,6 +100,7 @@ BOOTSTRAP = _script([
     '  /bin/mkdir -p "$target/bin" || exit 70',
     '  /bin/cp "$FAKE_RUNTIME_SHIM" "$target/bin/python" || exit 71',
     '  /bin/chmod 755 "$target/bin/python" || exit 72',
+    r'  printf "%s\n" "command = fake-bootstrap -m venv" > "$target/pyvenv.cfg" || exit 73',
     '  exit 0',
     'fi',
     'exec "$FAKE_REAL_PYTHON" "$@"',
@@ -158,6 +161,13 @@ class InstallerSandbox(unittest.TestCase):
         # failing uv run never falls back to venv + pip.
         self.bootstrap_with_uv = self.tools / 'bootstrap-python'
         _executable(self.bootstrap_with_uv, BOOTSTRAP)
+        # Every sandbox test explicitly targets a temporary host install with
+        # readable metadata; unset-host negatives remove it deliberately.
+        self.dsh_install = self.tmp / 'fake-dsh-host'
+        self.dsh_install.mkdir()
+        (self.dsh_install / 'package.json').write_text(
+            json.dumps({'name': '@deepseek-ai/dsh', 'version': '0.3.0-rc.4'}),
+            encoding='utf-8')
 
     # -- environment and process helpers ---------------------------------
     def env(self, **updates):
@@ -168,6 +178,7 @@ class InstallerSandbox(unittest.TestCase):
             'FAKE_REAL_PYTHON': str(REAL_PYTHON),
             'FAKE_RUNTIME_SHIM': str(self.runtime_shim),
             'FAKE_TOOL_LOG': str(self.log),
+            'DSH_INSTALL_DIR': str(self.dsh_install),
             'PYTHONDONTWRITEBYTECODE': '1',
             'LC_ALL': 'C',
         }
@@ -241,6 +252,7 @@ class InstallerSandbox(unittest.TestCase):
         (target / 'bin').mkdir(parents=True, exist_ok=True)
         shutil.copyfile(self.runtime_shim, target / 'bin/python')
         (target / 'bin/python').chmod(0o755)
+        (target / 'pyvenv.cfg').write_text('uv = fake-prepared\n', encoding='utf-8')
         if marker:
             (target / 'owner-marker.json').write_text(
                 json.dumps({'installation_id': 'old-installation'}),
@@ -350,6 +362,36 @@ class ScriptContractTests(InstallerSandbox):
             env=self.env(), text=True, capture_output=True, timeout=20)
         self.assertEqual(cli.returncode, 2, cli.stderr)
         self.assertEqual(json.loads(cli.stdout)['errors'][0]['code'], 'BAD_ARGUMENTS')
+
+    def test_wrappers_follow_relative_symlink_chain_from_other_cwd(self):
+        links = self.tmp / 'links' / 'mid'
+        links.mkdir(parents=True)
+        bindir = self.tmp / 'linked-bin'
+        bindir.mkdir()
+        for name in ('install.sh', 'uninstall.sh'):
+            hop = links / f'{name}-hop'
+            hop.symlink_to(os.path.relpath(REPO / name, links.resolve()))
+            (bindir / name).symlink_to(os.path.relpath(hop, bindir))
+        elsewhere = self.tmp / 'unrelated-cwd'
+        elsewhere.mkdir()
+        env = self.env()
+        installed = subprocess.run(
+            [str(bindir / 'install.sh'), '--platform', 'dsh', '--dev'],
+            cwd=str(elsewhere), env=env, text=True, capture_output=True, timeout=60)
+        self.assert_ok(installed)
+        self.assertTrue(self.target.is_symlink())
+        self.assertEqual(os.readlink(self.target), str(SKILL_SOURCE.resolve()))
+        checked = subprocess.run(
+            [str(bindir / 'install.sh'), '--platform', 'dsh', '--doctor', '--json'],
+            cwd=str(elsewhere), env=env, text=True, capture_output=True, timeout=60)
+        self.assert_ok(checked)
+        self.assertTrue(json.loads(checked.stdout)['healthy'])
+        removed = subprocess.run(
+            [str(bindir / 'uninstall.sh'), '--platform', 'dsh'],
+            cwd=str(elsewhere), env=env, text=True, capture_output=True, timeout=60)
+        self.assert_ok(removed)
+        self.assertFalse(os.path.lexists(self.target))
+        self.assertFalse(self.manifest_path.exists())
 
     def test_formal_install_copies_skill_and_is_independent_of_repo(self):
         repo_copy = _copy_repo(self.tmp / 'repo with spaces')
@@ -559,6 +601,146 @@ class DoctorTests(InstallerSandbox):
         self.assertFalse(checks['manifest']['ok'])
         self.assertEqual(self.manifest_path.read_bytes(), raw)
 
+    def test_doctor_compares_probed_python_version_and_backend_with_manifest(self):
+        self.assert_ok(self.install('--platform', 'dsh', '--dev'))
+        original = self.manifest_path.read_bytes()
+        actual_version = '.'.join(str(part) for part in sys.version_info[:3])
+        manifest = self.manifest()
+        manifest['python_version'] = '3.99.99'
+        manifest['runtime']['python_version'] = '3.99.99'
+        self.manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        mismatch = self.install('--doctor', '--json')
+        self.assert_fails(mismatch)
+        report = json.loads(mismatch.stdout)
+        self.assertFalse(report['healthy'])
+        checks = {check['name']: check for check in report['checks']}
+        self.assertFalse(checks['runtime.python']['ok'])
+        self.assertIn('3.99.99', checks['runtime.python']['detail'])
+        self.assertIn(actual_version, checks['runtime.python']['detail'])
+        # Restore the valid version record, then falsify only the backend.
+        self.manifest_path.write_bytes(original)
+        manifest = self.manifest()
+        manifest['runtime_backend'] = 'venv'
+        manifest['runtime']['backend'] = 'venv'
+        self.manifest_path.write_text(json.dumps(manifest), encoding='utf-8')
+        mismatch = self.install('--doctor', '--json')
+        self.assert_fails(mismatch)
+        report = json.loads(mismatch.stdout)
+        self.assertFalse(report['healthy'])
+        checks = {check['name']: check for check in report['checks']}
+        self.assertFalse(checks['runtime.backend']['ok'])
+        self.assertIn('venv', checks['runtime.backend']['detail'])
+        self.assertIn('uv', checks['runtime.backend']['detail'])
+        self.manifest_path.write_bytes(original)
+        self.assert_ok(self.install('--doctor', '--json'))
+
+
+class ProbeIsolationTests(InstallerSandbox):
+    def _hostile_cwd(self, *, with_distributions: bool = False):
+        hostile = self.tmp / 'hostile-cwd'
+        hostile.mkdir()
+        marker = self.tmp / 'shadow-import-executed'
+        executed = (
+            'from pathlib import Path\n'
+            f'Path({str(marker)!r}).write_text("executed", encoding="utf-8")\n'
+        )
+        (hostile / 'yaml').mkdir()
+        (hostile / 'yaml' / '__init__.py').write_text(
+            executed +
+            'class YAMLError(Exception):\n'
+            '    pass\n'
+            'class SafeLoader:\n'
+            '    pass\n'
+            'MappingNode = ScalarNode = SequenceNode = object\n'
+            'def safe_load(text):\n'
+            '    return {"shadow": True}\n',
+            encoding='utf-8')
+        (hostile / 'yaml' / 'constructor.py').write_text(
+            'class ConstructorError(Exception):\n    pass\n', encoding='utf-8')
+        (hostile / 'jsonschema').mkdir()
+        (hostile / 'jsonschema' / '__init__.py').write_text(
+            executed +
+            'class Draft202012Validator:\n'
+            '    @staticmethod\n'
+            '    def check_schema(document):\n'
+            '        return None\n',
+            encoding='utf-8')
+        (hostile / 'jsonschema' / 'exceptions.py').write_text(
+            'class ValidationError(Exception):\n    pass\n', encoding='utf-8')
+        if with_distributions:
+            for directory, name, version in (
+                ('jsonschema-4.26.0.dist-info', 'jsonschema', '4.26.0'),
+                ('PyYAML-6.0.5.dist-info', 'PyYAML', '6.0.5'),
+            ):
+                info = hostile / directory
+                info.mkdir()
+                (info / 'METADATA').write_text(
+                    f'Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n',
+                    encoding='utf-8')
+        return hostile, marker
+
+    def test_probes_ignore_malicious_cwd_modules_and_sanitize_environment(self):
+        hostile, marker = self._hostile_cwd()
+        env = self.env(PYTHONPATH=str(hostile))
+        installed = self.install('--platform', 'dsh', '--dev', env=env, cwd=hostile)
+        self.assert_ok(installed)
+        self.assertFalse(marker.exists(), 'an installer probe imported a module from the caller cwd')
+        checked = self.install('--platform', 'dsh', '--doctor', '--json', env=env, cwd=hostile)
+        self.assert_ok(checked)
+        report = json.loads(checked.stdout)
+        self.assertTrue(report['healthy'], report)
+        self.assertFalse(marker.exists(), 'doctor imported a module from the caller cwd')
+
+    def test_probe_children_drop_hostile_python_environment_overrides(self):
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from tools import install_skill
+        child = install_skill._child_env(
+            {
+                'HOME': str(self.tmp / 'ignored-home'),
+                'PATH': f'{self.tools}:/usr/bin:/bin',
+                'PYTHONPATH': str(self.tmp / 'hostile-path'),
+                'PYTHONHOME': str(self.tmp / 'hostile-home'),
+                'PYTHONSTARTUP': str(self.tmp / 'hostile-startup.py'),
+                'PYTHONUSERBASE': str(self.tmp / 'hostile-userbase'),
+                'PYTHONINSPECT': '1',
+                'PYTHONBREAKPOINT': 'hostile.breakpoint',
+                'PYTHONSAFEPATH': '0',
+                '__PYVENV_LAUNCHER__': '/hostile/launcher',
+                'KEEP_ME': 'yes',
+            },
+            self.home)
+        self.assertEqual(child['PYTHONSAFEPATH'], '1')
+        self.assertEqual(child['PYTHONDONTWRITEBYTECODE'], '1')
+        self.assertNotIn('PYTHONPATH', child)
+        for name in ('PYTHONHOME', 'PYTHONSTARTUP', 'PYTHONUSERBASE',
+                     'PYTHONINSPECT', 'PYTHONBREAKPOINT', '__PYVENV_LAUNCHER__'):
+            self.assertNotIn(name, child)
+        self.assertEqual(child['HOME'], str(self.home))
+        self.assertEqual(child['KEEP_ME'], 'yes')
+
+    def test_shadow_modules_in_cwd_cannot_satisfy_doctor_or_execute(self):
+        hostile, marker = self._hostile_cwd(with_distributions=True)
+        self.assert_ok(self.install('--platform', 'dsh'))
+        runtime_python = self.runtime / 'bin/python'
+        saved = self.tmp / 'saved-runtime-python'
+        shutil.move(str(runtime_python), str(saved))
+        no_site = self.tmp / 'no-site-python'
+        _executable(no_site, _script([
+            '#!/bin/sh',
+            'exec "$FAKE_REAL_PYTHON" -S "$@"',
+        ]))
+        shutil.copyfile(no_site, runtime_python)
+        runtime_python.chmod(0o755)
+        env = self.env(PYTHONPATH=str(hostile))
+        checked = self.install('--platform', 'dsh', '--doctor', '--json', env=env, cwd=hostile)
+        self.assert_fails(checked)
+        report = json.loads(checked.stdout)
+        self.assertFalse(report['healthy'], report)
+        checks = {check['name']: check for check in report['checks']}
+        self.assertFalse(checks['runtime.packages']['ok'])
+        self.assertFalse(marker.exists(), 'doctor accepted shadow modules from the caller cwd')
+
 
 class UninstallAndOwnershipTests(InstallerSandbox):
     def _write_user_state(self):
@@ -600,6 +782,24 @@ class UninstallAndOwnershipTests(InstallerSandbox):
                 self.assert_ok(again)
                 self.assertIn('nothing', again.stdout.lower())
                 self.assertTrue(user_config.is_file())
+
+    def test_noop_uninstall_does_not_create_state_dir_or_lock(self):
+        result = self.uninstall('--platform', 'dsh')
+        self.assert_ok(result)
+        self.assertIn('nothing', result.stdout.lower())
+        self.assertFalse(os.path.lexists(self.state))
+        # A state directory holding only preserved user config is also a no-op:
+        # neither the directory nor a lock file may be created or modified.
+        (self.state / 'config').mkdir(parents=True)
+        user_config = self.state / 'config' / 'settings.yaml'
+        user_config.write_text('mode: auto\n', encoding='utf-8')
+        before = _snapshot(self.home)
+        again = self.uninstall('--platform', 'dsh')
+        self.assert_ok(again)
+        self.assertIn('nothing', again.stdout.lower())
+        self.assertEqual(_snapshot(self.home), before)
+        self.assertFalse(os.path.lexists(self.state / 'install.lock'))
+        self.assertEqual(user_config.read_text(encoding='utf-8'), 'mode: auto\n')
 
     def test_unknown_existing_target_is_never_overwritten_or_deleted(self):
         for kind in ('directory', 'symlink'):
@@ -745,6 +945,37 @@ class UninstallAndOwnershipTests(InstallerSandbox):
         self.assertFalse(report['healthy'])
 
 
+class SourceIntegrityTests(InstallerSandbox):
+    def test_formal_copy_rejects_symlinks_in_skill_source(self):
+        outside_file = self.tmp / 'outside-skill-secret.txt'
+        outside_file.write_text('not part of the skill\n', encoding='utf-8')
+        outside_dir = self.tmp / 'outside-skill-dir'
+        outside_dir.mkdir()
+        (outside_dir / 'leak.txt').write_text('not part of the skill\n', encoding='utf-8')
+        for kind, relative, target in (
+            ('file', 'references/linked.md', outside_file),
+            ('directory', 'linked-references', outside_dir),
+        ):
+            with self.subTest(kind=kind):
+                if self.log.exists():
+                    self.log.unlink()
+                repo_copy = _copy_repo(self.tmp / f'linked-skill-repo-{kind}')
+                link = repo_copy / 'skills/report-to-crash-verify' / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                result = subprocess.run(
+                    [str(repo_copy / 'install.sh'), '--platform', 'dsh'],
+                    cwd=str(self.tmp), env=self.env(), text=True, capture_output=True, timeout=60)
+                self.assert_fails(result)
+                output = self.combined(result).lower()
+                self.assertIn('symbolic link', output)
+                self.assertFalse(self.manifest_path.exists())
+                self.assertFalse(os.path.lexists(self.target))
+                self.assertFalse(self.runtime.exists())
+                self.assertFalse(os.path.lexists(self.state))
+                self.assertEqual(self.tool_log(), [])
+
+
 class BackendTests(InstallerSandbox):
     def test_uv_missing_uses_venv_then_pip_without_network(self):
         env = self.env(
@@ -838,6 +1069,23 @@ class TransactionRollbackTests(InstallerSandbox):
         from tools import install_skill
         return install_skill
 
+    def test_source_digest_failure_does_not_stage_or_leave_an_orphan_runtime(self):
+        module = self._module()
+        env = self.env()
+        before_log = list(self.tool_log())
+        with mock.patch.object(
+                module, 'tree_digest',
+                side_effect=module.InstallerError('injected source digest failure')):
+            with self.assertRaises(module.InstallerError) as caught:
+                module.install(
+                    home=str(self.home), repo=str(REPO), dev=False,
+                    platform='dsh', env=env)
+        self.assertIn('injected source digest failure', str(caught.exception))
+        self.assertEqual(self.tool_log(), before_log)
+        self.assertFalse(self.runtime.exists())
+        self.assertEqual(self.leftover_temp_names(), [])
+        self.assertFalse(os.path.lexists(self.target))
+
     def test_manifest_write_failure_on_first_install_rolls_back_everything(self):
         module = self._module()
         env = self.env()
@@ -906,12 +1154,47 @@ class TransactionRollbackTests(InstallerSandbox):
 
 
 class DshAdapterTests(InstallerSandbox):
+    def _dsh(self):
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from tools.platforms import dsh
+        return dsh
+
     def _fake_install(self, name='@deepseek-ai/dsh', version='0.3.0-rc.4'):
         install_dir = self.tmp / 'fake-dsh-install'
         install_dir.mkdir(exist_ok=True)
         (install_dir / 'package.json').write_text(
             json.dumps({'name': name, 'version': version}), encoding='utf-8')
         return install_dir
+
+    def _make_bundle(self, *, name='Fake DSH.app', version='0.3.0-rc.4',
+                     plist_mode='valid', archive=True):
+        bundle = self.tmp / name
+        contents = bundle / 'Contents'
+        resources = contents / 'Resources'
+        resources.mkdir(parents=True, exist_ok=True)
+        archive_path = resources / 'app.asar'
+        if archive:
+            archive_path.write_bytes(b'fake-asar-bundle-header')
+        plist_path = contents / 'Info.plist'
+        if plist_mode == 'valid':
+            payload = {
+                'CFBundleIdentifier': 'com.deepseek.dsh',
+                'CFBundleName': 'DeepSeek Harness',
+            }
+            if version is not None:
+                payload['CFBundleShortVersionString'] = version
+            with open(plist_path, 'wb') as handle:
+                plistlib.dump(payload, handle)
+        elif plist_mode == 'corrupt':
+            plist_path.write_bytes(b'this is not a property list')
+        elif plist_mode == 'missing_version':
+            with open(plist_path, 'wb') as handle:
+                plistlib.dump(
+                    {'CFBundleIdentifier': 'com.deepseek.dsh', 'CFBundleName': 'DeepSeek Harness'},
+                    handle)
+        packaged = archive_path / 'dsh/node_modules/@deepseek-ai/dsh'
+        return bundle, archive_path, plist_path, packaged
 
     def test_unsupported_dsh_version_or_package_mismatch_fails_closed(self):
         install_dir = self._fake_install(version='0.2.9')
@@ -945,7 +1228,12 @@ class DshAdapterTests(InstallerSandbox):
         manifest = self.manifest()
         self.assertEqual(manifest['verified_dsh_version'], '0.3.0-rc.4')
         self.assertEqual(manifest['host_check']['dsh_version'], '0.3.0-rc.4')
+        self.assertTrue(manifest['host_check']['dsh_version_readable'])
+        self.assertIn(str(install_dir / 'package.json'), manifest['host_check']['version_source'])
         self.assertTrue(self.target.is_symlink())
+        checked = self.install('--platform', 'dsh', '--doctor', '--json', env=env)
+        self.assert_ok(checked)
+        self.assertTrue(json.loads(checked.stdout)['healthy'])
 
     def test_profile_customizing_skill_discovery_fails_closed(self):
         install_dir = self._fake_install()
@@ -984,16 +1272,107 @@ class DshAdapterTests(InstallerSandbox):
         self.assertFalse(self.manifest_path.exists())
         self.assertFalse(os.path.lexists(self.target))
 
-    def test_packaged_asar_install_uses_pinned_verified_baseline(self):
-        packaged = '/Applications/Example App.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh'
-        env = self.env(DSH_INSTALL_DIR=packaged)
+    def test_packaged_asar_install_reads_real_bundle_metadata_read_only(self):
+        bundle, archive, plist, packaged = self._make_bundle()
+        before = _snapshot(bundle)
+        env = self.env(DSH_INSTALL_DIR=str(packaged))
         result = self.install('--platform', 'dsh', '--dev', env=env)
         self.assert_ok(result)
         manifest = self.manifest()
+        host = manifest['host_check']
         self.assertEqual(manifest['verified_dsh_version'], '0.3.0-rc.4')
-        self.assertEqual(manifest['host_check']['dsh_version'], '0.3.0-rc.4')
-        self.assertFalse(manifest['host_check']['dsh_version_readable'])
-        self.assertIn('pinned verification baseline', manifest['host_check']['version_source'])
+        self.assertEqual(host['dsh_version'], '0.3.0-rc.4')
+        self.assertTrue(host['dsh_version_readable'])
+        self.assertIn(str(plist), host['version_source'])
+        self.assertIn('CFBundleShortVersionString', host['version_source'])
+        self.assertNotIn('pinned verification baseline', host['version_source'])
+        self.assertEqual(host['dsh_bundle_archive'], str(archive))
+        self.assertEqual(host['dsh_metadata_path'], str(plist))
+        self.assertEqual(_snapshot(bundle), before)
+        checked = self.install('--platform', 'dsh', '--doctor', '--json', env=env)
+        self.assert_ok(checked)
+        report = json.loads(checked.stdout)
+        self.assertTrue(report['healthy'], report)
+        self.assertEqual(_snapshot(bundle), before)
+
+    def test_unset_or_nonexistent_dsh_install_dir_fails_closed(self):
+        cases = (
+            ('unset', self.env(DSH_INSTALL_DIR=None)),
+            ('blank', self.env(DSH_INSTALL_DIR='   ')),
+            ('nonexistent-normal', self.env(DSH_INSTALL_DIR=str(self.tmp / 'missing-dsh-install'))),
+            ('nonexistent-asar', self.env(DSH_INSTALL_DIR=str(
+                self.tmp / 'Missing.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh'))),
+        )
+        for label, env in cases:
+            with self.subTest(scenario=label):
+                result = self.install('--platform', 'dsh', '--dev', env=env)
+                self.assert_fails(result)
+                output = self.combined(result)
+                self.assertIn('cannot be verified', output)
+                self.assertFalse(self.manifest_path.exists())
+                self.assertFalse(os.path.lexists(self.target))
+                self.assertFalse(self.log.exists())
+                self.assertFalse(os.path.lexists(self.state))
+                checked = self.install('--platform', 'dsh', '--doctor', '--json', env=env)
+                self.assert_fails(checked)
+                report = json.loads(checked.stdout)
+                self.assertFalse(report['healthy'])
+                checks = {check['name']: check for check in report['checks']}
+                self.assertFalse(checks['host.adaptation']['ok'])
+                self.assertEqual(report['host_loaded']['status'], 'not_verified')
+                self.assertFalse(os.path.lexists(self.state))
+
+    def test_packaged_bundle_metadata_negatives_fail_closed(self):
+        cases = (
+            ('mismatched-version', {'version': '0.3.0-rc.3'}, '0.3.0-rc.3'),
+            ('missing-plist', {'plist_mode': 'missing'}, None),
+            ('corrupt-plist', {'plist_mode': 'corrupt'}, None),
+            ('missing-version-key', {'plist_mode': 'missing_version'}, None),
+            ('missing-archive', {'archive': False}, None),
+        )
+        for label, options, actual in cases:
+            with self.subTest(scenario=label):
+                _bundle, _archive, _plist, packaged = self._make_bundle(
+                    name=f'{label}.app', **options)
+                env = self.env(DSH_INSTALL_DIR=str(packaged))
+                result = self.install('--platform', 'dsh', '--dev', env=env)
+                self.assert_fails(result)
+                output = self.combined(result)
+                self.assertIn('cannot be verified', output)
+                if actual is not None:
+                    self.assertIn(actual, output)
+                    self.assertIn('0.3.0-rc.4', output)
+                self.assertFalse(self.manifest_path.exists())
+                self.assertFalse(os.path.lexists(self.target))
+                self.assertFalse(self.log.exists())
+                self.assertFalse(os.path.lexists(self.state))
+                checked = self.install('--platform', 'dsh', '--doctor', '--json', env=env)
+                self.assert_fails(checked)
+                report = json.loads(checked.stdout)
+                self.assertFalse(report['healthy'])
+                checks = {check['name']: check for check in report['checks']}
+                self.assertFalse(checks['host.adaptation']['ok'])
+                self.assertEqual(report['host_loaded']['status'], 'not_verified')
+                self.assertFalse(os.path.lexists(self.state))
+
+    def test_host_verification_failures_report_platform_unverified(self):
+        dsh = self._dsh()
+        bad_install = self._fake_install(version='0.2.9')
+        _bundle, _archive, _plist, packaged = self._make_bundle(
+            name='Mismatch.app', version='0.2.9')
+        for label, env in (
+            ('unset', self.env(DSH_INSTALL_DIR=None)),
+            ('missing-normal', self.env(DSH_INSTALL_DIR=str(self.tmp / 'no-such-package'))),
+            ('missing-asar', self.env(DSH_INSTALL_DIR=str(
+                self.tmp / 'No Bundle.app/Contents/Resources/app.asar/node_modules/@deepseek-ai/dsh'))),
+            ('unsupported-normal', self.env(DSH_INSTALL_DIR=str(bad_install))),
+            ('mismatched-bundle', self.env(DSH_INSTALL_DIR=str(packaged))),
+        ):
+            with self.subTest(scenario=label):
+                platform = dsh.resolve(self.home, env=env)
+                with self.assertRaises(dsh.PlatformError) as caught:
+                    dsh.inspect_host(platform, env)
+                self.assertEqual(caught.exception.code, 'PLATFORM_UNVERIFIED')
 
     def test_dsh_home_env_and_explicit_overrides_resolve_official_skill_root(self):
         custom_home = self.home / 'custom-dsh-home'
@@ -1007,18 +1386,54 @@ class DshAdapterTests(InstallerSandbox):
         self.assert_ok(self.install('--platform', 'dsh', '--doctor', '--json', env=env))
         self.assert_ok(self.uninstall('--platform', 'dsh', env=env))
         self.assertFalse(os.path.lexists(custom_home / 'skills' / SKILL_NAME))
-        # A custom DSH_HOME outside the selected HOME is a legitimate
-        # platform override and resolves the official <dshHome>/skills root.
+        # An ambient DSH_HOME outside the selected HOME is not honored on its
+        # own: it could redirect a sandboxed HOME into another profile.
         sibling_dsh = self.tmp / 'sibling-custom-dsh-home'
         env = self.env(DSH_HOME=str(sibling_dsh))
+        refused = self.install('--platform', 'dsh', '--dev', env=env)
+        self.assert_fails(refused)
+        self.assertIn('outside', self.combined(refused).lower())
+        self.assertFalse(sibling_dsh.exists())
+        self.assertFalse(self.manifest_path.exists())
+        self.assertFalse(os.path.lexists(self.target))
+        # An explicit --platform-dir is an intentional target and wins without
+        # honoring the ambient DSH_HOME.
+        reset_root = self.tmp / 'reset-root'
         self.assert_ok(self.install(
-            '--platform', 'dsh', '--dev', '--platform-dir', str(self.tmp / 'reset-root'), env=env))
+            '--platform', 'dsh', '--dev', '--platform-dir', str(reset_root), env=env))
+        self.assertTrue((reset_root / SKILL_NAME).is_symlink())
+        self.assertFalse(sibling_dsh.exists())
         self.assert_ok(self.uninstall(
-            '--platform', 'dsh', '--platform-dir', str(self.tmp / 'reset-root'), env=env))
-        self.assert_ok(self.install('--platform', 'dsh', '--dev', env=env))
+            '--platform', 'dsh', '--platform-dir', str(reset_root), env=env))
+        self.assertFalse(os.path.lexists(reset_root / SKILL_NAME))
+        # A bare opt-out value is not an opt-in.
+        declined = self.install(
+            '--platform', 'dsh', '--dev',
+            env=self.env(DSH_HOME=str(sibling_dsh), RTC_ALLOW_EXTERNAL_DSH_HOME='0'))
+        self.assert_fails(declined)
+        self.assertFalse(sibling_dsh.exists())
+        # Explicit opt-in may deliberately use an external DSH_HOME.
+        opt_in_env = self.env(DSH_HOME=str(sibling_dsh), RTC_ALLOW_EXTERNAL_DSH_HOME='1')
+        self.assert_ok(self.install('--platform', 'dsh', '--dev', env=opt_in_env))
         self.assertTrue((sibling_dsh / 'skills' / SKILL_NAME).is_symlink())
-        self.assert_ok(self.uninstall('--platform', 'dsh', env=env))
+        self.assertEqual(self.manifest()['platform_root'], str(sibling_dsh / 'skills'))
+        self.assert_ok(self.uninstall('--platform', 'dsh', env=opt_in_env))
         self.assertFalse(os.path.lexists(sibling_dsh / 'skills' / SKILL_NAME))
+        # An explicit --home that contains DSH_HOME is a matching explicit
+        # selection; the ambient value is then honored inside that HOME.
+        matching_parent = self.tmp / 'explicit-parent-home'
+        matching_parent.mkdir()
+        nested_dsh = matching_parent / 'custom-dsh-home'
+        other_selected_home = self.tmp / 'other-selected-home'
+        other_selected_home.mkdir()
+        nested_env = self.env(HOME=str(other_selected_home), DSH_HOME=str(nested_dsh))
+        self.assert_ok(self.install(
+            '--platform', 'dsh', '--dev', '--home', str(matching_parent), env=nested_env))
+        self.assertTrue((nested_dsh / 'skills' / SKILL_NAME).is_symlink())
+        self.assertTrue((matching_parent / STATE_NAME / 'install.json').is_file())
+        self.assert_ok(self.uninstall(
+            '--platform', 'dsh', '--home', str(matching_parent), env=nested_env))
+        self.assertFalse(os.path.lexists(nested_dsh / 'skills' / SKILL_NAME))
         # The account's real ~/.dsh inherited from an ambient environment must
         # never redirect a temp HOME; explicit --platform-dir still wins.
         real_default = None

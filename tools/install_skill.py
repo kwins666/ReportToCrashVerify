@@ -14,17 +14,30 @@ State layout (all below the selected user HOME, default ``$HOME``)::
     ~/.report-to-crash-verify/config/               user config, never deleted
 
 Default DSH skill target: ``$DSH_HOME/skills/report-to-crash-verify`` when the
-environment sets a non-blank ``DSH_HOME`` (or ``~/.dsh/skills/...`` otherwise),
-i.e. the official ``user-dsh`` directory bundle verified for DSH 0.3.0-rc.4.
-``--platform-dir DIR`` overrides the skill registration root; ``--home DIR``
-and ``--repo DIR`` sandbox or redirect the run.  ``--dev`` links the whole
-skill directory into the repository; the default formal mode copies it.
+environment sets a non-blank ``DSH_HOME`` that resolves inside the selected
+HOME (or ``~/.dsh/skills/...`` otherwise), i.e. the official ``user-dsh``
+directory bundle verified for DSH 0.3.0-rc.4.  An ambient external
+``DSH_HOME`` is never followed implicitly; see ``dsh.resolve``
+for the explicit ``--home``/``--platform-dir`` and
+``RTC_ALLOW_EXTERNAL_DSH_HOME=1`` rules.  ``--platform-dir DIR`` overrides the
+skill registration root; ``--home DIR`` and ``--repo DIR`` sandbox or redirect
+the run.  ``--dev`` links the whole skill directory into the repository; the
+default formal mode copies a symlink-free source tree.
 
 Mutating operations validate ownership and package pins first, stage new trees
 beside their final locations, swap with backups, write the manifest atomically
 only after every step succeeds, and restore the previous skill/runtime if any
 step or the manifest write fails.  Unknown or modified targets are never
 overwritten or deleted.  ``doctor`` only reads and never launches DSH.
+
+Every runtime/skill probe is a Python >= 3.11 child invoked with ``-P`` and a
+sanitized environment (``PYTHONSAFEPATH=1``, no inherited Python configuration
+variables) from a trusted working directory.  Probe success requires the
+actual runtime/interpreter metadata and modules loaded from the runtime prefix
+and CLI modules loaded from the installed skill's ``scripts`` directory.
+Host version verification fails closed as ``PLATFORM_UNVERIFIED`` unless
+readable installed metadata (package.json or a packaged app's app.asar and
+Info.plist ``CFBundleShortVersionString``) proves the verified version.
 """
 
 from __future__ import annotations
@@ -343,13 +356,27 @@ def _build_paths(home: Path, home_explicit: bool, repo: Path | None, platform: s
     return _Paths(home, repo, resolved)
 
 
+def _sanitize_python_env(env: dict[str, str]) -> dict[str, str]:
+    """Remove inherited Python configuration and force safe-path semantics.
+
+    Caller-supplied ``PYTHONPATH``/``PYTHONHOME``/startup hooks or user-site
+    packages must never shadow the isolated runtime or execute code while a
+    probe runs.  Non-Python configuration (PATH, HOME, uv/tool settings) is
+    preserved for the backend tools.
+    """
+    for name in list(env):
+        if name.startswith('PYTHON') or name == '__PYVENV_LAUNCHER__':
+            env.pop(name)
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
+    env['PYTHONSAFEPATH'] = '1'
+    env['PYTHONNOUSERSITE'] = '1'
+    return env
+
+
 def _child_env(env: Mapping[str, str], home: Path) -> dict[str, str]:
     child = dict(env)
     child['HOME'] = str(home)
-    child['PYTHONDONTWRITEBYTECODE'] = '1'
-    # Do not let an inherited source PYTHONPATH satisfy runtime imports.
-    child.pop('PYTHONPATH', None)
-    return child
+    return _sanitize_python_env(child)
 
 
 def _bootstrap_command(env: Mapping[str, str]) -> str:
@@ -367,16 +394,55 @@ def _ensure_source_valid(repo: Path) -> Path:
     return skill
 
 
+def _reject_source_symlinks(skill: Path) -> None:
+    """Refuse symbolic links anywhere in a source tree copied in formal mode.
+
+    ``tree_digest`` records links as links, while ``shutil.copytree`` would
+    dereference them into regular files/directories.  The staged copy could
+    never match the source digest (or could pull in files outside the skill),
+    so a formal install requires a symlink-free source tree.
+    """
+    def scan(directory: Path) -> None:
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except OSError as error:
+            raise InstallerError(
+                f'cannot inspect skill source {directory}: {error}', code='BAD_REPO', exit_code=2) from error
+        for entry in entries:
+            if entry.is_symlink():
+                raise InstallerError(
+                    f'skill source contains symbolic link {entry.path}; formal copy requires '
+                    'regular files and directories only. Refusing to install.',
+                    code='BAD_REPO', exit_code=2)
+            if entry.is_dir(follow_symlinks=False):
+                scan(Path(entry.path))
+
+    scan(skill)
+
+
 # ---------------------------------------------------------------------------
 # Runtime probing and creation
 # ---------------------------------------------------------------------------
 
 _RUNTIME_PROBE = r'''
 import importlib, importlib.metadata as metadata, json, platform as _platform, sys
+from pathlib import Path
 spec = json.loads(sys.argv[1])
+runtime_root = Path(spec.get("runtime") or "")
+backend = None
+try:
+    keys = {
+        line.split("=", 1)[0].strip().lower()
+        for line in (runtime_root / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    }
+    if keys:
+        backend = "uv" if "uv" in keys else "venv"
+except (OSError, UnicodeError):
+    backend = None
 result = {"version": _platform.python_version(), "version_info": list(sys.version_info[:3]),
-          "prefix": sys.prefix, "base_prefix": sys.base_prefix,
-          "packages": {}, "imports": {}, "errors": []}
+          "prefix": sys.prefix, "base_prefix": sys.base_prefix, "backend": backend,
+          "packages": {}, "imports": {}, "origins": {}, "errors": []}
 for item in spec.get("pins", []):
     name, expected = item["name"], item["version"]
     try:
@@ -390,7 +456,9 @@ for item in spec.get("pins", []):
         result["errors"].append(f"{name} {actual} does not match pinned {expected}")
 for module_name in spec.get("modules", []):
     try:
-        importlib.import_module(module_name)
+        module = importlib.import_module(module_name)
+        result["origins"][module_name] = str(
+            Path(getattr(module, "__file__", "") or "").resolve())
         result["imports"][module_name] = {"ok": True}
     except Exception as error:
         result["imports"][module_name] = {"ok": False, "error": f"{type(error).__name__}: {error}"}
@@ -404,10 +472,21 @@ from pathlib import Path
 scripts = Path(sys.argv[1]).resolve()
 skill = Path(sys.argv[2]).resolve()
 pins = json.loads(sys.argv[3])
-sys.path.insert(0, str(scripts))
+runtime_root = Path(sys.argv[4])
+backend = None
+try:
+    keys = {
+        line.split("=", 1)[0].strip().lower()
+        for line in (runtime_root / "pyvenv.cfg").read_text(encoding="utf-8").splitlines()
+        if "=" in line
+    }
+    if keys:
+        backend = "uv" if "uv" in keys else "venv"
+except (OSError, UnicodeError):
+    backend = None
 result = {"version": _platform.python_version(), "version_info": list(sys.version_info[:3]),
-          "prefix": sys.prefix, "base_prefix": sys.base_prefix,
-          "packages": {}, "imports": {}, "package_errors": []}
+          "prefix": sys.prefix, "base_prefix": sys.base_prefix, "backend": backend,
+          "packages": {}, "imports": {}, "origins": {}, "package_errors": []}
 module_names = {"jsonschema": ["jsonschema"], "pyyaml": ["yaml"]}
 needed_imports = []
 for item in pins:
@@ -428,10 +507,16 @@ for module_name in needed_imports + ["yaml", "jsonschema"]:
     if module_name in result["imports"]:
         continue
     try:
-        importlib.import_module(module_name)
+        module = importlib.import_module(module_name)
+        result["origins"][module_name] = str(
+            Path(getattr(module, "__file__", "") or "").resolve())
         result["imports"][module_name] = {"ok": True}
     except Exception as error:
         result["imports"][module_name] = {"ok": False, "error": f"{type(error).__name__}: {error}"}
+# Load runtime third-party packages first; only then expose the installed
+# skill scripts for the CLI module imports.  With -P/PYTHONSAFEPATH=1 neither
+# the caller's cwd nor the installed scripts can shadow runtime packages.
+sys.path.insert(0, str(scripts))
 cli_modules = ["rtc", "intake", "records", "observations", "verdict", "state", "policy",
                "scheduler", "report", "run_store", "cli_intake", "cli_review",
                "cli_reports", "cli_fingerprints"]
@@ -492,12 +577,14 @@ print(json.dumps(result, ensure_ascii=True))
 '''
 
 
-def _run_json_probe(python: str, code: str, arguments: Sequence[str], env: Mapping[str, str], label: str) -> dict:
-    command = [str(python), '-B', '-c', code, *arguments]
+def _run_json_probe(python: str, code: str, arguments: Sequence[str], env: Mapping[str, str],
+                    label: str, *, cwd: Path) -> dict:
+    probe_env = _sanitize_python_env(dict(env))
+    command = [str(python), '-B', '-P', '-c', code, *arguments]
     try:
         completed = subprocess.run(
-            command, env=dict(env), text=True, encoding='utf-8', capture_output=True,
-            timeout=120, shell=False)
+            command, env=probe_env, cwd=str(cwd), text=True, encoding='utf-8',
+            capture_output=True, timeout=120, shell=False)
     except (OSError, subprocess.SubprocessError) as error:
         raise _ProbeFailure(f'{label} could not run: {type(error).__name__}: {error}') from error
     if completed.returncode != 0:
@@ -515,24 +602,51 @@ def _run_json_probe(python: str, code: str, arguments: Sequence[str], env: Mappi
     return value
 
 
-def _probe_runtime(python: Path, pins: Sequence[tuple[str, str]], env: Mapping[str, str]) -> dict:
+def _probe_runtime(python: Path, pins: Sequence[tuple[str, str]], env: Mapping[str, str],
+                   cwd: Path) -> dict:
     spec = {
         'pins': [{'name': name, 'version': version} for name, version in pins],
         'modules': _modules_for_pins(pins),
+        'runtime': str(Path(python).parent.parent),
     }
-    return _run_json_probe(str(python), _RUNTIME_PROBE, [json.dumps(spec)], env, 'runtime probe')
+    return _run_json_probe(
+        str(python), _RUNTIME_PROBE, [json.dumps(spec)], env, 'runtime probe', cwd=cwd)
 
 
-def _runtime_health(python: Path, pins: Sequence[tuple[str, str]], env: Mapping[str, str]) -> dict:
+def _runtime_health(python: Path, pins: Sequence[tuple[str, str]], env: Mapping[str, str],
+                    cwd: Path, *, expected_backend: str | None = None) -> dict:
     if not python.exists() or not os.access(python, os.X_OK):
         raise _ProbeFailure(f'runtime interpreter is missing or not executable: {python}')
-    result = _probe_runtime(python, pins, env)
+    result = _probe_runtime(python, pins, env, cwd)
     errors: list[str] = []
     version_info = tuple(result.get('version_info') or ())
     if len(version_info) < 2 or version_info[:2] < MIN_PYTHON:
         errors.append(f'Python {result.get("version")} is older than 3.11')
-    if not result.get('prefix') or result.get('prefix') == result.get('base_prefix'):
+    backend = result.get('backend')
+    if backend not in ('uv', 'venv'):
+        errors.append(
+            f'runtime backend could not be verified from {Path(python).parent.parent / "pyvenv.cfg"} '
+            f'(found {backend!r})')
+    elif expected_backend is not None and backend != expected_backend:
+        errors.append(f'runtime backend is {backend}, expected {expected_backend}')
+    prefix = result.get('prefix')
+    if not prefix or prefix == result.get('base_prefix'):
         errors.append('interpreter is not a virtual environment')
+    else:
+        prefix_path = Path(str(prefix)).resolve()
+        for module, item in result.get('imports', {}).items():
+            if not item.get('ok'):
+                continue
+            origin_raw = result.get('origins', {}).get(module)
+            if not origin_raw:
+                errors.append(f'cannot determine import origin for {module}')
+                continue
+            origin = Path(str(origin_raw)).resolve()
+            try:
+                origin.relative_to(prefix_path)
+            except ValueError:
+                errors.append(
+                    f'import {module} resolved outside the runtime prefix {prefix_path}: {origin}')
     for name, expected in pins:
         item = result.get('packages', {}).get(name, {})
         if not item.get('ok'):
@@ -542,15 +656,20 @@ def _runtime_health(python: Path, pins: Sequence[tuple[str, str]], env: Mapping[
             errors.append(f'cannot import {module}: {item.get("error")}')
     if errors:
         raise _ProbeFailure('; '.join(errors + list(result.get('errors', []))))
-    return {'version': str(result['version']), 'version_info': list(version_info), 'prefix': result['prefix']}
+    return {
+        'version': str(result['version']), 'version_info': list(version_info),
+        'prefix': result['prefix'], 'backend': backend,
+    }
 
 
-def _run_skill_probe(python: Path, target: Path, pins: Sequence[tuple[str, str]], env: Mapping[str, str]) -> dict:
+def _run_skill_probe(python: Path, target: Path, pins: Sequence[tuple[str, str]],
+                     env: Mapping[str, str], *, cwd: Path) -> dict:
     spec = json.dumps([{'name': name, 'version': version} for name, version in pins])
+    runtime_root = Path(python).parent.parent
     return _run_json_probe(
         str(python), _SKILL_PROBE,
-        [str((target / 'scripts').resolve()), str(target.resolve()), spec],
-        env, 'installed skill probe')
+        [str((target / 'scripts').resolve()), str(target.resolve()), spec, str(runtime_root)],
+        env, 'installed skill probe', cwd=cwd)
 
 
 def _run_tool(args: Sequence[str], *, env: Mapping[str, str], label: str, timeout: int = 1800) -> str:
@@ -657,13 +776,15 @@ def _prepare_runtime(paths: _Paths, pins: Sequence[tuple[str, str]], req_path: P
     health_error = None
     if runtime_exists:
         try:
-            health = _runtime_health(runtime_python, pins, child_env)
+            expected_backend = existing['runtime_backend'] if existing is not None else None
+            health = _runtime_health(
+                runtime_python, pins, child_env, paths.runtime_root,
+                expected_backend=expected_backend)
         except _ProbeFailure as failure:
             health_error = str(failure)
     if health is not None:
-        backend = existing['runtime_backend'] if existing is not None else runtime_backend(child_env.get('PATH'))
         return {
-            'stage': None, 'owned': owned_before, 'backend': backend,
+            'stage': None, 'owned': owned_before, 'backend': health['backend'],
             'python': str(runtime_python), 'python_version': health['version'],
         }
     if runtime_exists and not owned_before:
@@ -703,7 +824,9 @@ def _prepare_runtime(paths: _Paths, pins: Sequence[tuple[str, str]], req_path: P
                 env=child_env,
                 label='pip install into the staged virtual environment failed; no system Python was modified')
         try:
-            verified = _runtime_health(stage_python, pins, child_env)
+            verified = _runtime_health(
+                stage_python, pins, child_env, paths.runtime_root,
+                expected_backend=backend)
         except _ProbeFailure as failure:
             raise InstallerError(
                 f'new isolated runtime failed verification after dependency installation: {failure}') from failure
@@ -722,7 +845,7 @@ def _prepare_runtime(paths: _Paths, pins: Sequence[tuple[str, str]], req_path: P
                 pass
         raise
     return {
-        'stage': stage, 'owned': True, 'backend': backend,
+        'stage': stage, 'owned': True, 'backend': verified['backend'],
         'python': str(runtime_python), 'python_version': verified['version'],
     }
 
@@ -1070,6 +1193,8 @@ def install(*, home: str | os.PathLike[str] | None = None,
     pins, req_path, req_digest = _read_requirements(repo_path)
     paths.repo = repo_path
     mode = 'dev' if dev else 'copy'
+    if mode == 'copy':
+        _reject_source_symlinks(source_skill)
     token = _token()
 
     with _lock(paths.state, paths.lock):
@@ -1091,13 +1216,15 @@ def install(*, home: str | os.PathLike[str] | None = None,
                     f'refusing to use config path {paths.config}: it exists and is not a plain directory; '
                     'user config is never overwritten')
         installation_id = existing['installation_id'] if existing is not None else uuid.uuid4().hex
-        runtime_plan = _prepare_runtime(paths, pins, req_path, existing, installation_id, child_env)
-        runtime_stage: Path | None = runtime_plan['stage']
-        skill_stage: Path | None = None
         skill_kind = 'symlink' if mode == 'dev' else 'directory'
         source_resolved = str(source_skill.resolve())
         desired_target = source_resolved if mode == 'dev' else None
+        # Hash the source before staging the runtime: a digest failure must not
+        # leave an orphan runtime stage (the try/finally below starts later).
         desired_digest = None if mode == 'dev' else tree_digest(source_skill)
+        runtime_plan = _prepare_runtime(paths, pins, req_path, existing, installation_id, child_env)
+        runtime_stage: Path | None = runtime_plan['stage']
+        skill_stage: Path | None = None
         applied: list[dict] = []
         config_created = False
         try:
@@ -1186,6 +1313,20 @@ def uninstall(*, home: str | os.PathLike[str] | None = None,
     home_path, home_explicit = _resolve_home(home, env)
     repo_path = _resolve_repo(repo) if repo is not None else _default_repo()
     paths = _build_paths(home_path, home_explicit, repo_path, platform, platform_dir, env)
+    # Read-only early absence check: a no-op uninstall must not create the
+    # state directory or install.lock.  Only validate existing state layout
+    # when it is present.
+    if not os.path.lexists(paths.manifest):
+        if os.path.lexists(paths.state):
+            info = paths.state.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise InstallerError(
+                    f'refusing to use state directory {paths.state}: not a plain directory')
+        if os.path.lexists(paths.target):
+            raise InstallerError(
+                f'refusing to remove {paths.target}: no install manifest records it as owned; '
+                'it was left untouched')
+        return {'removed': [], 'message': f'nothing to uninstall: no install manifest at {paths.manifest}'}
     with _lock(paths.state, paths.lock):
         manifest = _load_manifest(paths)
         if manifest is None:
@@ -1380,7 +1521,8 @@ def doctor(*, home: str | os.PathLike[str] | None = None,
         elif not os.access(runtime_python, os.X_OK):
             runtime_basic_problem = f'runtime interpreter is not executable: {runtime_python}'
         else:
-            probe = _run_skill_probe(runtime_python, target, manifest_pins, child_env)
+            probe = _run_skill_probe(
+                runtime_python, target, manifest_pins, child_env, cwd=paths.repo)
     except (_ProbeFailure, OSError, InstallerError) as error:
         probe_error = str(error)
     if runtime_basic_problem is not None:
@@ -1390,8 +1532,21 @@ def doctor(*, home: str | os.PathLike[str] | None = None,
     else:
         version_info = tuple(probe.get('version_info') or ())
         problems = []
+        actual_backend = probe.get('backend')
+        recorded_backend = manifest['runtime_backend']
         if len(version_info) < 2 or version_info[:2] < MIN_PYTHON:
             problems.append(f'Python {probe.get("version")} is older than 3.11')
+        if probe.get('version') != manifest['python_version']:
+            problems.append(
+                f'probed Python {probe.get("version")} does not match manifest record '
+                f'{manifest["python_version"]}')
+        if actual_backend not in ('uv', 'venv'):
+            problems.append(
+                f'probed runtime backend could not be verified from {runtime / "pyvenv.cfg"} '
+                f'(found {actual_backend!r}); manifest records {recorded_backend}')
+        elif actual_backend != recorded_backend:
+            problems.append(
+                f'probed runtime backend {actual_backend} does not match manifest record {recorded_backend}')
         if not probe.get('prefix') or probe.get('prefix') == probe.get('base_prefix'):
             problems.append('recorded interpreter is not a virtual environment')
         if problems:
@@ -1399,19 +1554,46 @@ def doctor(*, home: str | os.PathLike[str] | None = None,
         else:
             add('runtime.python', True,
                 f'Python {probe["version"]} at {runtime_python} (venv prefix {probe["prefix"]})')
+        if actual_backend not in ('uv', 'venv'):
+            add('runtime.backend', False,
+                f'probed runtime backend could not be verified from {runtime / "pyvenv.cfg"} '
+                f'(found {actual_backend!r}); manifest records {recorded_backend}')
+        elif actual_backend != recorded_backend:
+            add('runtime.backend', False,
+                f'probed runtime backend {actual_backend} does not match manifest record {recorded_backend}')
+        else:
+            add('runtime.backend', True,
+                f'probed runtime backend {actual_backend} matches manifest record {recorded_backend}')
 
     if probe is None:
         detail = f'runtime unavailable or probe failed: {runtime_basic_problem or probe_error}'
         add('runtime.packages', False, detail)
+        add('runtime.backend', False, detail)
         add('cli.import', False, detail)
         add('skill.schemas', False, detail)
         add('skill.templates', False, detail)
         add('skill.config', False, detail)
     else:
         package_problems = list(probe.get('package_errors', []))
+        prefix_raw = probe.get('prefix')
+        prefix_path = Path(str(prefix_raw)).resolve() if prefix_raw else None
         for module, item in probe.get('imports', {}).items():
             if not item.get('ok'):
                 package_problems.append(f'import {module}: {item.get("error")}')
+                continue
+            origin_raw = probe.get('origins', {}).get(module)
+            if not origin_raw:
+                package_problems.append(f'import {module} has no recorded runtime origin')
+                continue
+            origin = Path(str(origin_raw)).resolve()
+            if prefix_path is None:
+                package_problems.append(f'import {module} has no runtime prefix to verify: {origin}')
+                continue
+            try:
+                origin.relative_to(prefix_path)
+            except ValueError:
+                package_problems.append(
+                    f'import {module} resolved outside the runtime prefix {prefix_path}: {origin}')
         package_summary = ', '.join(
             f'{name}=={item.get("actual")}' for name, item in probe.get('packages', {}).items())
         add('runtime.packages', not package_problems,

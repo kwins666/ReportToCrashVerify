@@ -30,9 +30,12 @@ Task 7 API for Tasks 8-9
     ``ValueError``; duplicate keys are checked on the composed nodes before
     construction (equivalent constructed keys are also refused).  Documents
     over 1 MiB and excessively deep YAML fail with ``ValueError`` rather than
-    a raw parser recursion error.  The document has exactly three required keys:
-    ``version`` (exactly 1), ``budgets`` and ``retries``; each section has
-    exactly the keys listed in the bundled ``config/defaults.yaml``.
+    a raw parser recursion error.  The document has exactly three required
+    keys: ``version`` (exactly 1), ``budgets`` and ``retries``; each section
+    has exactly the keys listed in the bundled ``config/defaults.yaml``.  The
+    v0.2 CLI snapshots may add the optional preference ``mode``
+    (``AUTO``/``INTERACTIVE``), which is normalized and returned and never
+    grants execution on its own.
     Missing/unknown keys, bools, wrong types, non-finite or negative numbers
     and contradictory bounds raise ``ValueError``; arbitrary YAML object tags
     are never constructed.  Bounds: ``min_duration <= max_duration <=
@@ -274,20 +277,39 @@ def _validate_retries(value):
 
 
 def validate_config(value):
-    """Validate and return an independent plain-dict copy of a config."""
+    """Validate and return an independent plain-dict copy of a config.
+
+    The required fields remain ``version``, ``budgets`` and ``retries``.  The
+    v0.2 CLI additionally persists an optional preference ``mode`` (``AUTO``
+    or ``INTERACTIVE``) in its per-run config snapshot; when present it is
+    normalized and returned, so ``load_config(run_dir/config.yaml)`` works for
+    both v0.1 policy files and v0.2 snapshots.  ``mode`` is a preference only
+    and cannot authorize execution (``execution_gate`` still decides).
+    """
     if not isinstance(value, Mapping):
         raise ValueError('config must be a mapping')
-    if set(value) != _CONFIG_KEYS:
-        raise ValueError('config must contain exactly version, budgets, retries')
+    keys = set(value)
+    if not _CONFIG_KEYS <= keys or keys - (_CONFIG_KEYS | {'mode'}):
+        raise ValueError(
+            'config must contain version, budgets, retries and optional mode')
     version = value['version']
     if isinstance(version, bool) or not isinstance(version, int) \
             or version != CONFIG_VERSION:
         raise ValueError('unsupported config version')
-    return {
+    validated = {
         'version': CONFIG_VERSION,
         'budgets': _validate_budgets(value['budgets']),
         'retries': _validate_retries(value['retries']),
     }
+    if 'mode' in keys:
+        mode = value['mode']
+        if not isinstance(mode, str):
+            raise ValueError('mode must be a string')
+        normalized = mode.strip().upper()
+        if normalized not in MODES:
+            raise ValueError('unsupported mode')
+        validated['mode'] = normalized
+    return validated
 
 
 def _reject_duplicate_yaml_keys(root):
@@ -354,6 +376,30 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
         return mapping
 
 
+def load_yaml_document(path, *, max_bytes=_MAX_CONFIG_BYTES):
+    """Read one UTF-8 YAML document through the safe, duplicate-key loader.
+
+    This is the shared YAML boundary for every configuration file (the v0.1
+    policy defaults and the v0.2 CLI preferences).  It only constructs plain
+    safe-loader data: arbitrary object tags, mapping merge keys (``<<``) and
+    duplicate mapping keys at any nesting level raise ``ValueError``.
+    Documents larger than ``max_bytes`` and excessively deep YAML also fail
+    with ``ValueError`` instead of leaking parser recursion errors.  A
+    missing file raises ``FileNotFoundError``; callers decide whether that
+    means "no config layer" or an error.
+    """
+    target = Path(path)
+    text = target.read_text(encoding='utf-8')
+    if len(text.encode('utf-8')) > max_bytes:
+        raise ValueError(f'YAML config exceeds {max_bytes} bytes')
+    try:
+        return yaml.load(text, Loader=_UniqueKeySafeLoader)
+    except ValueError:
+        raise
+    except (yaml.YAMLError, RecursionError, OverflowError) as exc:
+        raise ValueError(f'invalid YAML config: {exc}') from None
+
+
 def load_config(path=None):
     """Load a YAML policy with a safe loader and validate every field.
 
@@ -368,16 +414,7 @@ def load_config(path=None):
     ``ValueError`` instead of leaking parser recursion errors.
     """
     target = DEFAULT_CONFIG_PATH if path is None else Path(path)
-    text = target.read_text(encoding='utf-8')
-    if len(text.encode('utf-8')) > _MAX_CONFIG_BYTES:
-        raise ValueError(
-            f'YAML config exceeds {_MAX_CONFIG_BYTES} bytes')
-    try:
-        value = yaml.load(text, Loader=_UniqueKeySafeLoader)
-    except ValueError:
-        raise
-    except (yaml.YAMLError, RecursionError, OverflowError) as exc:
-        raise ValueError(f'invalid YAML config: {exc}') from None
+    value = load_yaml_document(target)
     return validate_config(value)
 
 

@@ -24,6 +24,11 @@ input, report/source text, paths, exception text and usage output are never
 echoed.  The argument parser is configured by this module and never writes
 text or calls ``sys.exit`` itself.  Task 2 and later tasks attach their
 subparsers with ``set_defaults(handler=...)`` in :func:`build_parser`.
+
+Task 2 registers ``init`` (create a project-scoped run and advance its latest
+pointer) and ``status`` (read-only run information/progress).  Their storage,
+configuration and path rules live in ``run_store``; later tasks add their own
+subparsers and handlers in the same place.
 """
 
 from __future__ import annotations
@@ -165,6 +170,25 @@ def add_common_arguments(parser: argparse.ArgumentParser, *,
     return parser
 
 
+def _init_handler(args):
+    # Imported lazily: run_store imports CommandError from this module.
+    from run_store import initialize_run
+
+    if args.run is not None:
+        raise CommandError('BAD_ARGUMENTS', 'init does not accept --run')
+    data = initialize_run(
+        project=args.project, output=args.output, mode=args.mode)
+    return response(data, run_id=data['run_id'])
+
+
+def _status_handler(args):
+    from run_store import status_run
+
+    data = status_run(
+        project=args.project, output=args.output, run_id=args.run)
+    return response(data, run_id=data['run_id'])
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -174,7 +198,21 @@ def build_parser() -> RtcArgumentParser:
     add_common_arguments(parser, defaults=True)
     commands = parser.add_subparsers(dest='command', metavar='COMMAND')
     commands.required = True
-    # Task 2+: commands.add_parser('init') ... .set_defaults(handler=handler)
+
+    init_parser = commands.add_parser(
+        'init', help='initialize a new run for the project')
+    add_common_arguments(init_parser)
+    init_parser.add_argument(
+        '--mode', metavar='MODE', type=str.upper,
+        choices=('AUTO', 'INTERACTIVE'), default=None,
+        help='explicit review mode preference')
+    init_parser.set_defaults(handler=_init_handler)
+
+    status_parser = commands.add_parser(
+        'status', help='show run information and progress without changing state')
+    add_common_arguments(status_parser)
+    status_parser.set_defaults(handler=_status_handler)
+    # Task 3+: commands.add_parser('import') ... .set_defaults(handler=...)
     return parser
 
 

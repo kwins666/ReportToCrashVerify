@@ -34,13 +34,13 @@ def reply_from(process, code=0):
     return reply
 
 
-def call(root, *args, stdin=None, code=0):
-    return reply_from(invoke(root, *args, stdin=stdin), code=code)
+def call(root, *args, stdin=None, code=0, env=None):
+    return reply_from(invoke(root, *args, stdin=stdin, env=env), code=code)
 
 
-def call_script(root, script, *args, stdin=None, code=0):
+def call_script(root, script, *args, stdin=None, code=0, env=None):
     return reply_from(
-        invoke(root, *args, stdin=stdin, script=script), code=code)
+        invoke(root, *args, stdin=stdin, script=script, env=env), code=code)
 
 
 def decoded_json_documents(text):

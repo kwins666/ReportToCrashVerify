@@ -699,6 +699,21 @@ def validate_finding_id(finding_id):
     return finding_id
 
 
+def validate_run_id(run_id):
+    """Return a safe single-segment run ID or raise ``ValueError``.
+
+    The accepted form is the one used by :func:`new_state` and
+    :func:`create_run`: one path segment, beginning with an alphanumeric
+    character and at most 128 characters of letters, digits, dots, dashes
+    and underscores.  It can never contain a path separator or traverse to
+    a parent directory.
+    """
+    if (not isinstance(run_id, str)
+            or _RUN_ID_RE.fullmatch(run_id) is None):
+        raise ValueError('invalid run id')
+    return run_id
+
+
 def finding_dir(run_dir, finding_id, *, create=False):
     """Return ``<run>/findings/<id>`` after containment and ID validation.
 
@@ -843,30 +858,18 @@ def validate_state(state):
     return None
 
 
-def create_run(root, timestamp=None, *, fingerprint=None):
-    """Create a unique run workspace below ``root`` and checkpoint its state.
+def _allocate_run(workspace_root, base, fingerprint, project_root):
+    """Allocate and checkpoint one run directory under ``workspace_root``.
 
-    ``root`` is the authorized project root.  The run ID is local time in
-    ``%Y%m%d-%H%M%S`` form (or a supplied ``datetime``/matching string); an
-    existing run with the same second is never reused and gets ``-1``, ``-2``
-    and subsequent unique suffixes.  The returned mapping contains the
-    absolute string paths ``root``, ``run_dir`` and ``state_path`` plus the
-    ``run_id`` and the JSON state already saved at ``state.json``.  Standard
-    ``input/``, ``logs/``, ``findings/`` and ``reports/`` directories are
-    created.  A symlinked workspace that escapes ``root`` is rejected.
-    A validated baseline ``fingerprint`` may be supplied for the initial
-    checkpoint; it is copied so later caller mutation cannot alter state.
+    ``base`` is an already validated ``%Y%m%d-%H%M%S`` timestamp and the
+    workspace root is an existing, caller-authorized directory.  The unique
+    run ID comes from an atomic ``mkdir`` race: an existing same-second run
+    is never reused.  A failure while creating the children or saving the
+    initial state removes only the directory created by this call.
     """
     if fingerprint is not None:
         fingerprint = _json_safe_copy(validate_fingerprint(fingerprint))
-    try:
-        root = Path(root).resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f'authorized root is not available: {exc}') from None
-    if not root.is_dir():
-        raise ValueError('authorized root must be a directory')
-    base = _timestamp_base(timestamp)
-    runs = _ensure_directory(root, '.report-to-crash-verify/runs')
+    runs = _ensure_directory(workspace_root, 'runs')
     run_id = run_dir = None
     for suffix in range(0, 100000):
         candidate = base if suffix == 0 else f'{base}-{suffix}'
@@ -891,12 +894,66 @@ def create_run(root, timestamp=None, *, fingerprint=None):
         shutil.rmtree(run_dir, ignore_errors=True)
         raise
     return {
-        'root': str(root),
+        'root': str(project_root),
+        'workspace_root': str(workspace_root),
         'run_id': run_id,
         'run_dir': str(run_dir),
         'state_path': str(state_path),
         'state': state_value,
     }
+
+
+def create_run_in_workspace(workspace_root, timestamp=None, *, fingerprint=None):
+    """Create a unique run below an explicit workspace root.
+
+    Unlike :func:`create_run`, no project-local hidden-directory component is
+    appended: the run lives at ``<workspace_root>/runs/<run-id>/``.  This is
+    the allocation helper used by the v0.2 CLI for both the default
+    ``<project>/.report-to-crash-verify`` workspace and a caller-selected
+    ``--output`` workspace.  The workspace root must already exist as a
+    directory; the caller is responsible for choosing and authorizing it.
+    The ``runs`` directory can never resolve outside that root (symlinked
+    escape raises ``ValueError``).  The returned mapping has the same shape
+    as :func:`create_run`; ``root`` is the explicit workspace root.
+    """
+    if fingerprint is not None:
+        fingerprint = _json_safe_copy(validate_fingerprint(fingerprint))
+    base = _timestamp_base(timestamp)
+    try:
+        workspace_root = Path(workspace_root).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f'workspace root is not available: {exc}') from None
+    if not workspace_root.is_dir():
+        raise ValueError('workspace root must be a directory')
+    return _allocate_run(workspace_root, base, fingerprint, workspace_root)
+
+
+def create_run(root, timestamp=None, *, fingerprint=None):
+    """Create a unique run workspace below ``root`` and checkpoint its state.
+
+    ``root`` is the authorized project root.  The run ID is local time in
+    ``%Y%m%d-%H%M%S`` form (or a supplied ``datetime``/matching string); an
+    existing run with the same second is never reused and gets ``-1``, ``-2``
+    and subsequent unique suffixes.  The returned mapping contains the
+    absolute string paths ``root``, ``workspace_root``, ``run_dir`` and
+    ``state_path`` plus the ``run_id`` and the JSON state already saved at
+    ``state.json``.  Standard ``input/``, ``logs/``, ``findings/`` and
+    ``reports/`` directories are created.  A symlinked workspace that escapes
+    ``root`` is rejected.
+    A validated baseline ``fingerprint`` may be supplied for the initial
+    checkpoint; it is copied so later caller mutation cannot alter state.
+    """
+    if fingerprint is not None:
+        fingerprint = _json_safe_copy(validate_fingerprint(fingerprint))
+    base = _timestamp_base(timestamp)
+    try:
+        root = Path(root).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f'authorized root is not available: {exc}') from None
+    if not root.is_dir():
+        raise ValueError('authorized root must be a directory')
+    workspace_root = _ensure_directory(root, '.report-to-crash-verify')
+    return _allocate_run(workspace_root, base, fingerprint, root)
 
 
 def _finding_record(state, finding_id):

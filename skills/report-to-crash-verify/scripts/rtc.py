@@ -42,6 +42,14 @@ JSON record contract, canonical content-addressed archive layout and
 final-decision routing live in ``cli_review``; its module docstring is the
 reference for Tasks 5 and 7.  A pending review or missing branch is a
 successful (exit 0) business result and never writes a final verdict.
+
+Task 5 registers ``resume``, ``validate`` and ``report``.  CLI readiness for
+deliberately unbound runs, read-only integrity validation, journaled import
+recovery, orphan evidence/verdict adoption and the allowlisted public report
+projection live in ``cli_reports``.  ``validate`` maps an integrity failure to
+``success: false`` with exit 3 while keeping the structured checks/errors in
+``data``.  Optional real-baseline collection/binding lives in
+``cli_fingerprints``; the CLI never fabricates a source/build fingerprint.
 """
 
 from __future__ import annotations
@@ -249,6 +257,38 @@ def _verdict_handler(args):
     return response(data, run_id=data['run_id'])
 
 
+def _resume_handler(args):
+    from cli_reports import resume_run
+
+    data = resume_run(
+        project=args.project, output=args.output, run_id=args.run)
+    errors = []
+    if not data.get('valid', False):
+        errors = [error_item(
+            'STATE_CONFLICT', 'run recovery left unresolved integrity errors')]
+    return response(data, run_id=data.get('run_id'), errors=errors)
+
+
+def _validate_handler(args):
+    from cli_reports import validate_run
+
+    data = validate_run(
+        project=args.project, output=args.output, run_id=args.run)
+    errors = []
+    if not data.get('valid', False):
+        errors = [error_item('STATE_CONFLICT', 'run validation failed')]
+    return response(data, run_id=data.get('run_id'), errors=errors)
+
+
+def _report_handler(args):
+    from cli_reports import report_run
+
+    data = report_run(
+        project=args.project, output=args.output, run_id=args.run,
+        include_description=args.include_description)
+    return response(data, run_id=data.get('run_id'))
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -371,6 +411,47 @@ def build_parser() -> RtcArgumentParser:
         'finding_id', metavar='FINDING_ID',
         help='numeric finding identifier such as FIND-001')
     verdict_parser.set_defaults(handler=_verdict_handler)
+
+    resume_parser = commands.add_parser(
+        'resume',
+        help='explicitly recover an interrupted run and report pending work',
+        description=(
+            'Check version/artifact integrity, convert RUNNING stages to '
+            'INTERRUPTED, repair journaled interrupted imports, adopt '
+            'validated orphan evidence/verdict/report artifacts and sweep '
+            'only safe owned staging directories. It never starts an '
+            'external command and never fabricates a source/build baseline.'))
+    add_common_arguments(resume_parser)
+    resume_parser.set_defaults(handler=_resume_handler)
+
+    validate_parser = commands.add_parser(
+        'validate',
+        help='validate run structure, artifacts, hashes, bindings and reports',
+        description=(
+            'Strictly read-only integrity validation of state, metadata, '
+            'manifest, config, environment, import snapshots, findings, '
+            'archives, verdict bindings, references and report freshness. '
+            'Returns structured checks/errors with stable codes and IDs; '
+            'integrity failures exit 3.'))
+    add_common_arguments(validate_parser)
+    validate_parser.set_defaults(handler=_validate_handler)
+
+    report_parser = commands.add_parser(
+        'report',
+        help='regenerate the offline JSON, Markdown and HTML report views',
+        description=(
+            'Project validated state into allowlisted public rows and write '
+            'reports/summary.{json,md,html} plus reports/manifest.json. '
+            'Findings without a trusted final verdict are truthful incomplete '
+            'rows. Evidence is referenced, not embedded. Titles/paths remain '
+            'the caller redaction responsibility; --include-description '
+            'opts a caller-vetted safe finding description into rows.'))
+    add_common_arguments(report_parser)
+    report_parser.add_argument(
+        '--include-description', dest='include_description',
+        action='store_true',
+        help='include the finding description (caller attests it is safe)')
+    report_parser.set_defaults(handler=_report_handler)
     return parser
 
 

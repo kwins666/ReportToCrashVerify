@@ -616,6 +616,119 @@ need are:
   other state shape is `STATE_CONFLICT`. Review archives have no state
   commit and are simply idempotent.
 
+### Offline CLI recovery, validation and report export (v0.2 Task 5)
+
+Task 5 registers `resume`, `validate` and `report`.  The full API and error
+codes are documented in the module docstring of `cli_reports.py` and the
+projected column names in `cli_reports.PUBLIC_ROW_FIELDS`.
+
+```bash
+rtc resume [--run ID]     # explicit recovery; deterministic and idempotent
+rtc validate [--run ID]   # strictly read-only integrity report (exit 3 on failure)
+rtc report [--run ID] [--include-description]
+```
+
+`status` remains read-only.  `resume` is the only recovery command: it runs
+under the workspace lock, converts `RUNNING` stages to `INTERRUPTED` through
+`state.recover`, repairs a journaled interrupted import, adopts validated
+orphan evidence/verdict artifacts on pristine stages, sweeps only safe/owned
+`.import-*` / `.evidence-*` staging directories and then reports:
+
+- `recovered`: the stages changed `RUNNING` → `INTERRUPTED` (`finding_id`,
+  `stage`, `from`, `to`);
+- `repairs`: stable records such as `import_adopt`, `import_rollback`,
+  `import_finalize`, `evidence_adopt`, `judge_adopt`,
+  `import_staging_cleanup`, `evidence_staging_cleanup`;
+- `pending`: actual outstanding work (`finding_id`, `stage`, `status`;
+  `needs_rerun` when a COMPLETED/limitation stage failed validation and
+  `needs_recovery` for a still-RUNNING stage seen directly);
+- `ready`: PENDING/INTERRUPTED stages whose upstream is satisfied under
+  **CLI readiness**: static/dynamic are ready immediately; judge is ready only
+  when both branches are terminal and valid; report is ready only when a
+  trusted current judge verdict exists.
+
+A second `resume` is a no-op with an identical `pending` list.  State is only
+changed for genuine interruptions/stale invalidation (RUNNING recovery,
+journaled import repair, orphan adoption); it never fabricates a baseline
+fingerprint.
+
+`validate` returns `{run_id, valid, checks, errors, counts, readiness}` and
+writes nothing (no caches in the run).  It checks the state schema/version and
+run identity, metadata/manifest/config/environment agreement, import record
+and immutable input/mapping/diagnostics/finding bytes and counts, findings
+against import+state, every evidence archive's canonical record/manifest/blob
+digests, state pins (record id, kind, version, record/manifest sha256,
+baseline/content fingerprint), references' containment and regular non-empty
+files, verdict schema plus `verdict_sha256`, evidence record ids, review ids
+and version bindings (and recomputes the final document from validated
+archived inputs), and report artifact digests plus freshness against a fresh
+projection.  Each error is a mapping with a stable `code` and `message` plus
+`check`, `finding_id`, `stage`, `record_id` and run-relative `path` where
+applicable.  Integrity failure returns `success: false` and exit code 3 (the
+envelope error is the registered `STATE_CONFLICT`; the structured details are
+in `data.errors`).  Report freshness errors are reported like any other
+integrity error, but `report` is allowed to regenerate report-only failures.
+
+`validate`/`list`/`show` also verify the selected finding bytes against the
+import record digest; tampered finding JSON is rejected instead of displayed.
+
+Report rows are a deliberate allowlist, not the full finding/evidence object:
+`PUBLIC_ROW_FIELDS` lists `id`, `title`, `type`, `cwe`, `severity`, `rule_id`,
+`version`, `readiness`, `duplicate_of`, allowlisted `locations` fields,
+`source`, `source_ref`, static/dynamic stages, the reported `title` and (only
+with `--include-description`) an explicitly caller-vetted `description`, and
+the trusted verdict projection.  Raw report text, `original_text`, logs,
+evidence prose (supporting/counter/unknown reasons, review gaps) and imported
+snapshots are never embedded.  Evidence is referenced by archive refs and
+record ids only (`evidence_refs`, `evidence_record_ids`, `review_record_ids`,
+`verdict_ref`, `verdict_sha256`).  `verdict → final_verdict` and
+`basis → confirmation_type` exactly; `basis` is never a fallback for counts.
+A finding with no trusted final verdict gets a truthful incomplete row (the
+`final_verdict`/`confirmation_type` columns are absent), so a partial report
+can show `incomplete > 0` but never a false `CONFIRMED`.  `report --run`
+always renders the complete row list; there is no row-subset filter.
+
+Report generation is validate-first: any non-report integrity error refuses
+the export.  It writes `reports/summary.json`, `.md`, `.html` and then
+`reports/manifest.json` atomically, and only then checkpoints each trusted
+finding's `report` stage and saves state once.  The state evidence pins the
+manifest sha256, artifact list, rows sha256, per-finding verdict sha256 map,
+completeness and an unbound content fingerprint (or the bound baseline
+fingerprint).  Failure restores previous report bytes and state.  Report
+targets refuse any symlink component and must resolve inside the run.  A
+render-only repeat (`state.rerun(..., "report")` then `report`) never changes
+static/dynamic/judge evidence versions, the verdict bytes, imports or finding
+bytes; the manifest records `include_description` so validation recomputes the
+same projection.  `report.changed` is false for an identical repeat.
+
+**Redaction remains the caller's responsibility.**  The renderer's raw-log key
+placeholder is a narrow structural guard, not a sanitizer.  Default rows omit
+free-text descriptions and evidence prose; `title`, source paths, locations
+and references still come from report/review input and must be safe to
+publish before invoking the CLI.  `--include-description` is an explicit
+caller attestation that the description is safe; it does not sanitize it.
+
+#### Optional real-baseline fingerprints
+
+`cli_fingerprints` adds an *optional* baseline binder for git checkouts:
+`collect(context)` returns a complete `state.fingerprint` mapping or `None`;
+`bind(...)` writes it only into a pristine unbound run; `refresh(...)`
+re-collects, and when the baseline is known to differ calls
+`state.invalidate` (archiving old evidence in history and retracting the stale
+verdict body) and saves state.  The working-tree digest includes tracked
+changes and relevant untracked source files but excludes
+`.report-to-crash-verify/` and an explicit workspace root inside the
+checkout.  Without git, an unborn HEAD, an invalid import/environment record
+or any other unknown input, `collect` returns `None` and the run stays
+conservatively unbound.  The offline CLI never invents a revision or build
+configuration; the build-config digest is a canonical record for the CLI's
+explicitly empty build configuration.  An unbound run's generic
+`state.stage_is_current` / `branch_resolved` / `stage_is_reusable` stay false
+even for valid archives; `cli_reports.cli_readiness(state_doc, run_dir)`
+performs the verified CLI-specific readiness instead, and `validate` reports
+`fingerprint_mode` as `unbound`.
+
+
 ## 9. Limits and non-goals
 
 - No live runner, build driver, fuzzer, sandbox controller, Agent launcher,

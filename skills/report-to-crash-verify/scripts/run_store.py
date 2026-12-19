@@ -794,9 +794,18 @@ def _read_run_state(run_dir):
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         _conflict('run state is missing or invalid')
     try:
-        return state.load_state(path)
+        value = state.load_state(path)
     except (ValueError, TypeError, KeyError):
         _conflict('run state is missing or invalid')
+    # ``validate_state`` checks JSON-safety of the fingerprint mapping but only
+    # a full fingerprint validation decides whether its fields and digest are
+    # trustworthy.  A malformed baseline is never silently ignored.
+    if value.get('fingerprint') is not None:
+        try:
+            state.validate_fingerprint(value['fingerprint'])
+        except (ValueError, TypeError, KeyError):
+            _conflict('run state fingerprint is invalid')
+    return value
 
 
 def _build_context(paths, run_id, run_dir, metadata, state_doc, pointer):

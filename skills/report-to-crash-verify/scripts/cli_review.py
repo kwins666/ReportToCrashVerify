@@ -2093,12 +2093,80 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
             result)
 
 
+def adopt_orphan_archives(run_dir, state_doc):
+    """Adopt finally-valid unreferenced evidence archives on pristine stages.
+
+    A process death between the archive rename and ``state.save`` leaves a
+    fully validated archive that state never recorded.  Task 4's retry adopts
+    it when the target stage is pristine; ``rtc resume`` uses the same rule
+    here.  Only an archive whose record id/kind/version matches the finding
+    and whose target stage is still the untouched PENDING shape is adopted.
+    Superseded/review archives are untouched, and nothing is deleted.  State
+    is mutated in memory only; the caller saves it once.
+    """
+    import cli_intake
+
+    repairs = []
+    for record_id in _iter_archive_ids(run_dir):
+        archive = _inspect_archive(run_dir, record_id)
+        if not archive.get('valid'):
+            continue
+        record = archive.get('record')
+        kind = archive.get('kind')
+        finding_id = record.get('finding_id')
+        if finding_id not in state_doc.get('findings', {}):
+            continue
+        try:
+            finding = cli_intake.load_finding(run_dir, finding_id)
+        except Exception:
+            continue
+        if record.get('version') != finding.get('version'):
+            continue
+        if kind in ('static', 'dynamic'):
+            stage = kind
+        elif kind == 'limitation':
+            limitation = record.get('limitation')
+            if not isinstance(limitation, Mapping):
+                continue
+            stage = limitation.get('branch')
+            if stage not in ('static', 'dynamic'):
+                continue
+            if limitation.get('status') not in state.LIMITATION_STATUSES:
+                continue
+        else:
+            # Independent reviews have no state commit and are dealt with by
+            # verdict resolution; they are never "adopted".
+            continue
+        if not _can_adopt_existing_archive(
+                state_doc, finding_id, stage, record_id):
+            continue
+        try:
+            _update_branch_state(
+                state_doc, finding_id, record, kind,
+                archive['record_sha256'], archive['manifest_sha256'])
+            state.validate_state(state_doc)
+        except (ValueError, TypeError, KeyError):
+            continue
+        stage_record = _state_stage(state_doc, finding_id, stage)
+        repairs.append({
+            'kind': 'evidence_adopt',
+            'finding_id': finding_id,
+            'stage': stage,
+            'record_id': record_id,
+            'record_kind': kind,
+            'status': stage_record['status'],
+            'evidence_version': stage_record['evidence_version'],
+        })
+    return repairs
+
+
 __all__ = [
     'ARCHIVE_VERSION',
     'MAX_RECORD_BYTES',
     'MAX_ARTIFACT_BYTES',
     'archive_evidence',
     'resolve_verdict',
+    'adopt_orphan_archives',
     'load_archived_record',
     'list_archived_records',
 ]

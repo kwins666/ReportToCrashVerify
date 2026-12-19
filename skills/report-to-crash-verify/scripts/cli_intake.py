@@ -138,6 +138,12 @@ IMPORT_VERSION = 1
 IMPORT_RECORD_REF = 'import.json'
 IMPORT_RESULT_REF = 'import_result.json'
 MAPPING_REF = 'input/mapping.json'
+IMPORT_TRANSACTION_REF = '.import-transaction.json'
+IMPORT_TRANSACTION_VERSION = 1
+STAGING_OWNER_FILENAME = '.rtc-staging-owner.json'
+STAGING_OWNER_VERSION = 1
+_STAGING_PURPOSE = 'report-to-crash-verify/import-staging'
+_FINDING_ARTIFACT_RE = re.compile(r'findings/FIND-[0-9]+/finding\.json\Z')
 
 _REPORT_REFS = {
     'sarif': 'input/report.sarif.json',
@@ -824,6 +830,446 @@ def _fresh_directories(run_dir):
         _conflict('run contains files that were not created by an import')
 
 
+# ---------------------------------------------------------------------------
+# Import transaction marker, crash recovery and artifact verification
+# ---------------------------------------------------------------------------
+
+def _sha256_hex_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _allowed_artifact_ref(ref):
+    if ref in set(_REPORT_REFS.values()) | {
+            MAPPING_REF, IMPORT_RESULT_REF, IMPORT_RECORD_REF}:
+        return True
+    return _FINDING_ARTIFACT_RE.fullmatch(ref) is not None
+
+
+def _transaction_path(run_dir):
+    return Path(run_dir) / IMPORT_TRANSACTION_REF
+
+
+def _validate_import_transaction(marker, run_dir, run_id):
+    if not isinstance(marker, Mapping) or set(marker) != {
+            'version', 'kind', 'run_id', 'import_digest',
+            'state_before_sha256', 'artifacts', 'created_dirs'}:
+        raise ValueError('the import transaction has the wrong fields')
+    if (type(marker['version']) is not int
+            or marker['version'] != IMPORT_TRANSACTION_VERSION):
+        raise ValueError('unsupported import transaction version')
+    if marker['kind'] != 'import':
+        raise ValueError('unsupported import transaction kind')
+    if marker['run_id'] != run_id:
+        raise ValueError('the import transaction belongs to another run')
+    if (not isinstance(marker['import_digest'], str)
+            or _DIGEST_RE.fullmatch(marker['import_digest']) is None):
+        raise ValueError('the import transaction digest is invalid')
+    if (not isinstance(marker['state_before_sha256'], str)
+            or _SHA256_RE.fullmatch(marker['state_before_sha256']) is None):
+        raise ValueError('the import transaction state digest is invalid')
+    artifacts = marker['artifacts']
+    if not isinstance(artifacts, list) or not artifacts:
+        raise ValueError('the import transaction has no artifacts')
+    seen = set()
+    for entry in artifacts:
+        if not isinstance(entry, Mapping) or set(entry) != {
+                'ref', 'sha256', 'size'}:
+            raise ValueError('the import transaction artifact is invalid')
+        ref = entry['ref']
+        if not isinstance(ref, str) or not _allowed_artifact_ref(ref):
+            raise ValueError('the import transaction artifact is invalid')
+        try:
+            state.relative_parts(ref)
+        except ValueError:
+            raise ValueError(
+                'the import transaction artifact is unsafe') from None
+        if ref in seen:
+            raise ValueError('the import transaction repeats an artifact')
+        seen.add(ref)
+        if (not isinstance(entry['sha256'], str)
+                or _SHA256_RE.fullmatch(entry['sha256']) is None):
+            raise ValueError('the import transaction artifact digest is invalid')
+        if not _is_int(entry['size']):
+            raise ValueError('the import transaction artifact size is invalid')
+    directories = marker['created_dirs']
+    if not isinstance(directories, list):
+        raise ValueError('the import transaction directories are invalid')
+    for reference in directories:
+        if not isinstance(reference, str) or not reference:
+            raise ValueError('the import transaction directory is invalid')
+        try:
+            parts = state.relative_parts(reference)
+            state.workspace_path(run_dir, reference)
+        except (ValueError, OSError):
+            raise ValueError(
+                'the import transaction directory is unsafe') from None
+        if not parts:
+            raise ValueError('the import transaction directory is invalid')
+    return marker
+
+
+def _load_import_transaction(run_dir, run_id):
+    path = _transaction_path(run_dir)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except NotADirectoryError:
+        _conflict('the interrupted import record is unsafe')
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        _conflict('the interrupted import record is unsafe')
+    try:
+        value = state.load(path)
+        return _validate_import_transaction(value, run_dir, run_id)
+    except (ValueError, TypeError, KeyError, OSError, UnicodeError):
+        _conflict('the interrupted import record is invalid')
+
+
+def _try_read_import_file(run_dir, ref):
+    """Read one run-relative regular file, or return ``None``."""
+    try:
+        target = state.workspace_path(run_dir, ref, must_exist=True)
+        info = os.stat(target)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return target.read_bytes()
+    except (OSError, ValueError):
+        return None
+
+
+def _remove_transaction(run_dir):
+    path = _transaction_path(run_dir)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        _conflict('the interrupted import record is unsafe')
+    try:
+        os.unlink(path)
+    except OSError:
+        _conflict('the interrupted import record cannot be removed')
+
+
+def _prune_created_directories(run_dir, directories):
+    """Remove only the empty directories the interrupted import created."""
+    ordered = sorted(
+        directories, key=lambda item: (len(state.relative_parts(item)),
+                                       item), reverse=True)
+    for reference in ordered:
+        try:
+            target = state.workspace_path(run_dir, reference)
+            if target != Path(run_dir).resolve():
+                os.rmdir(target)
+        except (OSError, ValueError):
+            continue
+
+
+def _rollback_import_transaction(run_dir, marker):
+    """Remove only marker-listed files whose bytes still match the marker."""
+    removed = []
+    for entry in marker['artifacts']:
+        target_ref = entry['ref']
+        data = _try_read_import_file(run_dir, target_ref)
+        if data is None:
+            continue
+        if (len(data) != entry['size']
+                or _sha256_hex_bytes(data) != entry['sha256']):
+            _conflict('an interrupted import artifact was changed')
+        try:
+            target = state.workspace_path(run_dir, target_ref, must_exist=True)
+            info = os.lstat(target)
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                _conflict('an interrupted import artifact is unsafe')
+            os.unlink(target)
+            removed.append(target_ref)
+        except (OSError, ValueError):
+            _conflict('an interrupted import artifact cannot be removed')
+    _prune_created_directories(run_dir, marker['created_dirs'])
+    _remove_transaction(run_dir)
+    return removed
+
+
+def _state_matches_import(state_doc, record):
+    return (set(state_doc.get('findings', {}))
+            == {entry['id'] for entry in record['findings']})
+
+
+def recover_import_transaction(run_dir, state_doc):
+    """Repair an interrupted CLI import, mutating ``state_doc`` in memory.
+
+    Returns ``{'status', 'changed', 'removed', 'adopted'}`` where status is
+    ``none``, ``finalize``, ``rollback`` or ``adopt``.  The caller must save
+    ``state_doc`` when ``changed`` is true.  Recovery is conservative: only
+    marker-listed artifact paths whose bytes exactly match the marker are
+    touched, marker-listed directories are removed only when empty, and any
+    unknown/tampered state is left untouched with a state-conflict error.
+    """
+    run_dir = Path(run_dir)
+    marker = _load_import_transaction(run_dir, state_doc.get('run_id'))
+    if marker is None:
+        return {'status': 'none', 'changed': False, 'removed': [],
+                'adopted': []}
+    has_findings = bool(state_doc.get('findings'))
+    record_exists = os.path.lexists(run_dir / IMPORT_RECORD_REF)
+    record = None
+    if record_exists:
+        # Structural record validation only; artifact checks follow.
+        try:
+            candidate = run_store.read_managed_json(run_dir / IMPORT_RECORD_REF)
+            if candidate is not None:
+                _validate_import_record(candidate)
+                record = candidate
+        except (CommandError, ValueError, TypeError):
+            record = None
+
+    if has_findings:
+        if (record is not None and _state_matches_import(state_doc, record)
+                and not check_import_artifacts(run_dir, record)
+                and record['import_digest'] == marker['import_digest']):
+            _remove_transaction(run_dir)
+            return {'status': 'finalize', 'changed': False, 'removed': [],
+                    'adopted': []}
+        _conflict('the interrupted import cannot be repaired safely')
+
+    if record is not None:
+        if record['import_digest'] != marker['import_digest']:
+            _conflict('the interrupted import record does not match its marker')
+        # Confirm every marker-listed byte before trusting the record.
+        for entry in marker['artifacts']:
+            data = _try_read_import_file(run_dir, entry['ref'])
+            if data is None:
+                _conflict('an interrupted import artifact is missing')
+            if (len(data) != entry['size']
+                    or _sha256_hex_bytes(data) != entry['sha256']):
+                _conflict('an interrupted import artifact was changed')
+        if check_import_artifacts(run_dir, record):
+            _conflict('the interrupted import record is inconsistent')
+        for entry in record['findings']:
+            try:
+                state.add_finding(state_doc, entry['id'])
+            except ValueError:
+                _conflict('the interrupted import finding already exists')
+        try:
+            state.validate_state(state_doc)
+        except (ValueError, TypeError, KeyError):
+            _conflict('the interrupted import state is invalid')
+        _remove_transaction(run_dir)
+        return {'status': 'adopt', 'changed': True, 'removed': [],
+                'adopted': [entry['id'] for entry in record['findings']]}
+
+    # No import record yet: a crash mid-install leaves only artifacts that
+    # the marker says this import wrote.  Roll those back to a pristine run.
+    removed = _rollback_import_transaction(run_dir, marker)
+    return {'status': 'rollback', 'changed': False, 'removed': removed,
+            'adopted': []}
+
+
+def _staging_owner_valid(path):
+    owner = path / STAGING_OWNER_FILENAME
+    try:
+        info = os.lstat(owner)
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        value = state.load(owner)
+    except (ValueError, OSError):
+        return False
+    return (isinstance(value, Mapping)
+            and value == {'version': STAGING_OWNER_VERSION,
+                          'purpose': _STAGING_PURPOSE})
+
+
+def _staging_layout_safe(path):
+    """Whether a marker-less ``.import-*`` directory contains only our layout."""
+    allowed_files = set(_REPORT_REFS.values()) | {
+        MAPPING_REF, IMPORT_RESULT_REF, IMPORT_RECORD_REF,
+        STAGING_OWNER_FILENAME}
+    allowed_dirs = {'input', 'findings'}
+    try:
+        for current, directories, files in os.walk(path, followlinks=False):
+            current_path = Path(current)
+            for name in directories:
+                candidate = current_path / name
+                info = os.lstat(candidate)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    return False
+                relative = candidate.relative_to(path).as_posix()
+                if (relative not in allowed_dirs
+                        and re.fullmatch(r'findings/FIND-[0-9]+', relative)
+                        is None):
+                    return False
+            for name in files:
+                candidate = current_path / name
+                info = os.lstat(candidate)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    return False
+                relative = candidate.relative_to(path).as_posix()
+                if relative in allowed_files:
+                    continue
+                if _FINDING_ARTIFACT_RE.fullmatch(relative):
+                    continue
+                if name.startswith('.') and name.endswith('.tmp'):
+                    continue
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def cleanup_import_staging(run_dir):
+    """Remove only safe/owned abandoned ``.import-*`` staging directories.
+
+    A directory is owned when it carries our exact staging-owner record, or
+    when every entry inside follows the import staging layout and is a real
+    file/directory (never a symlink).  Unknown directories with other names or
+    foreign contents are left untouched.  Returns removed directory names.
+    """
+    removed = []
+    try:
+        entries = list(os.scandir(run_dir))
+    except OSError:
+        return removed
+    for entry in entries:
+        if not entry.name.startswith('.import-'):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            owned = (_staging_owner_valid(Path(entry.path))
+                     or _staging_layout_safe(Path(entry.path)))
+            if not owned:
+                continue
+            shutil.rmtree(entry.path, ignore_errors=True)
+            removed.append(entry.name)
+        except OSError:
+            continue
+    return removed
+
+
+def _write_staging_owner(staging):
+    owner = {'version': STAGING_OWNER_VERSION, 'purpose': _STAGING_PURPOSE}
+    try:
+        _write_new_bytes(
+            Path(staging) / STAGING_OWNER_FILENAME, state._serialize(owner))
+    except OSError:
+        pass
+
+
+def check_import_artifacts(run_dir, record):
+    """Verify import snapshots, diagnostics, findings and counts against a record.
+
+    Returns a list of ``{'code', 'path'}`` issue mappings (empty when every
+    snapshot/diagnostic/finding/count agrees).  Read-only; the record must
+    already have passed the structural ``_validate_import_record`` check.
+    """
+    run_dir = Path(run_dir)
+    issues = []
+
+    def add(code, path):
+        issues.append({'code': code, 'path': path})
+
+    input_ref = record['input']['ref']
+    raw = _try_read_import_file(run_dir, input_ref)
+    if raw is None or len(raw) != record['input']['size'] \
+            or _sha256_hex_bytes(raw) != record['input']['sha256']:
+        add('IMPORT_INPUT_MISMATCH', input_ref)
+
+    if record['mapping'] is not None:
+        mapping_ref = record['mapping']['ref']
+        mapping_bytes = _try_read_import_file(run_dir, mapping_ref)
+        if (mapping_bytes is None
+                or len(mapping_bytes) != record['mapping']['size']
+                or _sha256_hex_bytes(mapping_bytes)
+                != record['mapping']['sha256']):
+            add('IMPORT_MAPPING_MISMATCH', mapping_ref)
+
+    diagnostics_ref = record['unresolved']['ref']
+    diagnostics = None
+    raw = _try_read_import_file(run_dir, diagnostics_ref)
+    if raw is None or _sha256_hex_bytes(raw) != record['unresolved']['sha256']:
+        add('IMPORT_DIAGNOSTICS_MISMATCH', diagnostics_ref)
+    else:
+        try:
+            diagnostics = json.loads(
+                raw.decode('utf-8'), parse_constant=_reject_json_constant)
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            diagnostics = None
+            add('IMPORT_DIAGNOSTICS_MISMATCH', diagnostics_ref)
+        if diagnostics is not None:
+            if (not isinstance(diagnostics, Mapping)
+                    or set(diagnostics) != {'version', 'format',
+                                            'import_digest', 'counts',
+                                            'unresolved'}
+                    or diagnostics.get('version') != IMPORT_VERSION
+                    or type(diagnostics.get('version')) is not int
+                    or diagnostics.get('format') != record['format']
+                    or diagnostics.get('import_digest')
+                    != record['import_digest']
+                    or diagnostics.get('counts') != record['counts']
+                    or not isinstance(diagnostics.get('unresolved'), list)
+                    or len(diagnostics['unresolved'])
+                    != record['counts']['unresolved']):
+                add('IMPORT_DIAGNOSTICS_MISMATCH', diagnostics_ref)
+                diagnostics = None
+
+    parsed = []
+    for entry in record['findings']:
+        finding_ref = entry['ref']
+        raw = _try_read_import_file(run_dir, finding_ref)
+        if raw is None or _sha256_hex_bytes(raw) != entry['sha256']:
+            add('IMPORT_FINDING_MISMATCH', finding_ref)
+            continue
+        try:
+            value = json.loads(
+                raw.decode('utf-8'), parse_constant=_reject_json_constant)
+        except (ValueError, TypeError, UnicodeError, RecursionError):
+            add('IMPORT_FINDING_MISMATCH', finding_ref)
+            continue
+        try:
+            canonical = _serialize_document(value)
+        except CommandError:
+            canonical = None
+        if canonical != raw:
+            add('IMPORT_FINDING_MISMATCH', finding_ref)
+            continue
+        try:
+            intake.validate_document('finding', value)
+        except (ValidationError, ValueError, TypeError, KeyError):
+            add('IMPORT_FINDING_INVALID', finding_ref)
+            continue
+        if not isinstance(value, Mapping) or value.get('id') != entry['id']:
+            add('IMPORT_FINDING_INVALID', finding_ref)
+            continue
+        parsed.append(value)
+
+    if len(parsed) != record['counts']['findings']:
+        add('IMPORT_COUNTS_MISMATCH', IMPORT_RECORD_REF)
+    else:
+        by_readiness = {label: 0 for label in _READINESS_ORDER}
+        duplicates = 0
+        valid_readiness = True
+        for value in parsed:
+            label = value.get('readiness')
+            if label not in by_readiness:
+                valid_readiness = False
+                break
+            by_readiness[label] += 1
+            if value.get('duplicate_of') is not None:
+                duplicates += 1
+        if (not valid_readiness
+                or by_readiness != record['counts']['by_readiness']
+                or duplicates != record['counts']['duplicates']):
+            add('IMPORT_COUNTS_MISMATCH', IMPORT_RECORD_REF)
+
+    if diagnostics is not None and len(diagnostics['unresolved']) \
+            != record['counts']['unresolved']:
+        add('IMPORT_COUNTS_MISMATCH', IMPORT_RECORD_REF)
+    return issues
+
+
 def _verify_reimport(context, record, report_format, input_bytes,
                      mapping_bytes, result, counts, digest,
                      diagnostics_document, diagnostics_bytes):
@@ -868,6 +1314,44 @@ def _verify_reimport(context, record, report_format, input_bytes,
         _conflict('the run state does not match the import record')
 
 
+def _artifact_payload(ref, kind, value):
+    if kind == 'bytes':
+        return value
+    return _serialize_document(value)
+
+
+def _marker_for_import(run_dir, state_doc, digest, old_state_bytes,
+                       artifacts, marker_path):
+    entries = []
+    for ref, kind, value in artifacts:
+        data = _artifact_payload(ref, kind, value)
+        entries.append({
+            'ref': ref,
+            'sha256': _sha256_hex_bytes(data),
+            'size': len(data),
+        })
+    created = []
+    seen = set()
+    for ref, _kind, _value in artifacts:
+        probe = Path(run_dir)
+        for part in ref.split('/')[:-1]:
+            probe = probe / part
+            if not os.path.lexists(probe):
+                relative = probe.relative_to(run_dir).as_posix()
+                if relative not in seen:
+                    seen.add(relative)
+                    created.append(relative)
+    return {
+        'version': IMPORT_TRANSACTION_VERSION,
+        'kind': 'import',
+        'run_id': state_doc.get('run_id'),
+        'import_digest': digest,
+        'state_before_sha256': _sha256_hex_bytes(old_state_bytes),
+        'artifacts': entries,
+        'created_dirs': created,
+    }
+
+
 def _commit_import(context, report_format, input_bytes, mapping_bytes, source,
                    result, counts, digest, diagnostics_document,
                    diagnostics_bytes, record):
@@ -881,11 +1365,15 @@ def _commit_import(context, report_format, input_bytes, mapping_bytes, source,
         old_state_bytes = state_path.read_bytes()
     except FileNotFoundError:
         _conflict('run state is missing or invalid')
-
+    if os.path.lexists(_transaction_path(run_dir)):
+        _conflict('an interrupted import needs recovery before retrying')
+    old_state = copy.deepcopy(state_doc)
     for finding in result.findings:
         try:
             state.add_finding(state_doc, finding['id'])
         except ValueError:
+            state_doc.clear()
+            state_doc.update(old_state)
             _conflict('run already contains the imported finding')
     state.validate_state(state_doc)
 
@@ -900,25 +1388,48 @@ def _commit_import(context, report_format, input_bytes, mapping_bytes, source,
             f"findings/{finding['id']}/finding.json", 'json', finding))
     artifacts.append((IMPORT_RECORD_REF, 'json', record))
 
+    marker = _marker_for_import(
+        run_dir, state_doc, digest, old_state_bytes, artifacts,
+        _transaction_path(run_dir))
+    marker_written = False
     staging = None
     installed = []
     created_dirs = []
     try:
         staging = Path(tempfile.mkdtemp(
             prefix='.import-', dir=str(run_dir)))
+        _write_staging_owner(staging)
         _stage_artifacts(staging, artifacts)
+        # The marker is the ownership journal: it lists exactly the artifact
+        # paths and bytes this import may have installed.  It lives outside
+        # input/ and findings/ and is installed atomically before any rename.
+        state.save(_transaction_path(run_dir), marker)
+        marker_written = True
         _install_artifacts(
             staging, run_dir, artifacts, installed, created_dirs)
         state.save(state_path, state_doc)
     except BaseException:
         _rollback_import(
             state_path, old_state_bytes, installed, created_dirs)
+        state_doc.clear()
+        state_doc.update(old_state)
+        if marker_written:
+            try:
+                os.unlink(_transaction_path(run_dir))
+            except OSError:
+                pass
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
         raise
     else:
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
+        # State is committed.  A failed marker removal is harmless: the next
+        # resume/import retry validates state+record and finalizes the marker.
+        try:
+            os.unlink(_transaction_path(run_dir))
+        except OSError:
+            pass
     return _import_data(context['run_id'], record)
 
 
@@ -984,6 +1495,32 @@ def import_report(project=None, output=None, run_id=None, *, report_format,
         context = run_store.locate_run(
             project=project, output=output, run_id=run_id, cwd=cwd,
             environ=environ)
+        # A retry after an interrupted import repairs the journaled
+        # transaction before deciding whether an identical import exists.
+        cleanup_import_staging(context['run_dir'])
+        marker_path = _transaction_path(context['run_dir'])
+        marker_before = None
+        if os.path.lexists(marker_path):
+            try:
+                marker_before = marker_path.read_bytes()
+            except OSError:
+                marker_before = None
+            recovery = recover_import_transaction(
+                context['run_dir'], context['state'])
+            if recovery['changed']:
+                try:
+                    state.save(context['state_path'], context['state'])
+                except BaseException:
+                    # Adoption removes the journal before the caller saves
+                    # state.  If that save fails, put the journal back so a
+                    # retry can adopt the same complete record again.
+                    if marker_before is not None and not os.path.lexists(
+                            marker_path):
+                        try:
+                            marker_path.write_bytes(marker_before)
+                        except OSError:
+                            pass
+                    raise
         existing = load_import_record(context['run_dir'])
         if existing is not None:
             _verify_reimport(
@@ -1012,8 +1549,15 @@ def _ordered_finding_ids(findings):
     return sorted(findings, key=sort_key)
 
 
-def load_finding(run_dir, finding_id):
-    """Read and schema-validate ``findings/<id>/finding.json`` (read-only)."""
+def load_finding(run_dir, finding_id, *, verify_digest=False):
+    """Read and schema-validate ``findings/<id>/finding.json`` (read-only).
+
+    With ``verify_digest=True`` the selected finding bytes must also match the
+    digest pinned by the run's import record.  The read-only ``list`` and
+    ``show`` commands use this strict binding; Task 4's review commands keep
+    their own archive/state binding and may accept a deliberately re-versioned
+    finding fixture without the old import digest.
+    """
     try:
         state.validate_finding_id(finding_id)
     except ValueError:
@@ -1031,6 +1575,21 @@ def load_finding(run_dir, finding_id):
         _conflict('stored finding is invalid')
     if not isinstance(value, dict) or value.get('id') != finding_id:
         _conflict('stored finding is invalid')
+    if verify_digest:
+        record = load_import_record(run_dir)
+        entry = None
+        if record is not None:
+            entry = next((item for item in record['findings']
+                          if item['id'] == finding_id), None)
+        if entry is None:
+            _conflict('the stored finding is not bound to an import record')
+        try:
+            raw = (directory / 'finding.json').read_bytes()
+        except OSError:
+            _conflict('stored finding is unavailable')
+        if (_sha256_hex(raw) != entry['sha256']
+                or raw != _serialize_document(value)):
+            _conflict('the stored finding does not match its import record')
     return value
 
 
@@ -1067,7 +1626,8 @@ def list_findings(project=None, output=None, run_id=None, *,
     ids = _ordered_finding_ids(context['state']['findings'])
     items = []
     for finding_id in ids[offset:offset + limit]:
-        items.append(_finding_summary(load_finding(run_dir, finding_id)))
+        items.append(_finding_summary(
+            load_finding(run_dir, finding_id, verify_digest=True)))
     return {
         'run_id': context['run_id'],
         'items': items,
@@ -1113,7 +1673,8 @@ def show_finding(finding_id, project=None, output=None, run_id=None, *,
     finding_state = context['state']['findings'].get(finding_id)
     if finding_state is None:
         _missing('the requested finding was not found')
-    finding = load_finding(context['run_dir'], finding_id)
+    finding = load_finding(
+        context['run_dir'], finding_id, verify_digest=True)
     record = load_import_record(context['run_dir'])
     stages = {
         stage: {

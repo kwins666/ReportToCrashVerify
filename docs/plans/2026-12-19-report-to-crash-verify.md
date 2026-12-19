@@ -215,6 +215,8 @@ def save(path, value):
 
 仅受信任单写入者使用自建目录。按设计第 6–7 节补测试：同秒运行不碰撞、越界路径和符号链接拒绝、替换失败旧文件可读、中断后 RUNNING 转 INTERRUPTED、只重新渲染不重复测试、源码版本不明不复用。缓存失效沿依赖传播，不跨版本拼接。
 
+复审修复契约（TDD 先加失败测试）：COMPLETED 必须带显式非空 `refs`；`stage_is_reusable(state, run_dir, finding_id, stage, *, validator=None)` 是产物复用门，要求 `stage_is_current`、非空 refs 且每个 ref 经 `workspace_path(run_dir, ref, must_exist=True)` 落在 run_dir 内并为存在的常规非空文件（拒绝越界符号链接），可选 `validator(path, stage, evidence)` 返回真且不抛异常才复用；终态限制永不复用。`stage_is_current` 只是结构/指纹门：judge 需 static/dynamic 均 `branch_resolved`（当前 COMPLETED，或带非空 error/limitation 且阶段指纹匹配当前基线的 FAILED/SKIPPED/BLOCKED），report 需当前 COMPLETED judge；PENDING/RUNNING/INTERRUPTED 与无原因终态未解决。`ready_actions(state, finding_id=None)` 只返回上游就绪的 PENDING/INTERRUPTED 动作（judge/report 不得提前，`next_actions` 保留为未剪枝清单）。`create_run` 在子目录或 state.json 保存失败时只清理刚创建的 run_dir（忽略清理异常）并重抛，下一次复用同一 ID/后缀且不触碰其他 run。`invalidate` 在 state 已处于新基线时重放须保留新基线已完成阶段、只重置仍属旧基线的记录（全为当前则无操作）。mutating helper 的校验/保存失败应回滚内存 state（或明确记录不保证）；直接 COMPLETED 未经过 RUNNING 时也递增 attempt。
+
 `git add "$P/state.py" tests/test_state.py && git diff --cached --check && git commit -m 'feat: checkpoint run state atomically'`
 
 ### Task 6: 接入四种报告及 Schema

@@ -5,6 +5,9 @@ process, reads project source, or writes evidence/report artifacts.  A state
 is always a plain JSON-safe mapping.  Every state-changing helper mutates
 that mapping, accepts an optional ``path`` and writes the complete checkpoint
 atomically when ``path`` is supplied.  Helpers return the same state object.
+If validation or ``save`` fails, a mutating helper restores the supplied
+state mapping to its pre-call contents and re-raises (references to nested
+containers held by the caller are not rewritten in place).
 
 Workspace and path helpers
 --------------------------
@@ -16,6 +19,10 @@ Workspace and path helpers
     unique suffixes ``-1``, ``-2``, ...  It returns a JSON-serializable dict
     with absolute string paths ``root``, ``run_dir``, ``state_path``, plus
     ``run_id`` and the already-saved ``state`` mapping.
+    If creating the child directories or saving ``state.json`` fails, only
+    the directory just created by this call is removed (cleanup errors are
+    ignored) before the error is re-raised; the same run ID/suffix remains
+    available to the next call and other runs are untouched.
 
 ``relative_parts(ref)``, ``workspace_path(root, ref, *, must_exist=False)``
     Use these for source and evidence references.  ``relative_parts`` rejects
@@ -72,7 +79,7 @@ Each stage mapping has exactly these keys::
     {
       "status": "PENDING" | "RUNNING" | "COMPLETED" | "BLOCKED" |
                 "FAILED" | "SKIPPED" | "INTERRUPTED",
-      "attempt": 0,                 # incremented on each transition to RUNNING
+      "attempt": 0,                 # RUNNING and direct COMPLETED each count
       "evidence_version": 0,        # last allocated version, monotonic
       "fingerprint": null,          # stage-scoped digest or null
       "evidence": null,             # or versioned evidence mapping below
@@ -85,10 +92,14 @@ Versioned evidence is ``{"version": <positive int>, "fingerprint":
 Its version must equal the stage's ``evidence_version`` and its fingerprint
 must equal the stage-scoped current fingerprint.  ``refs`` are opaque
 references here; resolve path-like refs through ``evidence_path`` and do not
-guess their base directory.  A COMPLETED stage always has evidence.  Archive
-entries in ``history`` are old evidence mappings, retained forever when a
-rerun/invalidation clears a stage.  ``evidence_version`` never decreases, so
-artifacts of different versions cannot be mistaken for one another.
+guess their base directory.  A COMPLETED stage always has evidence;
+``complete_stage``/``checkpoint`` only create COMPLETED evidence with a
+non-empty ``refs`` list.  ``validate_state`` still structurally accepts
+legacy COMPLETED evidence with empty refs, but ``stage_is_reusable`` never
+reuses it.  Archive entries in ``history`` are old evidence mappings,
+retained forever when a rerun/invalidation clears a stage.
+``evidence_version`` never decreases, so artifacts of different versions
+cannot be mistaken for one another.
 ``validate_state(state)`` checks structure, IDs, statuses, counters, types,
 JSON safety and local evidence/version consistency.  A malformed, stale or
 unknown-version state fingerprint is not structurally fatal; it simply makes
@@ -104,8 +115,10 @@ error=<unset>, path=None)`` applies a transition.  ``PENDING`` is forbidden
 here because resetting must propagate to dependents: use ``rerun``.  Entering
 ``RUNNING`` increments ``attempt``; every upstream transition archives and
 resets its downstream stages, so stale completed dependents never survive.
-``COMPLETED`` requires evidence; supplied evidence without version/fingerprint
-is stamped with the next version and current stage fingerprint.  Explicit
+A direct ``COMPLETED`` transition that did not pass through RUNNING also
+increments ``attempt`` once.  ``COMPLETED`` requires versioned evidence with
+at least one non-empty ref; supplied evidence without version/fingerprint is
+stamped with the next version and current stage fingerprint.  Explicit
 versions/fingerprints must match, or ``ValueError`` is raised.  Prior
 evidence moves to ``history`` rather than being overwritten.  ``error`` and
 all metadata must be JSON-safe.
@@ -113,11 +126,13 @@ all metadata must be JSON-safe.
 ``begin_stage(state, finding_id, stage, *, path=None)`` is the RUNNING
 shortcut.  ``complete_stage(state, finding_id, stage, *, refs=None,
 evidence=None, path=None)`` stamps COMPLETED evidence; pass ``refs`` or put
-them inside ``evidence``, not both.
+them inside ``evidence``, not both, and at least one non-blank ref is
+required.
 
 ``recover(state, *, path=None)`` changes every stale RUNNING stage to
 INTERRUPTED (idempotently) and saves when given a path.  It does not erase
-evidence or reschedule anything.  The explicit rerun helper is
+evidence or reschedule anything; after recovery use ``ready_actions`` to see
+which actions are executable.  The explicit rerun helper is
 ``rerun(state, finding_id, stages, *, path=None)``.  It
 accepts one stage name or an iterable.  Its closure is:
 static -> static, judge, report; dynamic -> dynamic, judge, report;
@@ -131,15 +146,44 @@ are not scheduled or re-run.  ``rerun_stage`` is the one-stage shortcut.
 stages whose status is PENDING or INTERRUPTED.  Completed stages are never
 duplicated.  FAILED/BLOCKED/SKIPPED need an explicit ``rerun`` and are not
 silently rescheduled.  This is a work list, not judge/report readiness: the
-scheduler must require both evidence branches to be resolved before judge
-and a current judge before report.
+scheduling helper is ``ready_actions`` (below), which requires both evidence
+branches to be resolved before judge and a current completed judge before
+report.
 
-``stage_is_current(state, finding_id, stage)`` is the only reuse gate.  It is
-true only for COMPLETED, version-consistent evidence whose stored stage and
-evidence fingerprints equal the stage-scoped digest of the state's current
-valid fingerprint.  Judge also requires current static and dynamic evidence;
-report requires a current judge.  Any missing/stale/unknown-version or
-malformed fingerprint returns ``False`` (never reuse uncertain evidence).
+``stage_is_current(state, finding_id, stage)`` is the structural/fingerprint
+gate, not an artifact reuse gate.  It is true only for COMPLETED,
+version-consistent evidence whose stored stage and evidence fingerprints
+equal the stage-scoped digest of the state's current valid fingerprint.
+Judge additionally requires both static and dynamic branches to be
+``branch_resolved``; report additionally requires a current COMPLETED judge.
+Any missing/stale/unknown-version or malformed fingerprint returns ``False``.
+
+``branch_resolved(state, finding_id, stage)`` (static/dynamic only) is true
+for current COMPLETED evidence or an explicit terminal limitation status
+FAILED/SKIPPED/BLOCKED whose stage fingerprint matches the current baseline
+and whose ``error`` records a nonblank limitation (a nonblank string, or a
+mapping with a nonblank ``message``/``reason``/``limitation``/``detail``/
+``details``/``error``/``summary`` string).  PENDING, RUNNING and INTERRUPTED
+are unresolved, as is a terminal status without a recorded reason.  A
+limitation resolves a branch for judge/report readiness only; it is never
+evidence success and is never directly reusable.
+
+``stage_is_reusable(state, run_dir, finding_id, stage, *, validator=None)``
+is the artifact-backed reuse gate.  It requires ``stage_is_current`` AND
+COMPLETED evidence with a non-empty ``refs`` list, where every ref resolves
+through ``workspace_path(run_dir, ref, must_exist=True)`` inside ``run_dir``
+to an existing regular non-empty file (symlink escapes are rejected).  The
+optional callable is invoked for each such path as
+``validator(path, stage, evidence)`` with a JSON-safe copy of the evidence
+(version/fingerprint included); a false-y result or exception rejects reuse.
+Only current COMPLETED evidence can be reusable.
+
+``ready_actions(state, finding_id=None)`` returns only executable
+PENDING/INTERRUPTED ``(finding_id, stage)`` items in the same order/filter
+shape as ``next_actions``: static/dynamic always; judge only when both
+branches are ``branch_resolved``; report only when judge is current
+COMPLETED evidence.  It is structural readiness only; call
+``stage_is_reusable`` with ``run_dir`` before actually reusing artifacts.
 
 Cache fingerprints and invalidation
 -----------------------------------
@@ -177,29 +221,42 @@ declarations are unioned with fields actually detected as changed, so a
 too-narrow declaration cannot preserve stale evidence.  ``"judge"`` resets
 judge/report.  Global field changes invalidate both branches.
 
-If either passed fingerprint or the state fingerprint is missing, malformed,
-has an unknown version or does not match ``old_fingerprint``, all stages go
-to PENDING; the state stores a valid new fingerprint or ``None`` if none is
-valid.  ``invalidate_stages(state, changed_inputs, *, fingerprint_value=
-<unset>, path=None)`` is the explicit-input variant.  With a valid current
-baseline it applies declared and detected differences; without one it
-invalidates everything.  A missing/invalid supplied new fingerprint also
-clears the state fingerprint.  With a valid unchanged baseline and no
-changed inputs both helpers are no-ops.  In both helpers reset stages keep their
-``evidence_version``/``attempt``/``history``, and resets propagate to
-downstream dependents.
+If the new fingerprint is missing/malformed/unknown-version, or the state
+fingerprint differs from both the old and new baselines, all stages go to
+PENDING; the state stores a valid new fingerprint or ``None`` if none is
+valid.  Replaying a valid old -> new transition once the state already has
+the valid new baseline is idempotent: stages already recorded against the new
+baseline are preserved, only records stale against it are reset, and the
+original ``changed_inputs`` is not applied again.  When ``new`` is already
+current and ``old`` is absent/unusable or equal to ``new``, explicit
+``changed_inputs`` declarations are honoured (and stale records reset); use
+that form for intentional same-baseline invalidation.
+``invalidate_stages(state, changed_inputs, *, fingerprint_value=<unset>,
+path=None)`` is the explicit-input variant; it always applies explicit
+declarations (it does not infer replay) and also resets records stale against
+a valid baseline.  With a valid current baseline it applies declared and
+detected differences; without one it invalidates everything.  A
+missing/invalid supplied new fingerprint clears the state fingerprint.  In
+both helpers reset stages keep their ``evidence_version``/``attempt``/
+``history``, and resets propagate to downstream dependents.
 
 Recommended Task 8/9 flow: create a run (optionally with a baseline
 fingerprint), add findings, call ``finding_dir(..., create=True)`` and
 persist artifacts under it, then use ``begin_stage``/``complete_stage`` with
-``path=state_path`` for every checkpoint.  After restart call
-``load_state`` then ``recover(state, path=state_path)`` and consume
-``next_actions``.  After checking new inputs with ``fingerprint`` call
-``invalidate`` (old/new) and only schedule stages for which
-``stage_is_current`` is false.  For an explicit rerender only, call
-``rerun(..., stages="report")``.  The caller supplies evidence artifact
-existence checks and judge readiness decisions; this module never executes
-tests or renders reports.
+``path=state_path`` for every checkpoint, with explicit non-empty evidence
+refs.  After restart call ``load_state`` then
+``recover(state, path=state_path)`` and consume ``ready_actions`` for
+executable work (``next_actions`` remains the unpruned worklist).  Before
+reusing an existing stage check ``stage_is_reusable(state, run_dir,
+finding_id, stage, validator=...)``; it verifies refs and artifact files and
+lets the per-stage validator confirm content/version/fingerprint.  Treat a
+branch as ready for judge when ``branch_resolved`` is true; terminal
+limitations with a nonblank reason resolve readiness but are never reusable
+as evidence.  After checking new inputs with ``fingerprint`` call
+``invalidate`` (old/new); a replay at the new baseline preserves work
+completed there and resets only stale records.  For an explicit rerender
+only, call ``rerun(..., stages="report")``.  The caller supplies the
+validator and executes tests/renders; this module never does either.
 """
 
 import hashlib
@@ -209,6 +266,7 @@ import ntpath
 import os
 import posixpath
 import re
+import shutil
 import stat
 import tempfile
 import urllib.parse
@@ -231,6 +289,7 @@ _TIMESTAMP_RE = re.compile(r'\d{8}-\d{6}\Z')
 STATE_VERSION = _STATE_VERSION
 STAGES = _STAGES
 STATUSES = _STATUSES
+LIMITATION_STATUSES = ('FAILED', 'SKIPPED', 'BLOCKED')
 FINGERPRINT_VERSION = 1
 REQUIRED_FINGERPRINT_FIELDS = (
     'input_report_digest', 'source_revision', 'working_tree_digest',
@@ -257,6 +316,9 @@ STAGE_DEPENDS_ON = {
     'report': ('judge',),
 }
 _UNSET = object()
+_LIMITATION_TEXT_KEYS = (
+    'message', 'reason', 'limitation', 'detail', 'details', 'error', 'summary',
+)
 
 
 def _check_text(value, label='string'):
@@ -400,7 +462,8 @@ def validate_fingerprint(value):
     Missing required fields, unknown versions or keys, sentinel values and a
     digest that does not cover the supplied fields raise ``ValueError``.
     This is a structural check of the cache key; whether stored evidence is
-    still current is decided by :func:`stage_is_current`.
+    still current is decided structurally by :func:`stage_is_current`, and
+    whether its artifacts are reusable by :func:`stage_is_reusable`.
     """
     if not isinstance(value, Mapping):
         raise ValueError('fingerprint must be a mapping')
@@ -700,7 +763,9 @@ def validate_state(state):
     Structural checks include finding IDs, stage names, statuses, integer
     counters and local evidence version/fingerprint consistency.  Whether a
     stage's fingerprint is still current is deliberately a separate question
-    answered conservatively by :func:`stage_is_current`.
+    answered conservatively by :func:`stage_is_current`; readiness and
+    artifact reuse are separate questions for :func:`branch_resolved`,
+    :func:`ready_actions` and :func:`stage_is_reusable`.
     """
     if not isinstance(state, Mapping):
         raise ValueError('state must be a mapping')
@@ -814,11 +879,17 @@ def create_run(root, timestamp=None, *, fingerprint=None):
         break
     if run_dir is None:
         raise RuntimeError('could not allocate a unique run directory')
-    for name in ('input', 'logs', 'findings', 'reports'):
-        (run_dir / name).mkdir()
-    state_value = new_state(run_id=run_id, fingerprint=fingerprint)
-    state_path = run_dir / 'state.json'
-    save(state_path, state_value)
+    try:
+        for name in ('input', 'logs', 'findings', 'reports'):
+            (run_dir / name).mkdir()
+        state_value = new_state(run_id=run_id, fingerprint=fingerprint)
+        state_path = run_dir / 'state.json'
+        save(state_path, state_value)
+    except BaseException:
+        # Only this call created ``run_dir``: remove it completely so the
+        # same run ID (or suffix) is reused rather than permanently skipped.
+        shutil.rmtree(run_dir, ignore_errors=True)
+        raise
     return {
         'root': str(root),
         'run_id': run_id,
@@ -864,6 +935,24 @@ def _reset_stage(stage):
     stage['error'] = None
 
 
+def _restore_state(state, snapshot):
+    """Restore a mapping in place after a failed mutation or checkpoint."""
+    state.clear()
+    state.update(snapshot)
+
+
+def _commit_change(state, path, before):
+    """Validate and save a mutation, restoring ``before`` on any failure."""
+    try:
+        validate_state(state)
+        if path is not None:
+            save(path, state)
+    except BaseException:
+        _restore_state(state, before)
+        raise
+    return state
+
+
 def _current_stage_fingerprint(state, stage):
     value = state.get('fingerprint')
     if value is None:
@@ -880,13 +969,11 @@ def add_finding(state, finding_id, *, path=None):
     validate_finding_id(finding_id)
     if finding_id in state['findings']:
         raise ValueError('finding already exists')
+    before = _json_safe_copy(state)
     state['findings'][finding_id] = {
         'stages': {stage: _new_stage() for stage in _STAGES},
     }
-    validate_state(state)
-    if path is not None:
-        save(path, state)
-    return state
+    return _commit_change(state, path, before)
 
 
 def checkpoint(state, finding_id, stage, status, *, evidence=_UNSET,
@@ -895,18 +982,22 @@ def checkpoint(state, finding_id, stage, status, *, evidence=_UNSET,
 
     ``status`` is an exact uppercase value from ``STATUSES`` except
     ``PENDING`` (use :func:`rerun` so dependency invalidation cannot be
-    skipped).  Moving a stage to ``RUNNING`` increments its attempt counter.
-    Any change to an upstream stage archives and resets all downstream
-    stages to ``PENDING`` so completed dependents never survive new source
-    evidence.
+    skipped).  Moving a stage to ``RUNNING`` increments its attempt counter;
+    a direct transition to ``COMPLETED`` from a status other than ``RUNNING``
+    also increments it once.  Any change to an upstream stage archives and
+    resets all downstream stages to ``PENDING`` so completed dependents never
+    survive new source evidence.
 
-    ``COMPLETED`` requires an evidence mapping.  Supplying evidence with any
-    status allocates the next evidence version and stamps the stage-scoped
-    current fingerprint unless the mapping already carries a matching
-    ``version`` and ``fingerprint`` (a mismatch raises ``ValueError``).
-    ``refs`` is an optional list of non-blank strings and defaults to ``[]``;
-    additional evidence metadata must be JSON-safe.  Older evidence is never
-    overwritten in state history: it is copied to ``history`` first.
+    ``COMPLETED`` requires an evidence mapping with a non-empty ``refs`` list;
+    an empty list or missing refs raises ``ValueError`` (there is no implicit
+    no-artifact completion).  Supplying evidence with any status allocates the
+    next evidence version and stamps the stage-scoped current fingerprint
+    unless the mapping already carries a matching ``version`` and
+    ``fingerprint`` (a mismatch raises ``ValueError``).  Refs are non-blank
+    strings and additional evidence metadata must be JSON-safe.  Older
+    evidence is never overwritten in state history: it is copied to
+    ``history`` first.  If validation or ``save`` fails, the in-memory state
+    is restored to its state before this call and the error is re-raised.
     """
     validate_state(state)
     record = _stage_record(state, finding_id, stage)
@@ -946,6 +1037,9 @@ def checkpoint(state, finding_id, stage, status, *, evidence=_UNSET,
         for ref in new_evidence['refs']:
             if not isinstance(ref, str) or not ref.strip():
                 raise ValueError('evidence refs must be non-blank strings')
+        if status == 'COMPLETED' and not new_evidence['refs']:
+            raise ValueError(
+                'completed stages require at least one non-empty evidence ref')
         new_version = new_evidence['version']
     elif status == 'COMPLETED':
         raise ValueError('completed stages require versioned evidence')
@@ -956,30 +1050,33 @@ def checkpoint(state, finding_id, stage, status, *, evidence=_UNSET,
                 or new_evidence['version'] <= 0
                 or not isinstance(new_evidence.get('fingerprint'), str)):
             raise ValueError('evidence version and fingerprint are invalid')
-    new_error = None if error is _UNSET else _json_safe_copy(error)
-    old_evidence = record.get('evidence')
-    if old_evidence is not None and old_evidence != new_evidence:
-        record['history'].append(_json_safe_copy(old_evidence))
+    before = _json_safe_copy(state)
+    try:
+        new_error = None if error is _UNSET else _json_safe_copy(error)
+        old_evidence = record.get('evidence')
+        if old_evidence is not None and old_evidence != new_evidence:
+            record['history'].append(_json_safe_copy(old_evidence))
 
-    record['status'] = status
-    if status == 'RUNNING':
-        record['attempt'] += 1
-    record['evidence'] = new_evidence
-    if new_evidence is not None:
-        record['evidence_version'] = new_version
-        record['fingerprint'] = new_evidence['fingerprint']
-    else:
-        record['fingerprint'] = expected_fingerprint
-    record['error'] = new_error
+        previous_status = record['status']
+        if status == 'RUNNING' or (
+                status == 'COMPLETED' and previous_status != 'RUNNING'):
+            record['attempt'] += 1
+        record['status'] = status
+        record['evidence'] = new_evidence
+        if new_evidence is not None:
+            record['evidence_version'] = new_version
+            record['fingerprint'] = new_evidence['fingerprint']
+        else:
+            record['fingerprint'] = expected_fingerprint
+        record['error'] = new_error
 
-    finding = _finding_record(state, finding_id)
-    for dependent in _downstream(stage):
-        _reset_stage(finding['stages'][dependent])
-
-    validate_state(state)
-    if path is not None:
-        save(path, state)
-    return state
+        finding = _finding_record(state, finding_id)
+        for dependent in _downstream(stage):
+            _reset_stage(finding['stages'][dependent])
+    except BaseException:
+        _restore_state(state, before)
+        raise
+    return _commit_change(state, path, before)
 
 
 def begin_stage(state, finding_id, stage, *, path=None):
@@ -993,9 +1090,10 @@ def complete_stage(state, finding_id, stage, *, refs=None, evidence=None,
 
     ``evidence`` is an optional mapping of extra JSON-safe metadata and may
     itself contain ``refs``.  ``refs`` is an alternative convenience list;
-    supplying both is ambiguous and raises ``ValueError``.  Version and
-    fingerprint are normally stamped automatically and must match the next
-    version/current inputs if supplied.
+    supplying both is ambiguous and raises ``ValueError``.  At least one
+    non-blank ref is required for COMPLETED, whether passed as ``refs`` or
+    inside ``evidence``.  Version and fingerprint are normally stamped
+    automatically and must match the next version/current inputs if supplied.
     """
     validate_state(state)
     if evidence is None:
@@ -1023,15 +1121,17 @@ def recover(state, *, path=None):
     ``path`` is supplied the recovered state is written atomically at once.
     """
     validate_state(state)
-    for finding in state['findings'].values():
-        for stage in _STAGES:
-            record = finding['stages'][stage]
-            if record['status'] == 'RUNNING':
-                record['status'] = 'INTERRUPTED'
-    validate_state(state)
-    if path is not None:
-        save(path, state)
-    return state
+    before = _json_safe_copy(state)
+    try:
+        for finding in state['findings'].values():
+            for stage in _STAGES:
+                record = finding['stages'][stage]
+                if record['status'] == 'RUNNING':
+                    record['status'] = 'INTERRUPTED'
+    except BaseException:
+        _restore_state(state, before)
+        raise
+    return _commit_change(state, path, before)
 
 
 def _normalise_stages(stages):
@@ -1067,13 +1167,15 @@ def rerun(state, finding_id, stages, *, path=None):
     for stage in requested:
         impacted.add(stage)
         impacted.update(_downstream(stage))
-    for stage in _STAGES:
-        if stage in impacted:
-            _reset_stage(finding['stages'][stage])
-    validate_state(state)
-    if path is not None:
-        save(path, state)
-    return state
+    before = _json_safe_copy(state)
+    try:
+        for stage in _STAGES:
+            if stage in impacted:
+                _reset_stage(finding['stages'][stage])
+    except BaseException:
+        _restore_state(state, before)
+        raise
+    return _commit_change(state, path, before)
 
 
 def rerun_stage(state, finding_id, stage, *, path=None):
@@ -1082,14 +1184,15 @@ def rerun_stage(state, finding_id, stage, *, path=None):
 
 
 def next_actions(state, finding_id=None):
-    """Return ``(finding_id, stage)`` work items with PENDING/INTERRUPTED status.
+    """Return the unpruned ``(finding_id, stage)`` PENDING/INTERRUPTED worklist.
 
     Completed work is never included, so resuming does not duplicate it.
     Findings follow state insertion order and stages follow ``STAGES`` order.
     Failed/blocked/skipped stages need an explicit ``rerun`` decision and are
     not silently rescheduled.  Pending downstream stages are included in the
-    work list; this helper does not decide whether judge/report inputs are
-    ready (the scheduler must apply that rule).
+    work list even when upstream inputs are unresolved.  This helper is a
+    worklist, not a readiness decision: use :func:`ready_actions` to obtain
+    only currently executable actions.
     """
     validate_state(state)
     if finding_id is None:
@@ -1108,29 +1211,41 @@ def next_actions(state, finding_id=None):
     return actions
 
 
+def _expected_stage_fingerprint(state, stage):
+    current = state.get('fingerprint')
+    if current is None:
+        return None
+    try:
+        validate_fingerprint(current)
+        return stage_fingerprint(current, stage)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 def stage_is_current(state, finding_id, stage):
-    """Return whether a stage has reusable COMPLETED evidence for current inputs.
+    """Return whether a stage has current COMPLETED structural evidence.
 
     The stage must be COMPLETED with version-consistent evidence whose
     fingerprint equals the stage-scoped digest of the state's current valid
-    fingerprint.  Judge additionally requires current static and dynamic
-    evidence; report additionally requires a current judge.  Missing,
-    unknown-version, malformed or stale fingerprints return ``False``
-    conservatively (never reuse potentially stale evidence).  Structural
-    state corruption and invalid IDs still raise ``ValueError``; a valid but
-    unknown finding ID raises ``KeyError``.
+    fingerprint.  Judge additionally requires both static and dynamic branches
+    to be ``branch_resolved`` (current COMPLETED evidence or an explicit
+    terminal limitation); report additionally requires a current COMPLETED
+    judge.  Missing, unknown-version, malformed or stale fingerprints return
+    ``False`` conservatively.  Structural state corruption and invalid IDs
+    still raise ``ValueError``; a valid but unknown finding ID raises
+    ``KeyError``.
+
+    This is the structural and fingerprint gate, not the artifact reuse gate.
+    It does not inspect refs or files and does not treat a terminal limitation
+    as evidence success.  Use :func:`branch_resolved` for readiness and
+    :func:`stage_is_reusable` before directly reusing a stage's artifacts.
     """
     validate_state(state)
     if stage not in _STAGES:
         raise ValueError('unknown stage')
     record = _stage_record(state, finding_id, stage)
-    current = state.get('fingerprint')
-    if current is None:
-        return False
-    try:
-        validate_fingerprint(current)
-        expected = stage_fingerprint(current, stage)
-    except (TypeError, ValueError, KeyError):
+    expected = _expected_stage_fingerprint(state, stage)
+    if expected is None:
         return False
     if record.get('status') != 'COMPLETED':
         return False
@@ -1143,9 +1258,148 @@ def stage_is_current(state, finding_id, stage):
     if evidence.get('version') != record.get('evidence_version'):
         return False
     for dependency in STAGE_DEPENDS_ON[stage]:
-        if not stage_is_current(state, finding_id, dependency):
+        if dependency in ('static', 'dynamic'):
+            if not branch_resolved(state, finding_id, dependency):
+                return False
+        elif not stage_is_current(state, finding_id, dependency):
             return False
     return True
+
+
+def _recorded_limitation(record):
+    """Return the nonblank limitation text recorded in a stage's error field."""
+    error = record.get('error')
+    if isinstance(error, str):
+        return error.strip() or None
+    if isinstance(error, Mapping):
+        for key in _LIMITATION_TEXT_KEYS:
+            value = error.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def branch_resolved(state, finding_id, stage):
+    """Return whether a static/dynamic branch is resolved for readiness.
+
+    A branch is resolved when it has current COMPLETED evidence (see
+    :func:`stage_is_current`) or the explicit terminal limitation status
+    ``FAILED``, ``SKIPPED`` or ``BLOCKED`` whose stage fingerprint matches the
+    current baseline and whose ``error`` records a nonblank limitation.  The
+    error may be a nonblank string or a mapping with a nonblank ``message``,
+    ``reason``, ``limitation``, ``detail``, ``details``, ``error`` or
+    ``summary`` string.  PENDING, RUNNING and INTERRUPTED are never resolved,
+    and a terminal status without a recorded reason is not resolved.
+
+    Resolution only permits judge/report readiness.  It never turns a failure
+    into successful evidence: :func:`stage_is_current` and
+    :func:`stage_is_reusable` still require current COMPLETED evidence.
+    This helper is defined for the static and dynamic branches only.
+    """
+    validate_state(state)
+    if stage not in ('static', 'dynamic'):
+        raise ValueError('branch_resolved applies only to static and dynamic')
+    if stage_is_current(state, finding_id, stage):
+        return True
+    record = _stage_record(state, finding_id, stage)
+    if record.get('status') not in LIMITATION_STATUSES:
+        return False
+    expected = _expected_stage_fingerprint(state, stage)
+    if expected is None or record.get('fingerprint') != expected:
+        return False
+    return _recorded_limitation(record) is not None
+
+
+def stage_is_reusable(state, run_dir, finding_id, stage, *, validator=None):
+    """Return whether a stage's artifacts may be directly reused.
+
+    This is the artifact-backed reuse gate.  It requires current COMPLETED
+    evidence (:func:`stage_is_current`), a non-empty evidence ``refs`` list,
+    and every ref resolving through ``workspace_path(run_dir, ref,
+    must_exist=True)`` inside ``run_dir`` to an existing regular non-empty
+    file.  Missing, deleted, empty, directory, escaping-symlink and otherwise
+    unresolvable refs return ``False``; links that stay inside ``run_dir``
+    are allowed by :func:`workspace_path`.
+
+    ``validator``, when supplied, must be callable and is called once for
+    each resolved ref as ``validator(path, stage, evidence)``.  ``path`` is
+    the resolved file path and ``evidence`` is an independent JSON-safe copy
+    of the stage's evidence mapping (including version and fingerprint), so
+    the callback can confirm content, version and fingerprint.  Any false-y
+    return or exception from the callback rejects reuse (returns ``False``).
+    Terminal limitation statuses are never reusable; only current COMPLETED
+    evidence passes this gate.
+    """
+    if not stage_is_current(state, finding_id, stage):
+        return False
+    record = _stage_record(state, finding_id, stage)
+    evidence = record.get('evidence')
+    if not isinstance(evidence, Mapping):
+        return False
+    refs = evidence.get('refs')
+    if not isinstance(refs, list) or not refs:
+        return False
+    if validator is not None and not callable(validator):
+        raise TypeError('validator must be callable')
+    for ref in refs:
+        try:
+            path = workspace_path(run_dir, ref, must_exist=True)
+        except (OSError, ValueError):
+            return False
+        try:
+            info = os.stat(path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
+            return False
+        if validator is not None:
+            try:
+                confirmed = validator(
+                    path, stage, _json_safe_copy(evidence))
+            except Exception:
+                return False
+            if not confirmed:
+                return False
+    return True
+
+
+def ready_actions(state, finding_id=None):
+    """Return only executable PENDING/INTERRUPTED ``(finding_id, stage)`` items.
+
+    Static and dynamic are always executable when PENDING or INTERRUPTED.
+    Judge is executable only when both branches are ``branch_resolved``; report
+    is executable only when judge is current COMPLETED evidence.  Therefore a
+    judge/report stage is not returned prematurely while an upstream branch is
+    PENDING, RUNNING, INTERRUPTED or a terminal status without a recorded
+    reason.  One terminal limitation plus a current COMPLETED other branch
+    makes judge ready; completing judge then makes report ready when pending.
+    Ordering and the optional finding filter match :func:`next_actions`.
+    This is structural readiness only; before reusing existing artifacts call
+    :func:`stage_is_reusable` with the run directory.
+    """
+    validate_state(state)
+    if finding_id is None:
+        items = list(state['findings'].items())
+    else:
+        validate_finding_id(finding_id)
+        if finding_id not in state['findings']:
+            raise KeyError(finding_id)
+        items = [(finding_id, state['findings'][finding_id])]
+    actions = []
+    for current_id, finding in items:
+        stages = finding['stages']
+        for stage in _STAGES:
+            if stages[stage]['status'] not in ('PENDING', 'INTERRUPTED'):
+                continue
+            if stage in ('static', 'dynamic'):
+                actions.append((current_id, stage))
+            elif stage == 'judge':
+                if (branch_resolved(state, current_id, 'static')
+                        and branch_resolved(state, current_id, 'dynamic')):
+                    actions.append((current_id, stage))
+            elif stage_is_current(state, current_id, 'judge'):
+                actions.append((current_id, stage))
+    return actions
 
 
 def _reject_json_constant(token):
@@ -1247,15 +1501,47 @@ def _impact_closure(stages):
     return impacted
 
 
-def _apply_invalidation(state, roots, path=None):
+def _reset_global_roots(state, roots):
     impacted = _impact_closure(roots)
     for finding in state['findings'].values():
         for stage in _STAGES:
             if stage in impacted:
                 _reset_stage(finding['stages'][stage])
-    validate_state(state)
-    if path is not None:
-        save(path, state)
+
+
+def _reset_stale_against(state, fingerprint_value):
+    """Reset only records in each finding stamped with another baseline."""
+    for finding in state['findings'].values():
+        stages = finding['stages']
+        roots = set()
+        for stage in _STAGES:
+            record = stages[stage]
+            expected = stage_fingerprint(fingerprint_value, stage)
+            if (record.get('fingerprint') is not None
+                    and record.get('fingerprint') != expected):
+                roots.add(stage)
+        if roots:
+            impacted = _impact_closure(roots)
+            for stage in _STAGES:
+                if stage in impacted:
+                    _reset_stage(stages[stage])
+
+
+def _apply_invalidation(state, roots=None, path=None, *, before=None,
+                        stale_for=None):
+    if before is None:
+        before = _json_safe_copy(state)
+    try:
+        if roots:
+            _reset_global_roots(state, roots)
+        if stale_for is not None:
+            _reset_stale_against(state, stale_for)
+        validate_state(state)
+        if path is not None:
+            save(path, state)
+    except BaseException:
+        _restore_state(state, before)
+        raise
     return state
 
 
@@ -1280,27 +1566,50 @@ def invalidate(state, old_fingerprint, new_fingerprint, *, changed_inputs=None,
     so an incorrect narrower declaration can never preserve stale evidence.
     Unknown input names or impact default to both branches.
 
-    A missing, malformed or unknown-version old/new fingerprint, or a state
-    fingerprint that is missing or does not equal ``old_fingerprint``, makes
-    every stage PENDING.  A valid new fingerprint is stored; otherwise the
-    state fingerprint becomes ``None`` so no evidence can be reused.  Old
-    evidence is archived in stage ``history`` and never overwritten.  With
-    ``path`` the resulting state is checkpointed atomically.
+    A missing, malformed or unknown-version new fingerprint, or a state
+    fingerprint differing from both the old and new baselines, makes every
+    stage PENDING.  A valid new fingerprint is stored; otherwise the state
+    fingerprint becomes ``None`` so no evidence can be reused.  Old evidence
+    is archived in stage ``history`` and never overwritten.  With ``path`` the
+    resulting state is checkpointed atomically; if validation or saving
+    fails, the in-memory state is restored and the error is re-raised.
+
+    Replaying a valid ``old`` -> ``new`` transition when the state already
+    carries the valid ``new`` baseline is idempotent: stages whose recorded
+    fingerprint matches the new baseline (including evidence completed after
+    the first invalidation) are preserved, while records still stamped with
+    another baseline are reset.  In such a replay the original
+    ``changed_inputs`` declaration is not applied again.  When ``new`` is
+    already current and ``old`` is absent/unusable or equal to ``new``,
+    explicit ``changed_inputs`` declarations are still honoured (and stale
+    records are reset); use that form, or :func:`invalidate_stages`, for an
+    intentional same-baseline invalidation.
     """
     validate_state(state)
+    before = _json_safe_copy(state)
     old = _validated_or_none(old_fingerprint)
     new = _validated_or_none(new_fingerprint)
     current = _validated_or_none(state.get('fingerprint'))
-    valid_context = (old is not None and new is not None
-                     and current is not None and current == old)
-    if valid_context:
+    if new is None:
+        state['fingerprint'] = None
+        return _apply_invalidation(
+            state, {'static', 'dynamic'}, path=path, before=before)
+    declared = (_input_stage_roots(changed_inputs)
+                if changed_inputs is not None else set())
+    if current == new:
+        state['fingerprint'] = _json_safe_copy(new)
+        if old is not None and old != new:
+            return _apply_invalidation(
+                state, None, path=path, before=before, stale_for=new)
+        return _apply_invalidation(
+            state, declared, path=path, before=before, stale_for=new)
+    if old is not None and current is not None and current == old:
         roots = _fingerprint_diff_roots(old, new)
-        if changed_inputs is not None:
-            roots.update(_input_stage_roots(changed_inputs))
+        roots.update(declared)
     else:
         roots = {'static', 'dynamic'}
-    state['fingerprint'] = (_json_safe_copy(new) if new is not None else None)
-    return _apply_invalidation(state, roots, path=path)
+    state['fingerprint'] = _json_safe_copy(new)
+    return _apply_invalidation(state, roots, path=path, before=before)
 
 
 def invalidate_stages(state, changed_inputs, *, fingerprint_value=_UNSET,
@@ -1314,29 +1623,35 @@ def invalidate_stages(state, changed_inputs, *, fingerprint_value=_UNSET,
     invalid/``None`` supplied fingerprint forces all stages to PENDING.
     Unknown input names and unknown impacts invalidate both branches.  The
     same dependency propagation, evidence archiving and optional atomic
-    ``path`` checkpoint apply.
+    ``path`` checkpoint apply.  Explicit declarations are always applied (this
+    helper does not infer that a baseline transition was replayed); records
+    stale against a valid current/new baseline are also reset.  On failure the
+    in-memory state is restored and the error is re-raised.
     """
     validate_state(state)
+    before = _json_safe_copy(state)
     declared = _input_stage_roots(changed_inputs)
     current = _validated_or_none(state.get('fingerprint'))
     if fingerprint_value is _UNSET:
         if current is None:
             state['fingerprint'] = None
             return _apply_invalidation(
-                state, {'static', 'dynamic'}, path=path)
-        return _apply_invalidation(state, declared, path=path)
+                state, {'static', 'dynamic'}, path=path, before=before)
+        return _apply_invalidation(
+            state, declared, path=path, before=before, stale_for=current)
 
     new = (_validated_or_none(fingerprint_value)
            if fingerprint_value is not None else None)
     if new is None:
         state['fingerprint'] = None
         return _apply_invalidation(
-            state, {'static', 'dynamic'}, path=path)
+            state, {'static', 'dynamic'}, path=path, before=before)
     if current is None:
         state['fingerprint'] = _json_safe_copy(new)
         return _apply_invalidation(
-            state, {'static', 'dynamic'}, path=path)
+            state, {'static', 'dynamic'}, path=path, before=before)
     roots = set(declared)
     roots.update(_fingerprint_diff_roots(current, new))
     state['fingerprint'] = _json_safe_copy(new)
-    return _apply_invalidation(state, roots, path=path)
+    return _apply_invalidation(
+        state, roots, path=path, before=before, stale_for=new)

@@ -818,6 +818,477 @@ class StateLifecycleTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             state.stage_is_current(self.state, 'FIND-999', 'static')
 
+    def test_completed_stages_require_non_empty_explicit_refs(self):
+        for kwargs in ({}, {'refs': []}, {'evidence': {}},
+                       {'evidence': {'refs': []}},
+                       {'evidence': {'refs': ['   ']}},
+                       {'refs': ('',)}):
+            with self.subTest(kwargs=kwargs):
+                value = state.new_state(run_id='run-1', fingerprint=self.fp)
+                state.add_finding(value, 'FIND-001')
+                with self.assertRaises(ValueError):
+                    state.complete_stage(
+                        value, 'FIND-001', 'static', **kwargs)
+                self.assertEqual(
+                    value['findings']['FIND-001']['stages']['static']['status'],
+                    'PENDING')
+        with self.assertRaises(ValueError):
+            state.checkpoint(
+                self.state, 'FIND-001', 'static', 'COMPLETED',
+                evidence={'refs': [], 'summary': 'no artifact'})
+        self.assertEqual(
+            self.state['findings']['FIND-001']['stages']['static']['status'],
+            'PENDING')
+
+    def test_direct_completion_counts_an_attempt_without_double_counting(self):
+        state.complete_stage(
+            self.state, 'FIND-001', 'static', refs=['static-v1'])
+        static = self.state['findings']['FIND-001']['stages']['static']
+        self.assertEqual(static['attempt'], 1)
+        state.complete_stage(
+            self.state, 'FIND-001', 'static', refs=['static-v2'])
+        self.assertEqual(static['attempt'], 2)
+
+        state.begin_stage(self.state, 'FIND-001', 'dynamic')
+        dynamic = self.state['findings']['FIND-001']['stages']['dynamic']
+        self.assertEqual(dynamic['attempt'], 1)
+        state.complete_stage(
+            self.state, 'FIND-001', 'dynamic', refs=['dynamic-v1'])
+        self.assertEqual(dynamic['attempt'], 1)
+        state.begin_stage(self.state, 'FIND-001', 'dynamic')
+        self.assertEqual(dynamic['attempt'], 2)
+        state.complete_stage(
+            self.state, 'FIND-001', 'dynamic', refs=['dynamic-v2'])
+        self.assertEqual(dynamic['attempt'], 2)
+        state.validate_state(self.state)
+
+    def test_failed_save_rolls_back_add_finding_and_checkpoints(self):
+        path = self.root / 'state.json'
+        with mock.patch.object(state, 'save', side_effect=OSError('disk full')):
+            before = copy.deepcopy(self.state)
+            with self.assertRaises(OSError):
+                state.add_finding(self.state, 'FIND-002', path=path)
+            self.assertEqual(self.state, before)
+            with self.assertRaises(OSError):
+                state.begin_stage(
+                    self.state, 'FIND-001', 'static', path=path)
+            self.assertEqual(self.state, before)
+            with self.assertRaises(OSError):
+                state.complete_stage(
+                    self.state, 'FIND-001', 'static',
+                    refs=['static-v1'], path=path)
+            self.assertEqual(self.state, before)
+
+    def test_failed_save_rolls_back_completion_history_and_rerun(self):
+        path = self.root / 'state.json'
+        state.complete_stage(
+            self.state, 'FIND-001', 'static', refs=['static-v1'])
+        before = copy.deepcopy(self.state)
+        with mock.patch.object(state, 'save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                state.complete_stage(
+                    self.state, 'FIND-001', 'static',
+                    refs=['static-v2'], path=path)
+            self.assertEqual(self.state, before)
+            with self.assertRaises(OSError):
+                state.rerun(
+                    self.state, 'FIND-001', 'static', path=path)
+            self.assertEqual(self.state, before)
+        state.validate_state(self.state)
+
+    def test_failed_save_rolls_back_recover(self):
+        path = self.root / 'state.json'
+        state.begin_stage(self.state, 'FIND-001', 'static')
+        before = copy.deepcopy(self.state)
+        with mock.patch.object(state, 'save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                state.recover(self.state, path=path)
+        self.assertEqual(self.state, before)
+        self.assertEqual(
+            self.state['findings']['FIND-001']['stages']['static']['status'],
+            'RUNNING')
+
+
+class ArtifactReuseTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.run = state.create_run(self.root, timestamp='20261219-151428')
+        self.run_dir = Path(self.run['run_dir'])
+        self.fp = _test_fingerprint()
+        self.state = state.new_state(
+            run_id=self.run['run_id'], fingerprint=self.fp)
+        state.add_finding(self.state, 'FIND-001')
+
+    def artifact(self, ref, content='result'):
+        path = self.run_dir / ref
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, 'utf-8')
+        return path
+
+    def test_reuse_requires_existing_regular_non_empty_artifact_files(self):
+        ref = 'findings/FIND-001/static/result.json'
+        state.complete_stage(self.state, 'FIND-001', 'static', refs=[ref])
+        self.assertFalse(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static'))
+        path = self.artifact(ref)
+        self.assertTrue(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static'))
+        path.write_text('', 'utf-8')
+        self.assertFalse(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static'))
+        path.write_text('result', 'utf-8')
+        self.assertTrue(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static'))
+        path.unlink()
+        path.mkdir()
+        self.assertFalse(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static'))
+        path.rmdir()
+        path.write_text('result', 'utf-8')
+        self.assertTrue(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static'))
+        path.unlink()
+        self.assertFalse(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static'))
+
+    def test_reuse_rejects_empty_refs_list_and_stale_structural_state(self):
+        ref = 'findings/FIND-001/static/result.json'
+        self.artifact(ref)
+        state.complete_stage(self.state, 'FIND-001', 'static', refs=[ref])
+        mutated = copy.deepcopy(self.state)
+        mutated['findings']['FIND-001']['stages']['static']['evidence']['refs'] = []
+        state.validate_state(mutated)
+        self.assertTrue(state.stage_is_current(
+            mutated, 'FIND-001', 'static'))
+        self.assertFalse(state.stage_is_reusable(
+            mutated, self.run_dir, 'FIND-001', 'static'))
+
+        stale = copy.deepcopy(self.state)
+        stale['fingerprint'] = _test_fingerprint(source_revision='git-def456')
+        self.assertFalse(state.stage_is_reusable(
+            stale, self.run_dir, 'FIND-001', 'static'))
+
+    def test_reuse_rejects_missing_escaping_and_directory_symlinks(self):
+        ref = 'findings/FIND-001/static/result.json'
+        state.complete_stage(self.state, 'FIND-001', 'static', refs=[ref])
+        with tempfile.TemporaryDirectory() as outside:
+            secret = Path(outside) / 'secret.txt'
+            secret.write_text('secret', 'utf-8')
+            path = self.run_dir / ref
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(secret)
+            self.assertFalse(state.stage_is_reusable(
+                self.state, self.run_dir, 'FIND-001', 'static'))
+            path.unlink()
+            outside_dir = Path(outside) / 'artifacts'
+            outside_dir.mkdir()
+            (outside_dir / 'result.json').write_text('secret', 'utf-8')
+            path.symlink_to(outside_dir, target_is_directory=True)
+            self.assertFalse(state.stage_is_reusable(
+                self.state, self.run_dir, 'FIND-001', 'static'))
+
+    def test_reuse_validator_confirms_each_ref_and_rejection_is_false(self):
+        first = 'findings/FIND-001/static/first.json'
+        second = 'findings/FIND-001/static/second.json'
+        first_path = self.artifact(first, '{"version": 1}')
+        second_path = self.artifact(second, '{"version": 1}')
+        state.complete_stage(
+            self.state, 'FIND-001', 'static', refs=[first, second],
+            evidence={'kind': 'static'})
+        expected = state.stage_fingerprint(self.fp, 'static')
+        calls = []
+
+        def accept(path, stage, evidence):
+            calls.append((Path(path), stage, copy.deepcopy(evidence)))
+            return (stage == 'static'
+                    and evidence['version'] == 1
+                    and evidence['fingerprint'] == expected
+                    and Path(path).read_text('utf-8') == '{"version": 1}')
+
+        self.assertTrue(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static',
+            validator=accept))
+        self.assertEqual(calls, [
+            (first_path.resolve(), 'static', self.state['findings']
+             ['FIND-001']['stages']['static']['evidence']),
+            (second_path.resolve(), 'static', self.state['findings']
+             ['FIND-001']['stages']['static']['evidence'])])
+        self.assertFalse(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static',
+            validator=lambda path, stage, evidence: False))
+
+        def reject(path, stage, evidence):
+            raise ValueError('artifact does not match evidence')
+
+        self.assertFalse(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static',
+            validator=reject))
+
+        def mutate(path, stage, evidence):
+            evidence['refs'].clear()
+            evidence['version'] = 999
+            return True
+
+        self.assertTrue(state.stage_is_reusable(
+            self.state, self.run_dir, 'FIND-001', 'static',
+            validator=mutate))
+        self.assertEqual(
+            self.state['findings']['FIND-001']['stages']['static']
+            ['evidence']['refs'], [first, second])
+
+
+class CreateRunAtomicityTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.timestamp = '20261219-151428'
+        self.runs = self.root / '.report-to-crash-verify' / 'runs'
+
+    def test_state_save_failure_removes_new_run_and_reuses_the_same_id(self):
+        with mock.patch.object(state, 'save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                state.create_run(self.root, timestamp=self.timestamp)
+        self.assertEqual(list(self.runs.iterdir()), [])
+        result = state.create_run(self.root, timestamp=self.timestamp)
+        self.assertEqual(result['run_id'], self.timestamp)
+        self.assertEqual([p.name for p in self.runs.iterdir()], [self.timestamp])
+        state.validate_state(result['state'])
+
+    def test_save_failure_cleans_only_the_new_run_and_keeps_other_runs(self):
+        first = state.create_run(self.root, timestamp=self.timestamp)
+        first_state = Path(first['state_path']).read_bytes()
+        with mock.patch.object(state, 'save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                state.create_run(self.root, timestamp=self.timestamp)
+        self.assertEqual([p.name for p in self.runs.iterdir()], [self.timestamp])
+        self.assertTrue(Path(first['run_dir']).is_dir())
+        self.assertEqual(Path(first['state_path']).read_bytes(), first_state)
+        second = state.create_run(self.root, timestamp=self.timestamp)
+        self.assertEqual(second['run_id'], f'{self.timestamp}-1')
+        self.assertTrue(Path(second['run_dir']).is_dir())
+
+    def test_child_directory_failure_removes_partial_run_and_reuses_suffix(self):
+        first = state.create_run(self.root, timestamp=self.timestamp)
+        original = Path.mkdir
+
+        def fail_reports(directory, *args, **kwargs):
+            if directory.name == 'reports':
+                raise OSError('cannot create reports')
+            return original(directory, *args, **kwargs)
+
+        with mock.patch.object(Path, 'mkdir', fail_reports):
+            with self.assertRaises(OSError):
+                state.create_run(self.root, timestamp=self.timestamp)
+        self.assertEqual([p.name for p in self.runs.iterdir()], [self.timestamp])
+        self.assertTrue(Path(first['state_path']).is_file())
+        second = state.create_run(self.root, timestamp=self.timestamp)
+        self.assertEqual(second['run_id'], f'{self.timestamp}-1')
+        for name in ('input', 'logs', 'findings', 'reports'):
+            self.assertTrue((Path(second['run_dir']) / name).is_dir())
+
+
+class ReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.fp = _test_fingerprint()
+
+    def fresh(self):
+        value = state.new_state(run_id='run-1', fingerprint=self.fp)
+        state.add_finding(value, 'FIND-001')
+        return value
+
+    def test_terminal_limitations_require_a_nonblank_reason(self):
+        for terminal in ('FAILED', 'SKIPPED', 'BLOCKED'):
+            for reason in ('no authorized test service',
+                           {'kind': 'review', 'message': 'not reproducible'},
+                           {'reason': 'build unavailable'}):
+                with self.subTest(status=terminal, reason=reason):
+                    value = self.fresh()
+                    state.checkpoint(
+                        value, 'FIND-001', 'static', terminal, error=reason)
+                    self.assertTrue(state.branch_resolved(
+                        value, 'FIND-001', 'static'))
+                    self.assertFalse(state.stage_is_current(
+                        value, 'FIND-001', 'static'))
+                    self.assertFalse(state.stage_is_reusable(
+                        value, Path('/does/not/exist'), 'FIND-001', 'static'))
+
+        silence = (None, '', '   ', {}, {'kind': 'review'},
+                   {'message': '   '}, {'reason': None}, [])
+        for reason in silence:
+            with self.subTest(no_reason=reason):
+                value = self.fresh()
+                if reason is None:
+                    state.checkpoint(
+                        value, 'FIND-001', 'static', 'FAILED')
+                else:
+                    state.checkpoint(
+                        value, 'FIND-001', 'static', 'FAILED', error=reason)
+                self.assertFalse(state.branch_resolved(
+                    value, 'FIND-001', 'static'))
+
+    def test_branch_resolution_requires_matching_baseline_and_rejects_nonterminal(self):
+        value = self.fresh()
+        for stage in ('static', 'dynamic'):
+            self.assertFalse(state.branch_resolved(
+                value, 'FIND-001', stage))
+        state.checkpoint(
+            value, 'FIND-001', 'static', 'FAILED',
+            error={'kind': 'review', 'message': 'no result'})
+        self.assertTrue(state.branch_resolved(
+            value, 'FIND-001', 'static'))
+        stale = copy.deepcopy(value)
+        stale['fingerprint'] = _test_fingerprint(
+            source_revision='git-def456')
+        self.assertFalse(state.branch_resolved(
+            stale, 'FIND-001', 'static'))
+
+        for status in ('RUNNING', 'INTERRUPTED'):
+            with self.subTest(status=status):
+                running = self.fresh()
+                state.checkpoint(
+                    running, 'FIND-001', 'static', status,
+                    error='not finished')
+                self.assertFalse(state.branch_resolved(
+                    running, 'FIND-001', 'static'))
+        with self.assertRaises(ValueError):
+            state.branch_resolved(
+                value, 'FIND-001', 'judge')
+
+    def test_recorded_limitation_persists_through_checkpoint_and_load(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'state.json'
+            value = self.fresh()
+            state.checkpoint(
+                value, 'FIND-001', 'dynamic', 'BLOCKED',
+                error={'kind': 'authorization', 'message': 'host not authorized'},
+                path=path)
+            loaded = state.load_state(path)
+            self.assertEqual(
+                loaded['findings']['FIND-001']['stages']['dynamic']['error'],
+                {'kind': 'authorization',
+                 'message': 'host not authorized'})
+            self.assertTrue(state.branch_resolved(
+                loaded, 'FIND-001', 'dynamic'))
+
+    def test_judge_and_report_readiness_with_a_terminal_limitation(self):
+        for terminal in ('FAILED', 'SKIPPED', 'BLOCKED'):
+            for limited, other in (('static', 'dynamic'),
+                                   ('dynamic', 'static')):
+                with self.subTest(status=terminal, limited=limited):
+                    value = self.fresh()
+                    state.checkpoint(
+                        value, 'FIND-001', limited, terminal,
+                        error={'kind': 'limitation',
+                               'message': 'no approved test service'})
+                    state.complete_stage(
+                        value, 'FIND-001', other, refs=[f'{other}.json'])
+                    self.assertTrue(state.branch_resolved(
+                        value, 'FIND-001', 'static'))
+                    self.assertTrue(state.branch_resolved(
+                        value, 'FIND-001', 'dynamic'))
+                    self.assertFalse(state.stage_is_current(
+                        value, 'FIND-001', 'judge'))
+                    self.assertFalse(state.stage_is_current(
+                        value, 'FIND-001', 'report'))
+                    self.assertEqual(state.ready_actions(value), [
+                        ('FIND-001', 'judge')])
+                    state.complete_stage(
+                        value, 'FIND-001', 'judge', refs=['judge.json'])
+                    self.assertTrue(state.stage_is_current(
+                        value, 'FIND-001', 'judge'))
+                    self.assertFalse(state.stage_is_current(
+                        value, 'FIND-001', 'report'))
+                    self.assertEqual(state.ready_actions(value), [
+                        ('FIND-001', 'report')])
+                    state.complete_stage(
+                        value, 'FIND-001', 'report', refs=['report.json'])
+                    self.assertTrue(state.stage_is_current(
+                        value, 'FIND-001', 'report'))
+                    self.assertEqual(state.ready_actions(value), [])
+                    self.assertEqual(
+                        state.ready_actions(value, 'FIND-001'), [])
+
+    def test_failed_without_reason_does_not_unlock_judge_or_report(self):
+        for reason in (None, '', '   ', {'kind': 'review'}, {'message': ''}):
+            with self.subTest(reason=reason):
+                value = self.fresh()
+                if reason is None:
+                    state.checkpoint(
+                        value, 'FIND-001', 'static', 'FAILED')
+                else:
+                    state.checkpoint(
+                        value, 'FIND-001', 'static', 'FAILED', error=reason)
+                state.complete_stage(
+                    value, 'FIND-001', 'dynamic', refs=['dynamic.json'])
+                self.assertFalse(state.branch_resolved(
+                    value, 'FIND-001', 'static'))
+                self.assertFalse(state.stage_is_current(
+                    value, 'FIND-001', 'judge'))
+                self.assertEqual(state.ready_actions(value), [])
+
+    def test_ready_actions_waits_for_upstream_and_keeps_interrupted_work(self):
+        value = self.fresh()
+        self.assertEqual(state.next_actions(value), [
+            ('FIND-001', 'static'), ('FIND-001', 'dynamic'),
+            ('FIND-001', 'judge'), ('FIND-001', 'report')])
+        self.assertEqual(state.ready_actions(value), [
+            ('FIND-001', 'static'), ('FIND-001', 'dynamic')])
+
+        state.complete_stage(
+            value, 'FIND-001', 'static', refs=['static.json'])
+        self.assertEqual(state.ready_actions(value), [
+            ('FIND-001', 'dynamic')])
+        state.begin_stage(value, 'FIND-001', 'dynamic')
+        self.assertEqual(state.ready_actions(value), [])
+        state.recover(value)
+        self.assertEqual(
+            value['findings']['FIND-001']['stages']['dynamic']['status'],
+            'INTERRUPTED')
+        self.assertFalse(state.branch_resolved(
+            value, 'FIND-001', 'dynamic'))
+        self.assertEqual(state.ready_actions(value), [
+            ('FIND-001', 'dynamic')])
+        self.assertEqual(state.next_actions(value), [
+            ('FIND-001', 'dynamic'), ('FIND-001', 'judge'),
+            ('FIND-001', 'report')])
+        state.complete_stage(
+            value, 'FIND-001', 'dynamic', refs=['dynamic.json'])
+        self.assertEqual(state.ready_actions(value), [
+            ('FIND-001', 'judge')])
+        state.complete_stage(
+            value, 'FIND-001', 'judge', refs=['judge.json'])
+        self.assertEqual(state.ready_actions(value), [
+            ('FIND-001', 'report')])
+        state.complete_stage(
+            value, 'FIND-001', 'report', refs=['report.json'])
+        self.assertEqual(state.ready_actions(value), [])
+
+        other = self.fresh()
+        state.begin_stage(other, 'FIND-001', 'static')
+        state.recover(other)
+        state.complete_stage(
+            other, 'FIND-001', 'dynamic', refs=['dynamic.json'])
+        self.assertFalse(state.branch_resolved(
+            other, 'FIND-001', 'static'))
+        self.assertEqual(state.ready_actions(other), [
+            ('FIND-001', 'static')])
+
+    def test_ready_actions_orders_findings_and_validates_the_filter(self):
+        value = self.fresh()
+        state.add_finding(value, 'FIND-002')
+        self.assertEqual(state.ready_actions(value), [
+            ('FIND-001', 'static'), ('FIND-001', 'dynamic'),
+            ('FIND-002', 'static'), ('FIND-002', 'dynamic')])
+        self.assertEqual(state.ready_actions(value, 'FIND-002'), [
+            ('FIND-002', 'static'), ('FIND-002', 'dynamic')])
+        with self.assertRaises(ValueError):
+            state.ready_actions(value, '../bad')
+        with self.assertRaises(KeyError):
+            state.ready_actions(value, 'FIND-999')
+
 
 
 class InvalidationTests(unittest.TestCase):
@@ -988,8 +1459,17 @@ class InvalidationTests(unittest.TestCase):
                        {k: v for k, v in self.fp.items() if k != 'version'}):
             with self.subTest(old_fingerprint=old_fp):
                 value = self.fresh_all()
+                before = copy.deepcopy(value)
                 state.invalidate(value, old_fp, self.fp)
-                self.assertEqual(value['fingerprint'], self.fp)
+                self.assertEqual(value, before)
+                self.assert_only_stages_unusable(value, set(state.STAGES))
+
+        for old_fp in (None, dict(self.fp, version=99)):
+            with self.subTest(old_fingerprint=old_fp):
+                value = self.fresh_all()
+                new_fp = _test_fingerprint(source_revision='git-def456')
+                state.invalidate(value, old_fp, new_fp)
+                self.assertEqual(value['fingerprint'], new_fp)
                 self.assert_only_stages_unusable(value, set())
                 for stage in state.STAGES:
                     self.assertEqual(
@@ -1000,6 +1480,80 @@ class InvalidationTests(unittest.TestCase):
         state.invalidate(value, self.fp, self.fp, changed_inputs={'unknown'})
         self.assert_only_stages_unusable(value, set())
         self.assertEqual(value['fingerprint'], self.fp)
+
+    def test_replaying_invalidation_at_the_new_baseline_is_idempotent(self):
+        value = self.fresh_all()
+        new_fp = _test_fingerprint(static_input_digest='static-v2')
+        state.invalidate(
+            value, self.fp, new_fp, changed_inputs={'static'})
+        partial = copy.deepcopy(value)
+        state.invalidate(
+            value, self.fp, new_fp, changed_inputs={'static'})
+        self.assertEqual(value, partial)
+
+        state.complete_stage(
+            value, 'FIND-001', 'static', refs=['static-v2'])
+        state.complete_stage(
+            value, 'FIND-001', 'judge', refs=['judge-v2'])
+        state.complete_stage(
+            value, 'FIND-001', 'report', refs=['report-v2'])
+        before_replay = copy.deepcopy(value)
+        state.invalidate(
+            value, self.fp, new_fp, changed_inputs={'static'})
+        self.assertEqual(value, before_replay)
+        state.invalidate(
+            value, self.fp, new_fp, changed_inputs={'unknown'})
+        self.assertEqual(value, before_replay)
+        self.assert_only_stages_unusable(value, set(state.STAGES))
+        state.validate_state(value)
+
+    def test_replay_resets_only_records_stale_against_the_new_baseline(self):
+        value = self.fresh_all()
+        new_fp = _test_fingerprint(source_revision='git-def456')
+        value['fingerprint'] = new_fp
+        state.add_finding(value, 'FIND-002')
+        for stage in state.STAGES:
+            state.complete_stage(
+                value, 'FIND-002', stage,
+                refs=[f'findings/FIND-002/{stage}/result.json'])
+        current_finding = copy.deepcopy(value['findings']['FIND-002'])
+        old_history = {
+            stage: copy.deepcopy(
+                value['findings']['FIND-001']['stages'][stage]['history'])
+            for stage in state.STAGES
+        }
+        state.invalidate(value, self.fp, new_fp)
+        self.assertEqual(value['findings']['FIND-002'], current_finding)
+        for stage in state.STAGES:
+            old = value['findings']['FIND-001']['stages'][stage]
+            self.assertEqual(old['status'], 'PENDING')
+            self.assertIsNone(old['evidence'])
+            self.assertEqual(old['history'][:-1], old_history[stage])
+            self.assertEqual(len(old['history']), len(old_history[stage]) + 1)
+        state.validate_state(value)
+
+    def test_failed_invalidation_save_rolls_back_fingerprint_and_stages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / 'state.json'
+            value = self.fresh_all()
+            state.save(path, value)
+            before = copy.deepcopy(value)
+            new_fp = _test_fingerprint(static_input_digest='static-v2')
+            with mock.patch.object(
+                    state, 'save', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    state.invalidate(value, self.fp, new_fp, path=path)
+            self.assertEqual(value, before)
+            before = copy.deepcopy(value)
+            with mock.patch.object(
+                    state, 'save', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    state.invalidate_stages(
+                        value, {'report'}, fingerprint_value=new_fp,
+                        path=path)
+            self.assertEqual(value, before)
+            self.assertEqual(state.load_state(path), before)
 
     def test_invalidation_persists_atomically_and_keeps_old_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -134,9 +134,13 @@ def decide(static, dynamic):
     return static, 'NONE'
 ```
 
-仅在上游证据已校验时调用。用 `subTest` 覆盖设计第 5 节全部组合；证据引用失效、版本不同、结论缺反证依据都转复审。REVIEW 是内部动作，不得写入五分类。独立复核一次后仍冲突则 INCONCLUSIVE/NONE，并记录缺口。置信度不得由异常次数推算。
+仅在上游证据已校验时调用；静态 verdict 必须来自独立静态复核者，置信度/概率不得从异常次数或任何证据推断。用 `subTest` 并显式 40 行预期表覆盖设计第 5 节全部组合（结果 verdict 只能属于五分类∪{REVIEW}，basis 只能取四种合法值）；证据引用失效、版本不同、结论缺反证依据都转复审。REVIEW 是内部动作，不得写入五分类。独立复核一次后仍冲突则 INCONCLUSIVE/NONE，并记录缺口。
+
+复审修复接口（保留 `decide`/`resolve` 两位置参数契约）：`decide(..., review_reasons=())` 与 `resolve(..., review_reasons=())` 接受审查者显式给出的 `review_reasons`，取值限 `INVALID_EVIDENCE_REFERENCE`、`VERSION_MISMATCH`、`MISSING_COUNTER_EVIDENCE_REVIEW`、`EVIDENCE_CONFLICT`，拒绝未知、非字符串、非可迭代或重复项；非空原因或 `evidence_conflict=True` 均为 `('REVIEW','NONE')`，原因不得从文本推断。优先调用 `decide_assessment(static, assessment)` / `resolve_assessment(static, assessment, *, independent_review_done=False, missing_info=())`，不要手取 `assessment['verdict']` 而丢掉冲突：前者校验 `assessment` 为 Mapping、动态 verdict 合法、`evidence_conflict` 为显式精确 bool，并校验后转发可选的 `review_reasons`（覆盖所有静态 verdict 的非冲突与冲突情形）；后者返回 `verdict`、`basis`、`review_required`、`review_reasons`、`missing_info`，在 REVIEW → INCONCLUSIVE 和已裁决路径上都保留 `review_reasons` 与 `missing_info` 的独立副本（非空字符串的 list/tuple，None 视为空，不得与调用方 list 别名），首次未决返回 `REVIEW`/`review_required=True`，独立复核后返回 `INCONCLUSIVE`/`NONE`/`review_required=False` 且保留原因与缺口、可幂等重放。动态 verdict 常量与 `DYNAMIC_VERDICTS` 从 `observations` 导入，不重复定义。
 
 `git add "$P/verdict.py" tests/test_verdict.py && git diff --cached --check && git commit -m 'feat: route conflicting evidence to independent review'`
+
+复审修复另提交（TDD：先加失败测试）：`git add ... && git diff --cached --check && git commit -m 'fix: make evidence review triggers explicit and traceable'`
 
 ### Task 4: 同源汇总、离线输出
 

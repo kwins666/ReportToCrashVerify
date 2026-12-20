@@ -318,6 +318,8 @@ class _JobRecord:
         self.workspace = None
         self.attempt_id = None
         self.attempt_owner_token = None
+        self.project_slot_token = None
+        self.project_slot_generation = None
         self.pending_cleanups = {}
         self.pending_terminal = None
 
@@ -1978,8 +1980,10 @@ class ExecutionJobs:
                     'TIMEOUT', 'CANCELLED', 'BLOCKED')
                     and self._containers_proven_removed(record)
                     and record.workspace_cleanup != 'CLEANUP_PENDING'
+                    and not self._ledger_has_active_attempt(ledger)
                     and self._settle_attempt_authority(record)):
                 _journal.clear_journal(self._run_dir, record.job_id)
+                self._release_project_slot(record)
         except Exception:
             pass
 
@@ -2108,6 +2112,7 @@ class ExecutionJobs:
                 principal=principal, now=now, mode=mode,
                 gate_request=gate_request)
         except Exception:
+            aborted = False
             with self._condition:
                 if self._jobs.get(job_id) is record and not record.terminal:
                     # Unexpected internal failure: fail closed, never leave a
@@ -2126,7 +2131,13 @@ class ExecutionJobs:
                     record.status = 'BLOCKED'
                     record.code = 'INTERNAL_ERROR'
                     record.terminal = True
+                    aborted = True
                     self._condition.notify_all()
+            if (aborted
+                    and self._containers_proven_removed(record)
+                    and record.workspace_cleanup != 'CLEANUP_PENDING'
+                    and not self._ledger_has_active_attempt(record.ledger)):
+                self._release_project_slot(record)
             return self._denial('BLOCKED', 'INTERNAL_ERROR', plan_id=plan_id,
                                 run_id=frozen.run_id,
                                 project_id=frozen.project_id,
@@ -2210,10 +2221,14 @@ class ExecutionJobs:
             },))
 
     def _discard_placeholder(self, record):
+        removed = False
         with self._condition:
             if self._jobs.get(record.job_id) is record and not record.terminal:
                 del self._jobs[record.job_id]
                 self._condition.notify_all()
+                removed = True
+        if removed:
+            self._release_project_slot(record)
 
     def _install_attempt_callbacks(self):
         """Install the controller-owned durable ownership recorder."""
@@ -2229,6 +2244,45 @@ class ExecutionJobs:
             if not callable(getattr(candidate, name, None)):
                 return False
         return True
+
+    def _project_slot_api(self, authority=None):
+        candidate = authority or self._authority
+        for name in ('acquire_project_slot', 'release_project_slot',
+                     'get_project_slot'):
+            if not callable(getattr(candidate, name, None)):
+                return False
+        return True
+
+    def _release_project_slot(self, record):
+        token = getattr(record, 'project_slot_token', None)
+        generation = getattr(record, 'project_slot_generation', None)
+        if (not isinstance(token, str) or type(generation) is not int
+                or generation < 1):
+            return False
+        try:
+            self._authority.release_project_slot(
+                record.project_id, holder_token=token, generation=generation)
+            return True
+        except Exception:
+            return False
+
+    def _release_recorded_slot(self, record):
+        """Release a slot recorded in a trusted attempt mapping."""
+        if not isinstance(record, Mapping):
+            return False
+        project_id = record.get('project_id')
+        token = record.get('project_slot_token')
+        generation = record.get('project_slot_generation')
+        if (not isinstance(project_id, str)
+                or not isinstance(token, str)
+                or type(generation) is not int or generation < 1):
+            return False
+        try:
+            self._authority.release_project_slot(
+                project_id, holder_token=token, generation=generation)
+            return True
+        except Exception:
+            return False
 
     def _lookup_attempt_record(self, attempt_id):
         if isinstance(attempt_id, str):
@@ -2259,6 +2313,7 @@ class ExecutionJobs:
         payload = {
             'job_id': record.job_id,
             'run_id': record.run_id,
+            'project_id': record.project_id,
             'plan_id': record.plan_id,
             'phase': info.get('phase'),
             'container_name': info.get('container_name'),
@@ -2269,6 +2324,9 @@ class ExecutionJobs:
             'cleanup': info.get('cleanup'),
             'started': bool(info.get('started')),
             'owner_token': executor.owner_token,
+            'project_slot_token': getattr(record, 'project_slot_token', None),
+            'project_slot_generation': getattr(
+                record, 'project_slot_generation', None),
         }
         payload['attempt_id'] = info.get('job_id')
         payload['attempt_number'] = record.current_attempt_number
@@ -2319,6 +2377,7 @@ class ExecutionJobs:
                         if (isinstance(tombstone, Mapping)
                                 and tombstone.get('state') == 'RECONCILED'
                                 and tombstone.get('reconciled') is True):
+                            self._release_recorded_slot(tombstone)
                             return {'job_id': job_id, 'cleanup': 'CLEAN',
                                     'reconciled': True, 'code': 'CANCELED',
                                     'executing': False}
@@ -2373,6 +2432,7 @@ class ExecutionJobs:
                 return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
                         'reconciled': False,
                         'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
+            self._release_recorded_slot(record)
             return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
                     'code': 'CANCELED', 'executing': False}
         resource_id = record.get('resource_id')
@@ -2421,6 +2481,7 @@ class ExecutionJobs:
                 return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
                         'reconciled': False,
                         'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
+            self._release_recorded_slot(record)
             return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
                     'code': 'CANCELED', 'executing': False,
                     'workspace_cleanup': 'CLEAN'}
@@ -2532,6 +2593,7 @@ class ExecutionJobs:
         except Exception:
             return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
                     'reconciled': False, 'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
+        self._release_recorded_slot(record)
         return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
                 'code': 'CANCELED', 'executing': False,
                 'workspace_cleanup': workspace_cleanup}
@@ -2542,6 +2604,43 @@ class ExecutionJobs:
         run_id = frozen.run_id
         project_id = frozen.project_id
         recipe_id = frozen.recipe_id
+        if not self._project_slot_api():
+            self._discard_placeholder(record)
+            return self._denial(
+                'BLOCKED', 'PROJECT_SLOT_UNAVAILABLE', plan_id=plan_id,
+                run_id=run_id, project_id=project_id, recipe_id=recipe_id,
+                finding_ids=finding_ids, build_key=record.build_key,
+                test_key=record.test_key)
+        holder_token = 'slot-' + secrets.token_hex(16)
+        try:
+            slot = self._authority.acquire_project_slot(
+                project_id, holder_token=holder_token, job_id=record.job_id,
+                run_id=run_id, plan_id=plan_id)
+        except Exception as exc:
+            self._discard_placeholder(record)
+            code = (getattr(exc, 'code', None)
+                    if getattr(exc, 'code', None) == 'PROJECT_SLOT_BUSY'
+                    else 'PROJECT_SLOT_UNAVAILABLE')
+            return self._denial(
+                'BLOCKED', code, plan_id=plan_id, run_id=run_id,
+                project_id=project_id, recipe_id=recipe_id,
+                finding_ids=finding_ids, build_key=record.build_key,
+                test_key=record.test_key)
+        if (not isinstance(slot, Mapping) or slot.get('state') != 'ACTIVE'
+                or type(slot.get('generation')) is not int
+                or slot.get('generation') < 1):
+            self._discard_placeholder(record)
+            return self._denial(
+                'BLOCKED', 'PROJECT_SLOT_UNAVAILABLE', plan_id=plan_id,
+                run_id=run_id, project_id=project_id, recipe_id=recipe_id,
+                finding_ids=finding_ids, build_key=record.build_key,
+                test_key=record.test_key)
+        with self._condition:
+            record.project_slot_token = holder_token
+            record.project_slot_generation = slot['generation']
+        # Time and ledger high-water are sampled only after the durable project
+        # slot is acquired, so waiting for a busy project cannot reuse stale
+        # authorization time.
         # 1. Independent approval authority + legacy gate, single-use grant.
         current_now = self._read_clock()
         if current_now is None:
@@ -2911,12 +3010,15 @@ class ExecutionJobs:
                     'COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED',
                     'TIMEOUT', 'CANCELLED', 'BLOCKED')
                     and not getattr(record, 'pending_cleanups', None)
-                    and record.workspace_cleanup != 'CLEANUP_PENDING'):
+                    and record.workspace_cleanup != 'CLEANUP_PENDING'
+                    and not self._ledger_has_active_attempt(record.ledger)):
                 if self._settle_attempt_authority(record):
                     try:
                         _journal.clear_journal(self._run_dir, record.job_id)
                     except Exception:
                         pass
+                    else:
+                        self._release_project_slot(record)
             return self._snapshot(record)
 
     # ------------------------------------------------------------------

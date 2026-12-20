@@ -2578,5 +2578,275 @@ class TrustedClockExecutionTests(JobsTestBase):
         self.assertEqual(job.attempts['build'], 1)
 
 
+class ProjectSlotExecutionTests(JobsTestBase):
+    def _shared_run_pair(self, *, same_project=True):
+        first = self.run_harness(run_id='20261220-171701')
+        if same_project:
+            project = None
+        else:
+            project = self.root / 'other-project'
+            shutil.copytree(self.project, project)
+        second = self.run_harness(
+            run_id='20261220-171702', project=project)
+        second.authority = first.authority
+        second.issue()
+        return first, second
+
+    def test_two_managers_same_project_different_runs_only_one_active(self):
+        first, second = self._shared_run_pair()
+        entered = threading.Event()
+        release = threading.Event()
+        active = [0]
+        peak = [0]
+        active_lock = threading.Lock()
+
+        def block_build(_executor, _prepared):
+            with active_lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            entered.set()
+            self.assertTrue(release.wait(5))
+            with active_lock:
+                active[0] -= 1
+
+        first.build_fake.on_run = block_build
+        first_manager = first.jobs()
+        second_manager = second.jobs()
+        box = {}
+
+        def submit_first():
+            try:
+                box['job'] = first.submit(first_manager)
+            except BaseException as exc:  # surfaced after joining the thread
+                box['error'] = exc
+
+        worker = threading.Thread(target=submit_first)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            denied = second.submit(second_manager)
+            self.assertEqual(denied.status, 'BLOCKED')
+            self.assertEqual(denied.code, 'PROJECT_SLOT_BUSY')
+            self.assertFalse(denied.executed)
+            self.assertIsNone(denied.job_id)
+            self.assertEqual(second.build_fake.prepare_count, 0)
+            self.assertEqual(second.build_fake.run_count, 0)
+            self.assertEqual(second.test_fake.run_count, 0)
+            slot = first.authority.get_project_slot(first.project_id)
+            self.assertEqual(slot['state'], 'ACTIVE')
+            self.assertEqual(slot['job_id'], next(iter(first_manager._jobs)))
+            self.assertEqual(slot['run_id'], first.run_id)
+        finally:
+            release.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        if 'error' in box:
+            raise box['error']
+        self.assertEqual(box['job'].status, 'COMPLETED', box['job'].as_dict())
+        self.assertEqual(peak[0], 1)
+        slot = first.authority.get_project_slot(first.project_id)
+        self.assertEqual(slot['state'], 'RELEASED')
+        # The waiting run can proceed after the first one released its slot.
+        allowed = second.submit(second_manager)
+        self.assertEqual(allowed.status, 'COMPLETED', allowed.as_dict())
+        self.assertEqual(
+            first.authority.get_project_slot(first.project_id)['generation'], 2)
+
+    def test_different_projects_run_independently(self):
+        first, second = self._shared_run_pair(same_project=False)
+        self.assertNotEqual(first.project_id, second.project_id)
+        entered = threading.Event()
+        release = threading.Event()
+        first.build_fake.on_run = lambda _executor, _prepared: (
+            entered.set(), self.assertTrue(release.wait(5)))
+        first_manager = first.jobs()
+        second_manager = second.jobs()
+        box = {}
+
+        def submit_first():
+            try:
+                box['job'] = first.submit(first_manager)
+            except BaseException as exc:
+                box['error'] = exc
+
+        worker = threading.Thread(target=submit_first)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            allowed = second.submit(second_manager)
+            self.assertEqual(allowed.status, 'COMPLETED', allowed.as_dict())
+            self.assertEqual(
+                first.authority.get_project_slot(first.project_id)['state'],
+                'ACTIVE')
+        finally:
+            release.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        if 'error' in box:
+            raise box['error']
+        self.assertEqual(box['job'].status, 'COMPLETED', box['job'].as_dict())
+        self.assertEqual(
+            first.authority.get_project_slot(first.project_id)['state'],
+            'RELEASED')
+
+    def test_missing_trusted_project_slot_api_blocks_before_authorization(self):
+        run = self.run_harness()
+        real = run.authority
+
+        class NoSlotAuthority:
+            def __getattr__(self, name):
+                if name in (
+                        'acquire_project_slot', 'release_project_slot',
+                        'get_project_slot'):
+                    raise AttributeError(name)
+                return getattr(real, name)
+
+        job = run.submit(run.jobs(authority=NoSlotAuthority()))
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'PROJECT_SLOT_UNAVAILABLE')
+        self.assertFalse(job.executed)
+        self.assertIsNone(job.lease_id)
+        self.assertEqual(run.build_fake.prepare_count, 0)
+        self.assertEqual(run.build_fake.run_count, 0)
+        self.assertFalse(os.path.lexists(run.ledger_path))
+
+    def test_slot_acquisition_delay_rechecks_clock_before_authorization(self):
+        run = self.run_harness(issue=False)
+        run.issue()
+        manager = run.jobs()
+        original = run.authority.acquire_project_slot
+        jumped = [False]
+
+        def acquire(*args, **kwargs):
+            slot = original(*args, **kwargs)
+            if not jumped[0]:
+                jumped[0] = True
+                run.clock.now = NOW + 3601
+            return slot
+
+        run.authority.acquire_project_slot = acquire
+        denied = run.submit(manager)
+        self.assertTrue(jumped[0])
+        self.assertNotEqual(denied.status, 'COMPLETED')
+        self.assertIsNotNone(denied.code)
+        self.assertEqual(run.build_fake.prepare_count, 0)
+        self.assertEqual(run.build_fake.run_count, 0)
+        backend_state = getattr(run.authority._backend, '_state', {})
+        self.assertEqual(backend_state.get('consumed', {}), {})
+        self.assertEqual(
+            run.authority.get_project_slot(run.project_id)['state'],
+            'RELEASED')
+        # The unconsumed grant is still usable once the trusted clock is
+        # normal again and the slot can be reacquired with a new generation.
+        run.clock.now = NOW
+        allowed = run.submit(run.jobs())
+        self.assertEqual(allowed.status, 'COMPLETED', allowed.as_dict())
+
+    def test_unfinished_cleanup_holds_project_slot_until_reconciled(self):
+        first, second = self._shared_run_pair()
+        first.build_fake.outcomes = ['CLEANUP_PENDING']
+        manager = first.jobs()
+        job = first.submit(manager)
+        self.assertEqual(job.status, 'CLEANUP_PENDING', job.as_dict())
+        slot = first.authority.get_project_slot(first.project_id)
+        self.assertEqual(slot['state'], 'ACTIVE')
+        denied = second.submit(second.jobs())
+        self.assertEqual(denied.status, 'BLOCKED')
+        self.assertEqual(denied.code, 'PROJECT_SLOT_BUSY')
+        reconciled = manager.reconcile(job.job_id)
+        self.assertNotEqual(reconciled.status, 'CLEANUP_PENDING')
+        self.assertEqual(
+            first.authority.get_project_slot(first.project_id)['state'],
+            'RELEASED')
+        allowed = second.submit(second.jobs())
+        self.assertEqual(allowed.status, 'COMPLETED', allowed.as_dict())
+
+    def test_failed_attempt_finalization_holds_slot_and_attempt_ownership(self):
+        run = self.run_harness(run_id='20261220-171701')
+        runner = FakeDockerCliRunner()
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        with mock.patch.object(
+                eb.BudgetLedger, 'finish_attempt',
+                side_effect=OSError('injected ledger finalization failure')):
+            job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED', job.as_dict())
+        self.assertEqual(job.code, 'ATTEMPT_IN_PROGRESS')
+        self.assertFalse(job.build['budget']['finalized'])
+        slot = run.authority.get_project_slot(run.project_id)
+        self.assertEqual(slot['state'], 'ACTIVE')
+        attempt = run.authority.get_attempt(job.job_id)
+        self.assertIsNotNone(attempt)
+        self.assertNotEqual(attempt['state'], 'RECONCILED')
+        ledger = manager._jobs[job.job_id].ledger.snapshot()
+        self.assertIsNotNone(ledger['active_attempt'])
+        self.assertTrue(
+            os.path.lexists(journal_path := (
+                run.run_dir / 'execution' / 'jobs'
+                / (job.job_id + '.runtime.json'))))
+
+    def test_cancelled_job_releases_project_slot_for_other_run(self):
+        first, second = self._shared_run_pair()
+        entered = threading.Event()
+        release = threading.Event()
+        first.build_fake.on_run = lambda _executor, _prepared: (
+            entered.set(), self.assertTrue(release.wait(5)))
+        manager = first.jobs()
+        box = {}
+
+        def submit_first():
+            try:
+                box['job'] = first.submit(manager)
+            except BaseException as exc:
+                box['error'] = exc
+
+        worker = threading.Thread(target=submit_first)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            job_id = next(iter(manager._jobs))
+            manager.cancel(job_id)
+            self.assertEqual(
+                first.authority.get_project_slot(first.project_id)['state'],
+                'ACTIVE')
+        finally:
+            release.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        if 'error' in box:
+            raise box['error']
+        self.assertEqual(box['job'].status, 'CANCELLED', box['job'].as_dict())
+        self.assertEqual(
+            first.authority.get_project_slot(first.project_id)['state'],
+            'RELEASED')
+        allowed = second.submit(second.jobs())
+        self.assertEqual(allowed.status, 'COMPLETED', allowed.as_dict())
+
+    def test_stale_generation_holder_cannot_release_new_project_slot(self):
+        run = self.run_harness(run_id='20261220-171703')
+        manager = run.jobs()
+        job = run.submit(manager)
+        self.assertEqual(job.status, 'COMPLETED', job.as_dict())
+        old_record = manager._jobs[job.job_id]
+        old = run.authority.get_project_slot(run.project_id)
+        self.assertEqual(old['state'], 'RELEASED')
+        new_holder = 'slot-' + 'f' * 32
+        new_job = 'job-' + 'e' * 32
+        acquired = run.authority.acquire_project_slot(
+            run.project_id, holder_token=new_holder, job_id=new_job,
+            run_id='20261220-171704', plan_id=run.plan_id)
+        self.assertEqual(acquired['generation'], old['generation'] + 1)
+        self.assertFalse(manager._release_project_slot(old_record))
+        current = run.authority.get_project_slot(run.project_id)
+        self.assertEqual(current['state'], 'ACTIVE')
+        self.assertEqual(current['holder_token'], new_holder)
+        self.assertEqual(current['generation'], acquired['generation'])
+        run.authority.release_project_slot(
+            run.project_id, holder_token=new_holder,
+            generation=acquired['generation'])
+        self.assertEqual(
+            run.authority.get_project_slot(run.project_id)['state'], 'RELEASED')
+
+
 if __name__ == '__main__':
     unittest.main()

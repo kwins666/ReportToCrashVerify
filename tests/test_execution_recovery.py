@@ -239,6 +239,68 @@ class RealPathDockerRestartTests(unittest.TestCase):
         self.assertEqual(again['cleanup'], 'CLEAN')
         self.assertEqual(len(self.runner.create_commands), before_creates)
 
+    def test_crashed_manager_slot_blocks_new_instances_until_recovery(self):
+        fresh, job_id, container_id = self._interrupt_and_release_locks()
+        active = self.authority.get_project_slot(self.run.project_id)
+        self.assertEqual(active['state'], 'ACTIVE')
+        self.assertEqual(active['job_id'], job_id)
+        self.assertEqual(active['run_id'], self.run.run_id)
+        # A new manager for the crashed run cannot simply acquire a fresh
+        # generation, and a different run of the same project is blocked too.
+        same_run = self.run.submit(fresh)
+        self.assertEqual(same_run.status, 'BLOCKED')
+        self.assertEqual(same_run.code, 'PROJECT_SLOT_BUSY')
+        other = self.case.run_harness(run_id='20261220-171705')
+        other.authority = self.authority
+        other.issue()
+        blocked = other.submit(other.jobs())
+        self.assertEqual(blocked.status, 'BLOCKED')
+        self.assertEqual(blocked.code, 'PROJECT_SLOT_BUSY')
+        self.assertEqual(other.build_fake.prepare_count, 0)
+        self.assertEqual(other.build_fake.run_count, 0)
+        # Only a successful recovery of the old job releases its exact slot.
+        result = fresh.recover(job_id=job_id)
+        self.assertEqual(result['cleanup'], 'CLEAN', result)
+        self.assertNotIn(container_id, self.runner.containers)
+        self.assertEqual(
+            self.authority.get_project_slot(self.run.project_id)['state'],
+            'RELEASED')
+        allowed = other.submit(other.jobs())
+        self.assertEqual(allowed.status, 'COMPLETED', allowed.as_dict())
+
+    def test_legacy_unresolved_attempt_without_slots_blocks_until_recovery(self):
+        fresh, job_id, container_id = self._interrupt_and_release_locks()
+
+        def strip_new_slot_state(state):
+            state.pop('project_slots', None)
+            for attempt in state.get('attempts', {}).values():
+                if isinstance(attempt, dict):
+                    for key in ('project_id', 'project_slot_token',
+                                'project_slot_generation'):
+                        attempt.pop(key, None)
+            return None, state
+
+        fresh._authority._backend.transact(strip_new_slot_state)
+        self.assertIsNone(self.authority.get_project_slot(self.run.project_id))
+        other = self.case.run_harness(run_id='20261220-171706')
+        other.authority = self.authority
+        other.issue()
+        denied = other.submit(other.jobs())
+        self.assertEqual(denied.status, 'BLOCKED')
+        self.assertEqual(denied.code, 'PROJECT_SLOT_BUSY')
+        self.assertEqual(other.build_fake.prepare_count, 0)
+        result = fresh.recover(job_id=job_id)
+        self.assertEqual(result['cleanup'], 'CLEAN', result)
+        self.assertNotIn(container_id, self.runner.containers)
+        attempt = self.authority.get_attempt(job_id)
+        self.assertEqual(attempt['state'], 'RECONCILED')
+        self.assertIsNone(other.authority.get_project_slot(self.run.project_id))
+        allowed = other.submit(other.jobs())
+        self.assertEqual(allowed.status, 'COMPLETED', allowed.as_dict())
+        self.assertEqual(
+            other.authority.get_project_slot(self.run.project_id)['state'],
+            'RELEASED')
+
     def test_normal_completion_keeps_a_reconciled_tombstone(self):
         job = self.run.submit(self.manager)
         self.assertEqual(job.status, 'COMPLETED', job.as_dict())

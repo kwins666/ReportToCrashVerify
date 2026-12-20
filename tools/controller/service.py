@@ -40,6 +40,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import secrets
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -186,7 +187,89 @@ class ControllerService:
 
     def reconcile(self, job_id):
         """Trusted-controller reconciliation; delegates only owned-job cleanup."""
-        return self._executor.reconcile(job_id)
+        result = self._executor.reconcile(job_id)
+        if (isinstance(result, Mapping)
+                and result.get('cleanup') == 'CLEAN'
+                and not result.get('remaining_resource_ids')):
+            self._release_reconciled_project_slot(job_id)
+        return result
+
+    def _release_reconciled_project_slot(self, job_id):
+        finder = getattr(self._authority, 'get_project_slot_by_job', None)
+        if not callable(finder):
+            return False
+        try:
+            slot = finder(job_id)
+        except Exception:
+            return False
+        if (not isinstance(slot, Mapping) or slot.get('state') != 'ACTIVE'
+                or slot.get('job_id') != job_id
+                or slot.get('run_id') != self._run_dir.name
+                or type(slot.get('generation')) is not int
+                or slot.get('generation') < 1
+                or not isinstance(slot.get('project_id'), str)
+                or not isinstance(slot.get('holder_token'), str)):
+            return False
+        lease_id = slot.get('lease_id')
+        if not isinstance(lease_id, str):
+            return False
+        try:
+            lease = self._authority.get_lease(lease_id)
+        except Exception:
+            return False
+        if (not isinstance(lease, Mapping)
+                or lease.get('status') not in ('FINISHED', 'CANCELED')
+                or lease.get('lease_id') != lease_id
+                or lease.get('project_id') != slot['project_id']
+                or lease.get('plan_digest') != slot.get('plan_id')):
+            return False
+        if not self._ledger_has_no_active_attempt(
+                require_binding=True, plan_id=slot.get('plan_id'),
+                lease_id=lease_id):
+            return False
+        try:
+            self._authority.release_project_slot(
+                slot['project_id'], holder_token=slot['holder_token'],
+                generation=slot['generation'])
+            return True
+        except Exception:
+            return False
+
+    def _ledger_has_no_active_attempt(self, *, require_binding=False,
+                                      plan_id=None, lease_id=None):
+        path = self._run_dir / 'execution' / 'ledger.json'
+        if not os.path.lexists(path):
+            return not require_binding
+        try:
+            snapshot = _budget.BudgetLedger.load(
+                self._run_dir, workspace_root=self._workspace_root).snapshot()
+        except Exception:
+            return False
+        if require_binding and (
+                snapshot.get('run_id') != self._run_dir.name
+                or not isinstance(plan_id, str)
+                or snapshot.get('plan_digest') != plan_id
+                or not isinstance(lease_id, str)
+                or snapshot.get('lease_id') != lease_id):
+            return False
+        return not (snapshot.get('status') == _budget.LEDGER_ACTIVE
+                    and snapshot.get('active_attempt') is not None)
+
+    def _service_slot_releasable(self, result):
+        if (not isinstance(result, Mapping)
+                or result.get('cleanup') == 'CLEANUP_PENDING'
+                or result.get('lease_closed') is False):
+            return False
+        budget = result.get('budget')
+        attempt_reserved = (isinstance(budget, Mapping)
+                            and budget.get('attempt_number') is not None)
+        if (isinstance(budget, Mapping)
+                and budget.get('attempt_number') is not None
+                and budget.get('finalized') is not True):
+            return False
+        return self._ledger_has_no_active_attempt(
+            require_binding=attempt_reserved,
+            plan_id=result.get('plan_id'), lease_id=result.get('lease_id'))
 
     def cancel(self, job_id):
         """Trusted-controller cancellation; delegates idempotently by owned job id."""
@@ -465,8 +548,98 @@ class ControllerService:
     # ------------------------------------------------------------------
     # Execute
     # ------------------------------------------------------------------
+    def _project_slot_api(self):
+        for name in ('acquire_project_slot', 'release_project_slot',
+                     'bind_project_slot'):
+            if not callable(getattr(self._authority, name, None)):
+                return False
+        return True
+
     def execute(self, request, *, principal, now, mode='auto',
                 gate_request=None, lease_id=None):
+        """Occupy the project's durable slot around one controller attempt."""
+        if (not isinstance(request, Mapping)
+                or set(request) != {'plan_id', 'intent'}):
+            return self._execute_without_project_slot(
+                request, principal=principal, now=now, mode=mode,
+                gate_request=gate_request, lease_id=lease_id)
+        plan_id = request.get('plan_id')
+        intent = request.get('intent')
+        if (not isinstance(plan_id, str)
+                or re.fullmatch(r'[0-9a-f]{64}', plan_id) is None
+                or not isinstance(intent, str)
+                or intent not in _L1_ACTION_INTENTS
+                or type(lease_id) not in (type(None), str)):
+            return self._execute_without_project_slot(
+                request, principal=principal, now=now, mode=mode,
+                gate_request=gate_request, lease_id=lease_id)
+        try:
+            plan = self._resolve_plan(plan_id)
+        except ControllerError as exc:
+            return self._deny('BLOCKED', exc.code,
+                              plan_id=plan_id, intent=intent)
+        except Exception:
+            return self._deny('BLOCKED', 'PLAN_INVALID',
+                              plan_id=plan_id, intent=intent)
+        if not self._project_slot_api():
+            return self._deny('BLOCKED', 'PROJECT_SLOT_UNAVAILABLE',
+                              plan_id=plan_id, intent=intent)
+        holder_token = 'slot-' + secrets.token_hex(16)
+        try:
+            slot = self._authority.acquire_project_slot(
+                plan.project_id, holder_token=holder_token, job_id=None,
+                run_id=plan.run_id, plan_id=plan.plan_id)
+        except Exception as exc:
+            busy = getattr(exc, 'code', None) == 'PROJECT_SLOT_BUSY'
+            code = 'PROJECT_SLOT_BUSY' if busy else 'PROJECT_SLOT_UNAVAILABLE'
+            extra = {}
+            if busy and lease_id is not None:
+                # A duplicate of the exact lease that owns the slot is still
+                # refused; stay read-only and report the ledger's active
+                # attempt if that is the reason it cannot proceed.
+                try:
+                    current = self._authority.get_project_slot(plan.project_id)
+                    if (isinstance(current, Mapping)
+                            and current.get('state') == 'ACTIVE'
+                            and current.get('lease_id') == lease_id
+                            and current.get('plan_id') == plan.plan_id):
+                        snapshot = _budget.BudgetLedger.load(
+                            self._run_dir,
+                            workspace_root=self._workspace_root).snapshot()
+                        if (snapshot.get('status') == _budget.LEDGER_ACTIVE
+                                and snapshot.get('active_attempt') is not None):
+                            code = 'ATTEMPT_IN_PROGRESS'
+                            extra['lease_closed'] = False
+                except Exception:
+                    pass
+            return self._deny('BLOCKED', code, plan_id=plan_id,
+                              intent=intent, **extra)
+        if (not isinstance(slot, Mapping) or slot.get('state') != 'ACTIVE'
+                or type(slot.get('generation')) is not int
+                or slot.get('generation') < 1):
+            return self._deny('BLOCKED', 'PROJECT_SLOT_UNAVAILABLE',
+                              plan_id=plan_id, intent=intent)
+        slot_info = {
+            'project_id': plan.project_id,
+            'holder_token': holder_token,
+            'generation': slot['generation'],
+        }
+        result = self._execute_without_project_slot(
+            request, principal=principal, now=now, mode=mode,
+            gate_request=gate_request, lease_id=lease_id,
+            project_slot=slot_info)
+        if self._service_slot_releasable(result):
+            try:
+                self._authority.release_project_slot(
+                    plan.project_id, holder_token=holder_token,
+                    generation=slot['generation'])
+            except Exception:
+                pass
+        return result
+
+    def _execute_without_project_slot(self, request, *, principal, now,
+                                      mode='auto', gate_request=None,
+                                      lease_id=None, project_slot=None):
         """Handle one closed plan-id/intent request from the trusted caller."""
         # Closed request validation: only data fields are plan_id and intent.
         if not isinstance(request, Mapping) or set(request) != {'plan_id', 'intent'}:
@@ -675,6 +848,19 @@ class ControllerService:
                 self._deny('BLOCKED', 'PREPARATION_FAILED',
                            plan_id=plan_id, intent=intent), lease_id,
                 ledger=ledger, now=now)
+        if project_slot is not None:
+            try:
+                self._authority.bind_project_slot(
+                    project_slot['project_id'],
+                    holder_token=project_slot['holder_token'],
+                    generation=project_slot['generation'],
+                    job_id=prepared.job_id, lease_id=lease_id)
+            except Exception:
+                return self._abort_before_run(
+                    self._deny('BLOCKED', 'PROJECT_SLOT_UNAVAILABLE',
+                               plan_id=plan_id, intent=intent,
+                               lease_id=lease_id), lease_id,
+                    ledger=ledger, now=now)
 
         current_now = self._read_clock()
         if current_now is None:

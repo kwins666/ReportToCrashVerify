@@ -1857,6 +1857,34 @@ class FakeAuthority:
         self._lease = lease
         self.canceled = []
         self.finished = []
+        self.project_slots = {}
+
+    def acquire_project_slot(self, project_id, *, holder_token, job_id,
+                             run_id, plan_id):
+        slot = {'state': 'ACTIVE', 'generation': 1,
+                'holder_token': holder_token, 'job_id': job_id,
+                'run_id': run_id, 'plan_id': plan_id, 'lease_id': None}
+        self.project_slots[project_id] = slot
+        return copy.deepcopy(slot)
+
+    def bind_project_slot(self, project_id, *, holder_token, generation,
+                          job_id=None, lease_id=None):
+        slot = self.project_slots[project_id]
+        if job_id is not None:
+            slot['job_id'] = job_id
+        if lease_id is not None:
+            slot['lease_id'] = lease_id
+        slot['holder_token'] = holder_token
+        slot['generation'] = generation
+        return copy.deepcopy(slot)
+
+    def release_project_slot(self, project_id, *, holder_token, generation):
+        slot = self.project_slots[project_id]
+        if (slot['holder_token'] != holder_token
+                or slot['generation'] != generation):
+            raise RuntimeError('stale project slot')
+        slot['state'] = 'RELEASED'
+        return copy.deepcopy(slot)
 
     def authorize(self, plan, action, principal, now, **kwargs):
         self.calls.append({'plan': copy.deepcopy(plan), 'action': action,
@@ -2572,12 +2600,18 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(result['remaining_resource_ids'], [CONTAINER_ID])
         self.assertEqual(result['budget']['outcome'], 'COMPLETED')
         self.assertEqual(self.authority.get_lease(result['lease_id'])['status'], 'CANCELED')
+        slot = self.authority.get_project_slot(self.plan_dict['project_id'])
+        self.assertEqual(slot['state'], 'ACTIVE')
+        self.assertEqual(slot['job_id'], result['job_id'])
         reconciled = service.reconcile(result['job_id'])
         self.assertTrue(reconciled['reconciled'])
         self.assertEqual(reconciled['cleanup'], 'CLEAN')
         self.assertEqual(reconciled['remaining_resource_ids'], [])
         self.assertEqual(sim.rm_targets, [CONTAINER_ID, CONTAINER_ID])
         self.assertEqual(sim.containers, {})
+        self.assertEqual(
+            self.authority.get_project_slot(
+                self.plan_dict['project_id'])['state'], 'RELEASED')
 
     def test_build_intent_uses_build_attempt_accounting(self):
         self.issue()
@@ -2684,7 +2718,11 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
         creates = [argv for argv in runner.commands() if argv[:2] == ('docker', 'create')]
         retry = self.run_service(service, intent='test',
                                  lease_id=result['lease_id'])
-        self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
+        self.assertEqual(retry['status'], 'BLOCKED')
+        self.assertEqual(retry['code'], 'PROJECT_SLOT_BUSY')
+        slot = self.authority.get_project_slot(self.plan_dict['project_id'])
+        self.assertEqual(slot['state'], 'ACTIVE')
+        self.assertEqual(slot['job_id'], result['job_id'])
         self.assertFalse(retry['executed'])
         creates_after = [argv for argv in runner.commands()
                          if argv[:2] == ('docker', 'create')]
@@ -3233,6 +3271,135 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
             self.run_dir, workspace_root=self.workspace).snapshot()
         self.assertEqual(snapshot['status'], 'CANCELED')
         self.assertEqual(snapshot['attempts']['test'], 1)
+
+    def test_service_project_slot_busy_blocks_before_authorization(self):
+        self.issue()
+        service = self.make_service()
+        holder = 'slot-' + 'a' * 32
+        acquired = self.authority.acquire_project_slot(
+            self.plan_dict['project_id'], holder_token=holder,
+            job_id='job-' + 'd' * 32, run_id='other-run',
+            plan_id=self.plan_id)
+        result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'PROJECT_SLOT_BUSY')
+        self.assertFalse(result['executed'])
+        self.assertIsNone(result['lease_id'])
+        self.assertEqual(service.executor._records, {})
+        self.authority.release_project_slot(
+            self.plan_dict['project_id'], holder_token=holder,
+            generation=acquired['generation'])
+        allowed = self.run_service(service, intent='test')
+        self.assertEqual(allowed['status'], 'COMPLETED', allowed)
+
+    def test_service_missing_project_slot_api_blocks_without_execution(self):
+        self.issue()
+        real = self.authority
+
+        class NoSlotAuthority:
+            def __getattr__(self, name):
+                if name in (
+                        'acquire_project_slot', 'release_project_slot',
+                        'bind_project_slot', 'get_project_slot'):
+                    raise AttributeError(name)
+                return getattr(real, name)
+
+        executor = ex.SyntheticExecutor()
+        service = self.make_service(
+            executor=executor, authority=NoSlotAuthority())
+        result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'PROJECT_SLOT_UNAVAILABLE')
+        self.assertFalse(result['executed'])
+        self.assertIsNone(result['lease_id'])
+        self.assertEqual(executor._records, {})
+        self.assertFalse(os.path.lexists(self.ledger_path))
+
+    def test_service_transient_plan_read_failure_never_retries_without_slot(self):
+        self.issue()
+        executor = ex.SyntheticExecutor()
+        service = self.make_service(executor=executor)
+        holder = 'slot-' + 'b' * 32
+        acquired = self.authority.acquire_project_slot(
+            self.plan_dict['project_id'], holder_token=holder,
+            job_id='job-' + 'e' * 32, run_id='other-run',
+            plan_id=self.plan_id)
+        original = service._resolve_plan
+        with mock.patch.object(
+                service, '_resolve_plan',
+                side_effect=[OSError('transient read failure'),
+                             original(self.plan_id)]) as patched:
+            result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'PLAN_INVALID')
+        self.assertEqual(patched.call_count, 1)
+        self.assertEqual(executor._records, {})
+        self.assertFalse(result['executed'])
+        slot = self.authority.get_project_slot(self.plan_dict['project_id'])
+        self.assertEqual(slot['state'], 'ACTIVE')
+        self.assertEqual(slot['holder_token'], holder)
+        self.assertEqual(slot['generation'], acquired['generation'])
+
+    def test_service_slot_held_when_attempt_finalization_fails(self):
+        self.issue()
+        service = self.make_service()
+        with mock.patch.object(
+                eb.BudgetLedger, 'finish_attempt',
+                side_effect=OSError('injected attempt finalization failure')):
+            result = self.run_service(service, intent='test')
+        self.assertFalse(result['budget']['finalized'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        slot = self.authority.get_project_slot(self.plan_dict['project_id'])
+        self.assertEqual(slot['state'], 'ACTIVE')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertIsNotNone(snapshot['active_attempt'])
+
+    def test_service_reconcile_holds_slot_if_ledger_cannot_be_read(self):
+        self.issue()
+        executor, runner, sim = make_docker(fail_rm=1)
+        service = self.make_service(executor=executor)
+        result = self.run_service(service)
+        self.assertEqual(result['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(
+            self.authority.get_project_slot(
+                self.plan_dict['project_id'])['state'], 'ACTIVE')
+        with mock.patch.object(
+                eb.BudgetLedger, 'load',
+                side_effect=OSError('injected ledger read failure')):
+            reconciled = service.reconcile(result['job_id'])
+        self.assertEqual(reconciled['cleanup'], 'CLEAN')
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(
+            self.authority.get_project_slot(
+                self.plan_dict['project_id'])['state'], 'ACTIVE')
+        again = service.reconcile(result['job_id'])
+        self.assertEqual(again['cleanup'], 'CLEAN')
+        self.assertEqual(
+            self.authority.get_project_slot(
+                self.plan_dict['project_id'])['state'], 'RELEASED')
+
+    def test_service_reconcile_in_other_run_cannot_release_foreign_slot(self):
+        self.issue()
+        executor, runner, sim = make_docker(fail_rm=1)
+        service = self.make_service(executor=executor)
+        with mock.patch.object(
+                eb.BudgetLedger, 'finish_attempt',
+                side_effect=OSError('injected attempt finalization failure')):
+            result = self.run_service(service)
+        self.assertEqual(
+            self.authority.get_project_slot(
+                self.plan_dict['project_id'])['state'], 'ACTIVE')
+        other_run_dir = self.root / 'other-run'
+        other_run_dir.mkdir(mode=0o700)
+        other = self.make_service(executor=executor)
+        other._run_dir = other_run_dir
+        reconciled = other.reconcile(result['job_id'])
+        self.assertEqual(reconciled['cleanup'], 'CLEAN')
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(
+            self.authority.get_project_slot(
+                self.plan_dict['project_id'])['state'], 'ACTIVE')
 
 
 class LocalFakeControllerServer:

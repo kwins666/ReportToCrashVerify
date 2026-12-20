@@ -113,7 +113,8 @@ MAX_STATE_BYTES = 4 * 1024 * 1024
 KEY_BYTES = 32
 _HEX64_RE = re.compile(r'[0-9a-f]{64}\Z')
 _STATE_KEYS = frozenset({
-    'version', 'grants', 'leases', 'consumed', 'attempts', 'owner_token', 'signature',
+    'version', 'grants', 'leases', 'consumed', 'attempts', 'owner_token',
+    'project_slots', 'signature',
 })
 ATTEMPTS_SECTION = 'attempts'
 
@@ -139,6 +140,7 @@ def _empty_state():
         'leases': {},
         'consumed': {},
         'attempts': {},
+        'project_slots': {},
     }
 
 
@@ -149,7 +151,7 @@ def _canonical_bytes(value):
 
 
 def _payload(state):
-    return {
+    payload = {
         'version': state['version'],
         'grants': state['grants'],
         'leases': state['leases'],
@@ -157,6 +159,9 @@ def _payload(state):
         'attempts': state.get('attempts', {}),
         'owner_token': state.get('owner_token'),
     }
+    if 'project_slots' in state:
+        payload['project_slots'] = state['project_slots']
+    return payload
 
 
 def _sign_state(key, state):
@@ -217,7 +222,7 @@ def _verify_state_document(key, document):
         'leases': document['leases'],
         'consumed': document['consumed'],
     }
-    for extra in ('attempts', 'owner_token'):
+    for extra in ('attempts', 'owner_token', 'project_slots'):
         if extra in document:
             payload[extra] = document[extra]
     try:
@@ -266,6 +271,31 @@ def _verify_state_document(key, document):
                 raise ApprovalError(
                     'APPROVAL_STORE_TAMPERED',
                     'approval store attempt index is invalid')
+    if 'project_slots' in document:
+        if not isinstance(document['project_slots'], Mapping):
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store project slot index is invalid')
+        for project_id, slot in document['project_slots'].items():
+            if (not isinstance(project_id, str)
+                    or _HEX64_RE.fullmatch(project_id) is None
+                    or not isinstance(slot, Mapping)
+                    or slot.get('state') not in ('ACTIVE', 'RELEASED')
+                    or type(slot.get('generation')) is not int
+                    or slot.get('generation', 0) < 1
+                    or not isinstance(slot.get('holder_token'), str)
+                    or re.fullmatch(r'slot-[0-9a-f]{32}',
+                                    slot.get('holder_token', '')) is None
+                    or not (slot.get('job_id') is None
+                            or (isinstance(slot.get('job_id'), str)
+                                and re.fullmatch(r'job-[0-9a-f]{32}',
+                                                 slot.get('job_id')) is not None))
+                    or not isinstance(slot.get('run_id'), str) or not slot.get('run_id')
+                    or not isinstance(slot.get('plan_id'), str)
+                    or _HEX64_RE.fullmatch(slot.get('plan_id', '')) is None):
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store project slot entry is invalid')
     return copy.deepcopy(payload)
 
 
@@ -944,6 +974,171 @@ class ApprovalAuthority:
             token = 'owner-' + secrets.token_hex(16)
             state['owner_token'] = token
             return token, state
+        return self._backend.transact(operation)
+
+    def get_project_slot(self, project_id):
+        """Read the durable per-project execution slot and its generation."""
+        if (not isinstance(project_id, str)
+                or _HEX64_RE.fullmatch(project_id) is None):
+            raise ApprovalError('INVALID_PROJECT_ID', 'project id is invalid')
+        def operation(state):
+            value = state.get('project_slots', {}).get(project_id)
+            return (copy.deepcopy(value)
+                    if isinstance(value, Mapping) else None, None)
+        return self._backend.transact(operation)
+
+    def get_project_slot_by_job(self, job_id):
+        """Locate the uniquely bound project slot for an executor job id."""
+        if (not isinstance(job_id, str)
+                or re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None):
+            raise ApprovalError('INVALID_JOB_ID', 'job id is invalid')
+        def operation(state):
+            for project_id, slot in state.get('project_slots', {}).items():
+                if (isinstance(slot, Mapping)
+                        and slot.get('job_id') == job_id):
+                    bound = copy.deepcopy(dict(slot))
+                    bound['project_id'] = project_id
+                    return bound, None
+            return None, None
+        return self._backend.transact(operation)
+
+    def acquire_project_slot(self, project_id, *, holder_token, job_id,
+                             run_id, plan_id):
+        """Conditionally occupy one project's single execution slot.
+
+        Released records remain as tombstones carrying their generation.
+        A new acquisition increments that generation; a live ACTIVE record is
+        never overwritten and raises PROJECT_SLOT_BUSY.
+        """
+        if (not isinstance(project_id, str)
+                or _HEX64_RE.fullmatch(project_id) is None):
+            raise ApprovalError('INVALID_PROJECT_ID', 'project id is invalid')
+        if (not isinstance(holder_token, str)
+                or re.fullmatch(r'slot-[0-9a-f]{32}', holder_token) is None
+                or not (job_id is None
+                        or (isinstance(job_id, str)
+                            and re.fullmatch(r'job-[0-9a-f]{32}', job_id) is not None))
+                or not isinstance(run_id, str) or not run_id
+                or not isinstance(plan_id, str)
+                or _HEX64_RE.fullmatch(plan_id) is None):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION',
+                                'project slot identity is invalid')
+        def operation(state):
+            slots = state.setdefault('project_slots', {})
+            previous = slots.get(project_id)
+            if isinstance(previous, Mapping) and previous.get('state') == 'ACTIVE':
+                raise ApprovalError(
+                    'PROJECT_SLOT_BUSY',
+                    'project already has an active execution slot')
+            # Stores written before project slots existed may still contain
+            # unresolved attempts.  Attribute them through the signed lease;
+            # missing attribution blocks conservatively until reconciliation.
+            attempts = state.get('attempts', {})
+            leases = state.get('leases', {})
+            if isinstance(attempts, Mapping):
+                for attempt in attempts.values():
+                    if not isinstance(attempt, Mapping):
+                        continue
+                    if (attempt.get('state') == 'RECONCILED'
+                            and attempt.get('reconciled') is True):
+                        continue
+                    lease_id = attempt.get('lease_id')
+                    lease = (leases.get(lease_id)
+                             if isinstance(lease_id, str)
+                             and isinstance(leases, Mapping) else None)
+                    owner_project = (lease.get('project_id')
+                                     if isinstance(lease, Mapping) else None)
+                    if not isinstance(owner_project, str) or _HEX64_RE.fullmatch(
+                            owner_project) is None:
+                        raise ApprovalError(
+                            'PROJECT_SLOT_UNVERIFIED',
+                            'legacy unresolved attempt attribution is missing')
+                    if owner_project == project_id:
+                        raise ApprovalError(
+                            'PROJECT_SLOT_BUSY',
+                            'legacy unresolved attempt still owns the project')
+            generation = 1
+            if isinstance(previous, Mapping):
+                prior = previous.get('generation')
+                if type(prior) is not int or prior < 1:
+                    raise ApprovalError('APPROVAL_STORE_TAMPERED',
+                                        'project slot generation is invalid')
+                generation = prior + 1
+            slot = {
+                'state': 'ACTIVE', 'generation': generation,
+                'holder_token': holder_token, 'job_id': job_id,
+                'run_id': run_id, 'plan_id': plan_id,
+                'lease_id': None,
+            }
+            slots[project_id] = slot
+            return copy.deepcopy(slot), state
+        return self._backend.transact(operation)
+
+    def bind_project_slot(self, project_id, *, holder_token, generation,
+                          job_id=None, lease_id=None):
+        """Attach the actual prepared job/lease to the exact held generation."""
+        if (not isinstance(project_id, str)
+                or _HEX64_RE.fullmatch(project_id) is None):
+            raise ApprovalError('INVALID_PROJECT_ID', 'project id is invalid')
+        if (not isinstance(holder_token, str)
+                or re.fullmatch(r'slot-[0-9a-f]{32}', holder_token) is None
+                or type(generation) is not int or generation < 1):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION',
+                                'project slot identity is invalid')
+        if job_id is not None and (
+                not isinstance(job_id, str)
+                or re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None):
+            raise ApprovalError('INVALID_JOB_ID', 'job id is invalid')
+        if lease_id is not None and (
+                not isinstance(lease_id, str) or not lease_id):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION',
+                                'lease id is invalid')
+        def operation(state):
+            previous = state.setdefault('project_slots', {}).get(project_id)
+            if not isinstance(previous, Mapping):
+                raise ApprovalError('PROJECT_SLOT_NOT_FOUND',
+                                    'project execution slot was not recorded')
+            if (previous.get('holder_token') != holder_token
+                    or previous.get('generation') != generation
+                    or previous.get('state') != 'ACTIVE'):
+                raise ApprovalError('PROJECT_SLOT_STALE',
+                                    'project slot belongs to another owner')
+            updated = copy.deepcopy(dict(previous))
+            if job_id is not None:
+                updated['job_id'] = job_id
+            if lease_id is not None:
+                updated['lease_id'] = lease_id
+            slots = state.setdefault('project_slots', {})
+            slots[project_id] = updated
+            return copy.deepcopy(updated), state
+        return self._backend.transact(operation)
+
+    def release_project_slot(self, project_id, *, holder_token, generation):
+        """Release only the exact holder/generation; old owners cannot steal."""
+        if (not isinstance(project_id, str)
+                or _HEX64_RE.fullmatch(project_id) is None):
+            raise ApprovalError('INVALID_PROJECT_ID', 'project id is invalid')
+        if (not isinstance(holder_token, str)
+                or re.fullmatch(r'slot-[0-9a-f]{32}', holder_token) is None
+                or type(generation) is not int or generation < 1):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION',
+                                'project slot identity is invalid')
+        def operation(state):
+            slots = state.setdefault('project_slots', {})
+            previous = slots.get(project_id)
+            if not isinstance(previous, Mapping):
+                raise ApprovalError('PROJECT_SLOT_NOT_FOUND',
+                                    'project execution slot was not recorded')
+            if (previous.get('holder_token') != holder_token
+                    or previous.get('generation') != generation):
+                raise ApprovalError('PROJECT_SLOT_STALE',
+                                    'project slot belongs to another owner')
+            if previous.get('state') == 'RELEASED':
+                return copy.deepcopy(previous), None
+            updated = copy.deepcopy(dict(previous))
+            updated['state'] = 'RELEASED'
+            slots[project_id] = updated
+            return copy.deepcopy(updated), state
         return self._backend.transact(operation)
 
     def get_attempt(self, job_id):

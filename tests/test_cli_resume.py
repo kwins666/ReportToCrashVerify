@@ -17,6 +17,7 @@ import cli_fingerprints
 import cli_intake
 import cli_reports
 import cli_review
+import execution_journal
 import run_store
 import state
 from observations import record_observation
@@ -311,6 +312,59 @@ class ResumeCliTestCase(unittest.TestCase):
 
 
 class ResumeReadinessTests(ResumeCliTestCase):
+    def _write_execution_journal(self, run_dir, *, state_name='BUILDING'):
+        jobs = Path(run_dir) / 'execution' / 'jobs'
+        jobs.mkdir(parents=True, exist_ok=True)
+        os.chmod(jobs, 0o700)
+        job_id = 'job-' + 'a' * 32
+        path = execution_journal.write_journal(
+            run_dir, job_id, state=state_name, phase='build')
+        return execution_journal.journal_path(run_dir, job_id), path
+
+    def test_resume_exposes_pending_execution_journal_twice_read_only(self):
+        run_dir = self.init_with_finding()
+        journal_path, _doc = self._write_execution_journal(run_dir)
+        before = self.tree_hashes(self.workspace)
+        first = self.call('resume')
+        second = self.call('resume')
+        for reply in (first, second):
+            self.assertTrue(reply['success'], reply['errors'])
+            data = reply['data']
+            self.assertIn('execution_recovery', data)
+            self.assertTrue(data['execution_recovery']['pending'])
+            self.assertIn('EXECUTION_RECOVERY_REQUIRED',
+                          [w.get('code') for w in data['warnings']])
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertTrue(journal_path.is_file())
+
+    def test_resume_reports_malformed_execution_journal_without_mutation(self):
+        run_dir = self.init_with_finding()
+        journal_path, _doc = self._write_execution_journal(run_dir)
+        journal_path.write_text('{broken execution journal', encoding='utf-8')
+        before = self.tree_hashes(self.workspace)
+        reply = self.call('resume', code=3)
+        self.assertFalse(reply['success'])
+        data = reply['data']
+        self.assertFalse(data['valid'])
+        recovery = data['execution_recovery']
+        self.assertFalse(recovery['valid'])
+        self.assertIn('RECOVERY_JOURNAL_INVALID',
+                      [item.get('code') for item in recovery['errors']])
+        self.assertIn('RECOVERY_JOURNAL_INVALID',
+                      [item.get('code') for item in data['errors']])
+        self.assertIn('EXECUTION_RECOVERY_INVALID',
+                      [item.get('code') for item in data['warnings']])
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertTrue(journal_path.is_file())
+
+    def test_resume_without_execution_journal_keeps_legacy_shape(self):
+        self.init_with_finding()
+        reply = self.call('resume')
+        self.assertTrue(reply['success'], reply['errors'])
+        self.assertNotIn('execution_recovery', reply['data'])
+        self.assertNotIn('EXECUTION_RECOVERY_REQUIRED',
+                         [item.get('code') for item in reply['data']['warnings']])
+
     def test_resume_recovers_running_stage_idempotently_and_status_is_read_only(self):
         run_dir = self.init_with_finding()
         state_path = run_dir / 'state.json'

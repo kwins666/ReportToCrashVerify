@@ -2154,7 +2154,7 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
                 if not str(issue.get('check', '')).startswith('report.')]
     readiness = validation.get('readiness') or {
         'pending': [], 'ready': [], 'findings': {}}
-    return {
+    result = {
         'run_id': context['run_id'],
         'status': run_store._overall_status(
             state.load_state(context['state_path'])),
@@ -2175,17 +2175,57 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
     try:
         import execution_journal
         recovery = execution_journal.reconcile_after_restart(context['run_dir'])
-        if recovery.get('pending'):
+        if (recovery.get('pending') or recovery.get('errors')
+                or recovery.get('valid') is False):
             result['execution_recovery'] = recovery
-            result['warnings'] = list(report_only) + [{
-                'code': 'EXECUTION_RECOVERY_REQUIRED',
-                'message': 'an interrupted engineering job requires explicit reconciliation; it was not re-run'}]
-    except Exception:
-        # Legacy/offline runs have no execution journal.  Corruption in one
-        # must not disappear silently when a journal is detectable.
-        pass
+            warnings = list(report_only)
+            if recovery.get('pending'):
+                warnings.append({
+                    'code': 'EXECUTION_RECOVERY_REQUIRED',
+                    'message': 'an interrupted engineering job requires explicit reconciliation; it was not re-run'})
+            if recovery.get('errors') or recovery.get('valid') is False:
+                errors = recovery.get('errors') or [{
+                    'code': 'RECOVERY_JOURNAL_INVALID'}]
+                for issue in errors:
+                    if not isinstance(issue, Mapping):
+                        issue = {'code': 'RECOVERY_JOURNAL_INVALID'}
+                    code = issue.get('code')
+                    if (not isinstance(code, str)
+                            or re.fullmatch(r'[A-Z][A-Z0-9_]*', code) is None):
+                        code = 'RECOVERY_JOURNAL_INVALID'
+                    item = {
+                        'check': 'execution.recovery',
+                        'code': code,
+                        'message': 'execution recovery journal requires explicit inspection',
+                    }
+                    if isinstance(issue.get('job_id'), str):
+                        item['job_id'] = issue['job_id']
+                    result['errors'].append(item)
+                result['valid'] = False
+                warnings.append({
+                    'code': 'EXECUTION_RECOVERY_INVALID',
+                    'message': 'an execution recovery journal is invalid or unsafe and was not trusted'})
+            result['warnings'] = warnings
+    except Exception as exc:
+        # A missing execution journal is legacy/offline compatible; a present
+        # journal that cannot be inspected is an explicit recovery error.
+        code = getattr(exc, 'code', 'RECOVERY_JOURNAL_INVALID')
+        if (not isinstance(code, str)
+                or re.fullmatch(r'[A-Z][A-Z0-9_]*', code) is None):
+            code = 'RECOVERY_JOURNAL_INVALID'
+        result['execution_recovery'] = {
+            'valid': False, 'pending': [], 'recovered': [],
+            'errors': [{'code': code}],
+        }
+        result['valid'] = False
+        result['errors'].append({
+            'check': 'execution.recovery', 'code': code,
+            'message': 'execution recovery journal requires explicit inspection',
+        })
+        result['warnings'] = list(report_only) + [{
+            'code': 'EXECUTION_RECOVERY_INVALID',
+            'message': 'an execution recovery journal is invalid or unsafe and was not trusted'}]
     return result
-
 
 # ---------------------------------------------------------------------------
 # Report export

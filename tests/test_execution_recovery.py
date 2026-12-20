@@ -64,7 +64,12 @@ class RecoveryJournalTests(unittest.TestCase):
         path.write_text(json.dumps(data))
         with self.assertRaises(journal.ExecutionRecoveryError):
             journal.read_journal(self.run, self.job)
-        self.assertEqual(journal.reconcile_after_restart(self.run)['pending'], [])
+        report = journal.reconcile_after_restart(self.run)
+        self.assertEqual(report['pending'], [])
+        self.assertFalse(report['valid'])
+        self.assertEqual(report['errors'],
+                         [{'code': 'RECOVERY_JOURNAL_INVALID',
+                           'job_id': self.job}])
 
     def test_journal_clears_only_existing_private_file(self):
         journal.write_journal(self.run, self.job, state='CANCEL_REQUESTED')

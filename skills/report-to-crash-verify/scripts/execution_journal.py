@@ -164,22 +164,39 @@ def clear_journal(run_dir, job_id: str) -> None:
         path.unlink()
 
 
-def pending_recovery(run_dir) -> list:
-    """Return sorted private recovery journals; never follows symlinks."""
+def _scan_journals(run_dir):
+    """Return (valid journals, bounded malformed/unsafe descriptors)."""
     root = jobs_dir(run_dir)
     if not root.exists():
-        return []
+        return [], []
     if not _private_dir(root):
         raise ExecutionRecoveryError('RECOVERY_JOURNAL_UNSAFE', 'job directory is unsafe')
     result = []
+    errors = []
     for name in sorted(os.listdir(root)):
         if name.endswith('.runtime.json'):
             job_id = name[:-len('.runtime.json')]
             try:
                 result.append(read_journal(run_dir, job_id))
-            except ExecutionRecoveryError:
-                pass
-    return result
+            except ExecutionRecoveryError as exc:
+                code = (exc.code if re.fullmatch(r'[A-Z][A-Z0-9_]*', exc.code)
+                        else 'RECOVERY_JOURNAL_INVALID')
+                error = {'code': code}
+                if re.fullmatch(r'job-[0-9a-f]{32}', job_id):
+                    error['job_id'] = job_id
+                errors.append(error)
+    return result, errors
+
+
+def pending_recovery(run_dir) -> list:
+    """Return sorted private recovery journals; never follows symlinks."""
+    journals, errors = _scan_journals(run_dir)
+    if errors:
+        code = errors[0].get('code', 'RECOVERY_JOURNAL_INVALID')
+        if re.fullmatch(r'[A-Z][A-Z0-9_]*', code) is None:
+            code = 'RECOVERY_JOURNAL_INVALID'
+        raise ExecutionRecoveryError(code, 'recovery journal is invalid')
+    return journals
 
 
 def reconcile_after_restart(run_dir, *, jobs=None, now=None) -> dict:
@@ -194,8 +211,16 @@ def reconcile_after_restart(run_dir, *, jobs=None, now=None) -> dict:
     external programs.
     """
     root = Path(run_dir)
-    journals = pending_recovery(root)
     report = {'valid': True, 'pending': [], 'recovered': [], 'errors': []}
+    try:
+        journals, errors = _scan_journals(root)
+    except ExecutionRecoveryError as exc:
+        report['valid'] = False
+        report['errors'].append({'code': exc.code})
+        return report
+    if errors:
+        report['valid'] = False
+        report['errors'].extend(errors)
     for doc in journals:
         job_id = doc['job_id']
         record = None

@@ -2201,3 +2201,36 @@ class VerdictTransactionTests(ResumeCliTestCase):
             before['findings']['FIND-001']['stages']['judge']['status'])
         self.assertTrue(
             (self.run_dir / 'findings' / 'FIND-002' / 'verdict.json').is_file())
+
+    def test_post_write_failure_restores_state_and_removes_failed_verdict(self):
+        self.init_with_findings(2)
+        self.archive_static('FIND-002')
+        self.archive_dynamic('FIND-002')
+        self.assertEqual(
+            self.call('verdict', 'FIND-002')['data']['status'], 'FINAL')
+        self.archive_static('FIND-001')
+        self.archive_dynamic('FIND-001')
+        before = self.read_state()
+        original_save = cli_review.state.save
+        failed_once = [False]
+
+        def fail_after_write(path, value):
+            result = original_save(path, value)
+            if (Path(path).name == 'state.json' and not failed_once[0]):
+                failed_once[0] = True
+                raise OSError('injected post-write verdict state failure')
+            return result
+
+        with mock.patch.object(
+                cli_review.state, 'save', side_effect=fail_after_write):
+            with self.assertRaises(OSError):
+                cli_review.resolve_verdict(
+                    'FIND-001', project=str(self.project),
+                    run_id=self.run_dir.name, environ=self.env)
+        self.assertTrue(failed_once[0])
+        self.assertEqual(self.read_state(), before)
+        self.assertFalse(
+            (self.run_dir / 'findings' / 'FIND-001' / 'verdict.json').exists())
+        self.assertTrue(
+            (self.run_dir / 'findings' / 'FIND-002' / 'verdict.json').is_file())
+        self.assertTrue(self.call('validate')['data']['valid'])

@@ -50,6 +50,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import execution_budget as _budget
+import execution_journal as _journal
 import execution_plan as _plan
 import execution_policy as _policy
 import policy as _legacy_policy
@@ -1812,6 +1813,11 @@ class ExecutionJobs:
                         'message': 'terminal job state could not be persisted',
                     })
                 self._condition.notify_all()
+        try:
+            if record.status in ('COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED', 'TIMEOUT', 'CANCELLED', 'BLOCKED'):
+                _journal.clear_journal(self._run_dir, record.job_id)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Public submit / execute
@@ -2063,6 +2069,17 @@ class ExecutionJobs:
                                 test_key=record.test_key)
         lease_id = lease['lease_id']
         record.lease_id = lease_id
+        try:
+            self._ensure_jobs_dir()
+            _journal.write_journal(self._run_dir, record.job_id, state='PREPARING',
+                                   plan_id=record.plan_id, lease_id=lease_id)
+        except Exception:
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            return self._denial('BLOCKED', 'RECOVERY_JOURNAL_UNAVAILABLE',
+                                plan_id=plan_id, run_id=run_id,
+                                project_id=project_id, recipe_id=recipe_id,
+                                finding_ids=finding_ids)
         actions = lease.get('actions')
         if (not isinstance(actions, (list, tuple))
                 or _ACTION_BUILD not in actions or _ACTION_TEST not in actions):
@@ -2141,7 +2158,6 @@ class ExecutionJobs:
         if (isinstance(self._build_executor, DockerExecutor)
                 or isinstance(self._test_executor, DockerExecutor)):
             try:
-                self._ensure_jobs_dir()
                 docker_owner = (self._build_executor
                                 if isinstance(self._build_executor, DockerExecutor)
                                 else self._test_executor)
@@ -2169,6 +2185,11 @@ class ExecutionJobs:
                     record, 'BLOCKED', 'WORKSPACE_UNAVAILABLE', False, ledger)
                 return self._snapshot(record)
         # 4. Build phase.
+        try:
+            _journal.write_journal(self._run_dir, record.job_id, state='BUILDING',
+                                   plan_id=plan_id, lease_id=lease_id, phase='build')
+        except Exception:
+            return self._snapshot(record)
         phase = self._run_phase(
             record, 'build', self._build_executor, frozen, plan_dict,
             snapshot_path, limits, ledger, lease, lease_id, principal, now,
@@ -2189,6 +2210,11 @@ class ExecutionJobs:
             return self._snapshot(record)
         # 5. Test phase; authorization is independently rechecked for the
         # 'test' action on the same active lease by _run_phase.
+        try:
+            _journal.write_journal(self._run_dir, record.job_id, state='TESTING',
+                                   plan_id=plan_id, lease_id=lease_id, phase='test')
+        except Exception:
+            return self._snapshot(record)
         phase = self._run_phase(
             record, 'test', self._test_executor, frozen, plan_dict,
             snapshot_path, limits, ledger, lease, lease_id, principal, now,

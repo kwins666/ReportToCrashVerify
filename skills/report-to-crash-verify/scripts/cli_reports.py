@@ -2084,6 +2084,19 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
             'counts': validation['counts'],
         },
     }
+    try:
+        import execution_journal
+        recovery = execution_journal.reconcile_after_restart(context['run_dir'])
+        if recovery.get('pending'):
+            result['execution_recovery'] = recovery
+            result['warnings'] = list(report_only) + [{
+                'code': 'EXECUTION_RECOVERY_REQUIRED',
+                'message': 'an interrupted engineering job requires explicit reconciliation; it was not re-run'}]
+    except Exception:
+        # Legacy/offline runs have no execution journal.  Corruption in one
+        # must not disappear silently when a journal is detectable.
+        pass
+    return result
 
 
 # ---------------------------------------------------------------------------

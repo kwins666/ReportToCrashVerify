@@ -1172,6 +1172,63 @@ class ReportCrashStackMarkdownTests(unittest.TestCase):
                     self.assertNotIn('Sanitizer crash stack', markdown)
 
 
+class ReportCrashStackHtmlTests(unittest.TestCase):
+    """Static HTML/JS contract coverage; these tests do not run a browser."""
+
+    def confirmed_row(self, crash_stack):
+        return {
+            'id': 'FIND-001',
+            'title': 'Sanitizer finding',
+            'final_verdict': 'CONFIRMED',
+            'confirmation_type': 'DYNAMIC_ONLY',
+            'crash_stack': crash_stack,
+        }
+
+    def test_interactive_html_renders_crash_stack_only_through_text_nodes(self):
+        crash_stack, _, _ = crash_stack_valid_case(249)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        document = render([row])['html']
+        script = js_script(document)
+        for token in (
+                'function crashStackText(stack)',
+                'function crashStackSourceText(stack)',
+                'function appendCrashStack(panel, row)',
+                'pre.textContent = crashStackText(crashStack)',
+                'appendCrashStack(panel, row);',
+                'if (!isObject(row.crash_stack)) return;',
+                "if (omitted > 0) lines.push('... ' + omitted + ' frames omitted ...');",
+                '.crash-stack { white-space: pre-wrap; overflow-wrap: anywhere; }'):
+            with self.subTest(token=token):
+                self.assertIn(token, document if token.startswith('.')
+                              else script)
+        for forbidden in ('innerHTML', 'outerHTML', 'insertAdjacentHTML',
+                          'document.write'):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, document)
+        self.assertNotIn(crash_stack['error_text'], script)
+        self.assertNotIn(crash_stack['summary_text'], script)
+        open_detail = re.search(
+            r'function openDetail\(rowId, trigger\) \{(.*?)\n  \}',
+            script, re.DOTALL).group(1)
+        evidence = open_detail.index(
+            "addTextList(panel, 'Evidence and log references'")
+        appended = open_detail.index('appendCrashStack(panel, row);')
+        fields = open_detail.index('var dataSection = ')
+        self.assertLess(evidence, appended)
+        self.assertLess(appended, fields)
+
+    def test_hostile_frame_text_stays_inside_the_script_safe_data_block(self):
+        crash_stack, _, _ = crash_stack_valid_case(10)
+        crash_stack = deepcopy(crash_stack)
+        hostile = '    #0 0x0 in <script>alert("x")</script> & `tick`'
+        crash_stack['head_frames'][0] = hostile
+        document = render([self.confirmed_row(crash_stack)])['html']
+        self.assertNotIn('<script>alert', document)
+        self.assertEqual(document.count('<script'), 2)
+        self.assertIn('\\u003cscript\\u003ealert', document)
+        self.assertIn('function crashStackText(stack)', js_script(document))
+
+
 class ReportTemplateSourceTests(unittest.TestCase):
     def test_templates_are_static_offline_and_html_has_one_data_slot(self):
         templates = (Path(report_module.__file__).resolve().parent.parent

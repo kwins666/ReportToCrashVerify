@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
@@ -12,6 +13,7 @@ import cli_reports
 import cli_support
 import dimensions
 import report_zh
+from test_crash_stack import valid_case as crash_stack_valid_case
 from test_cli_resume import ResumeCliTestCase
 
 
@@ -67,6 +69,75 @@ class LocalizedReportTests(unittest.TestCase):
                                           'evidence_refs': ['evidence/<x>']}, {'dimensions': {}})
         self.assertNotIn('<script>alert(1)</script>', html)
         self.assertIn('&lt;script&gt;', html)
+
+
+class LocalizedCrashStackReportTests(unittest.TestCase):
+    def confirmed_row(self, crash_stack=None):
+        row = {
+            'id': 'FIND-001',
+            'title': 'Sanitizer finding',
+            'final_verdict': 'CONFIRMED',
+            'confirmation_type': 'DYNAMIC_ONLY',
+        }
+        if crash_stack is not None:
+            row['crash_stack'] = crash_stack
+        return row
+
+    def test_summary_and_detail_render_bounded_localized_crash_stack(self):
+        crash_stack, _, _ = crash_stack_valid_case(249)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        pages = {
+            'summary': report_zh.render_summary(
+                [row], {'total_records': 1},
+                metadata={'run_id': 'RUN-001'}),
+            'finding': report_zh.render_finding(row, {'dimensions': {}}),
+        }
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                self.assertIn('Sanitizer 崩溃栈', page)
+                self.assertIn(crash_stack['error_text'], page)
+                self.assertIn(crash_stack['head_frames'][0], page)
+                self.assertIn(crash_stack['tail_frames'][0], page)
+                self.assertIn(crash_stack['tail_frames'][-1], page)
+                self.assertIn(crash_stack['summary_text'], page)
+                self.assertIn('…… 省略 219 帧 ……', page)
+                self.assertIn(crash_stack['source_log_ref'], page)
+                for span in crash_stack['source_spans']:
+                    label = f"{span['part']} {span['start_line']}"
+                    if span['end_line'] != span['start_line']:
+                        label += f"-{span['end_line']}"
+                    self.assertIn(label, page)
+                for index in range(20, 239):
+                    self.assertNotIn(f'#{index} ', page)
+                self.assertNotIn('CALLBACK skip=1', page)
+                self.assertIn('white-space:pre-wrap', page)
+
+    def test_hostile_frame_text_is_escaped_in_both_chinese_views(self):
+        crash_stack, _, _ = crash_stack_valid_case(10)
+        crash_stack = deepcopy(crash_stack)
+        crash_stack['head_frames'][0] = (
+            '    #0 0x0 in <script>alert("x")</script> & `tick`')
+        row = self.confirmed_row(crash_stack)
+        pages = (
+            report_zh.render_summary([row], {'total_records': 1}),
+            report_zh.render_finding(row, {'dimensions': {}}),
+        )
+        for page in pages:
+            self.assertNotIn('<script>alert', page)
+            self.assertIn(
+                '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;', page)
+            self.assertIn('&amp; `tick`', page)
+
+    def test_rows_without_a_crash_stack_mapping_have_no_section(self):
+        for value in (None, 'text', [], 7, {}, {'error_text': 'x'}):
+            with self.subTest(crash_stack=value):
+                row = self.confirmed_row(value)
+                pages = (
+                    report_zh.render_summary([row], {'total_records': 1}),
+                    report_zh.render_finding(row, {'dimensions': {}}),
+                )
+                for page in pages:
+                    self.assertNotIn('Sanitizer 崩溃栈', page)
 
 
 class LocalizedReportRollbackTests(ResumeCliTestCase):

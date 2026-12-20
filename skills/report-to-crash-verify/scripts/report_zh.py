@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import html
 import json
+from collections.abc import Mapping
+
+from crash_stack import format_excerpt
 
 LABELS = {
     'CONFIRMED': '已确认', 'LIKELY_TRUE': '可能成立', 'INCONCLUSIVE': '证据不足',
@@ -36,6 +39,42 @@ def display(value):
     return LABELS.get(value, '—' if value is None else str(value))
 
 
+def _crash_stack_section(row):
+    """Render a reviewed crash-stack excerpt as escaped, wrapped HTML."""
+    value = row.get('crash_stack')
+    if not isinstance(value, Mapping):
+        return ''
+    try:
+        excerpt = format_excerpt(
+            value, omitted_label='…… 省略 {count} 帧 ……')
+    except (KeyError, TypeError, AttributeError):
+        return ''
+    caption = '来源：' + str(value.get('source_log_ref'))
+    labels = []
+    spans = value.get('source_spans')
+    if isinstance(spans, (list, tuple)):
+        for span in spans:
+            if not isinstance(span, Mapping):
+                continue
+            part = span.get('part')
+            start = span.get('start_line')
+            end = span.get('end_line')
+            if part is None or start is None:
+                continue
+            label = f'{part} {start}'
+            if end is not None and end != start:
+                label += f'-{end}'
+            labels.append(label)
+    if labels:
+        caption += '（' + '；'.join(labels) + '）'
+    return (
+        '<section class="crash-stack-section">'
+        '<h4>Sanitizer 崩溃栈</h4>'
+        f'<pre>{_esc(excerpt)}</pre>'
+        f'<p class="muted">{_esc(caption)}</p>'
+        '</section>')
+
+
 def render_summary(rows, summary, *, metadata=None, dimensions=None):
     rows = list(rows)
     dimensions = dimensions or {}
@@ -45,7 +84,8 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
         '<title>离线验证报告</title><style>',
         'body{font-family:system-ui,-apple-system,sans-serif;margin:2rem auto;max-width:75rem;line-height:1.6;padding:0 1rem}',
         'table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #ccd5e0;padding:.4rem;text-align:left;vertical-align:top}',
-        'code{background:#eef2f7;padding:.1rem .25rem;border-radius:.2rem}@media print{body{margin:0}}',
+        'code{background:#eef2f7;padding:.1rem .25rem;border-radius:.2rem}',
+        'pre{white-space:pre-wrap;overflow-wrap:anywhere}@media print{body{margin:0}}',
         '</style></head><body><main><h1>离线验证报告</h1>',
         f'<p>运行 <code>{_esc(metadata.get("run_id") if metadata else None)}</code> · 证据裁决库 v0.3</p>',
         '<h2>总览</h2><table><tbody>',
@@ -85,7 +125,9 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
                              ('版本', row.get('version')),
                              ('证据引用', row.get('evidence_refs'))):
             html_parts.append(f'<tr><th>{_esc(label)}</th><td>{_esc(value)}</td></tr>')
-        html_parts.append('</tbody></table></section>')
+        html_parts.append('</tbody></table>')
+        html_parts.append(_crash_stack_section(row))
+        html_parts.append('</section>')
     html_parts.append('<p>本报告由离线证据生成；未执行的验证不表示已通过。打印或另存为 PDF 是浏览器派生的副本。</p>')
     html_parts.append('</main></body></html>\n')
     return ''.join(html_parts)
@@ -96,7 +138,7 @@ def render_finding(row, dimension):
     title = str(row.get('title') or '')
     body = ['<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width, initial-scale=1">',
-            f'<title>{_esc(row.get("id"))} · {_esc(title)}</title><style>body{{font-family:system-ui,sans-serif;margin:2rem auto;max-width:70rem;line-height:1.7;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ccd5e0;padding:.5rem;text-align:left}}@media print{{body{{margin:0}}}}</style></head><body><main>',
+            f'<title>{_esc(row.get("id"))} · {_esc(title)}</title><style>body{{font-family:system-ui,sans-serif;margin:2rem auto;max-width:70rem;line-height:1.7;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ccd5e0;padding:.5rem;text-align:left}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}@media print{{body{{margin:0}}}}</style></head><body><main>',
             f'<p><a href="../summary.html">返回总览</a></p><h1>{_esc(row.get("id"))} · {_esc(title)}</h1>',
             '<h2>结论摘要</h2><p>综合裁决：' + _esc(display(row.get('final_verdict'))) + ' / ' + _esc(row.get('final_verdict') or '未完成') + '。确认依据：' + _esc(display(row.get('confirmation_type'))) + '。</p>',
             '<p>版本适用性：' + _esc(display((d.get('version_applicability') or {}).get('status'))) + '。静态审查：' + _esc(display((d.get('static_review') or {}).get('status'))) + '。动态执行：' + _esc(display((d.get('dynamic_execution') or {}).get('status'))) + '。</p>',
@@ -107,7 +149,9 @@ def render_finding(row, dimension):
     body.append('</tbody></table><h2>证据与引用</h2><ul>')
     for ref in row.get('evidence_refs') or []:
         body.append(f'<li><code>{_esc(ref)}</code></li>')
-    body.append('</ul><p>未执行或证据不足均如实保留；证据完整性不代表漏洞不存在。</p></main></body></html>\n')
+    body.append('</ul>')
+    body.append(_crash_stack_section(row))
+    body.append('<p>未执行或证据不足均如实保留；证据完整性不代表漏洞不存在。</p></main></body></html>\n')
     return ''.join(body)
 
 

@@ -96,6 +96,7 @@ button:hover { background: var(--track); }
 .detail-section li { white-space: pre-wrap; overflow-wrap: anywhere; }
 .description { white-space: pre-wrap; overflow-wrap: anywhere; }
 .json-view { max-height: 30rem; overflow: auto; margin-top: 0.25rem; }
+.crash-stack { white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 700px) {
   main { padding: 0.8rem; }
   .chart-row { grid-template-columns: 1fr 3rem; }
@@ -689,6 +690,52 @@ button:hover { background: var(--track); }
     panel.appendChild(section);
   }
 
+  function crashStackText(stack) {
+    var lines = [];
+    var head = Array.isArray(stack.head_frames) ? stack.head_frames : [];
+    var tail = Array.isArray(stack.tail_frames) ? stack.tail_frames : [];
+    var omitted = Number(stack.omitted_frames);
+    var i;
+    if (stack.error_text !== undefined && stack.error_text !== null) lines.push(String(stack.error_text));
+    for (i = 0; i < head.length; i += 1) lines.push(String(head[i]));
+    if (omitted > 0) lines.push('... ' + omitted + ' frames omitted ...');
+    for (i = 0; i < tail.length; i += 1) lines.push(String(tail[i]));
+    if (stack.summary_text !== undefined && stack.summary_text !== null) lines.push(String(stack.summary_text));
+    return lines.join('\n');
+  }
+
+  function crashStackSourceText(stack) {
+    var labels = [];
+    var spans = Array.isArray(stack.source_spans) ? stack.source_spans : [];
+    var i;
+    var span;
+    var label;
+    for (i = 0; i < spans.length; i += 1) {
+      span = spans[i];
+      if (!isObject(span)) continue;
+      label = displayText(span.part) + ' ' + displayText(span.start_line);
+      if (span.end_line !== undefined && span.end_line !== null && String(span.end_line) !== String(span.start_line)) {
+        label += '-' + displayText(span.end_line);
+      }
+      labels.push(label);
+    }
+    var caption = 'Source: ' + displayText(stack.source_log_ref);
+    if (labels.length) caption += ' (' + labels.join('; ') + ')';
+    return caption;
+  }
+
+  function appendCrashStack(panel, row) {
+    if (!isObject(row.crash_stack)) return;
+    var crashStack = row.crash_stack;
+    var section = element('section', 'detail-section');
+    section.appendChild(element('h4', null, 'Sanitizer crash stack'));
+    var pre = element('pre', 'crash-stack');
+    pre.textContent = crashStackText(crashStack);
+    section.appendChild(pre);
+    section.appendChild(element('p', 'muted', crashStackSourceText(crashStack)));
+    panel.appendChild(section);
+  }
+
   function verdictCard(title, verdict, status, reason) {
     var card = element('section', 'verdict-card');
     card.appendChild(element('h4', null, title));
@@ -779,6 +826,7 @@ button:hover { background: var(--track); }
     addTextList(panel, 'Counter evidence', collectFields(row, ['counter_evidence', 'counter', 'counterEvidence']));
     addTextList(panel, 'Unknowns and limitations', collectFields(row, ['unknowns', 'unknown', 'limitations', 'limitation', 'missing_info', 'static_limitation', 'dynamic_limitation', 'review_reasons']));
     addTextList(panel, 'Evidence and log references', collectReferences(row));
+    appendCrashStack(panel, row);
 
     var dataSection = element('section', 'detail-section');
     dataSection.appendChild(element('h4', null, 'Available row fields'));

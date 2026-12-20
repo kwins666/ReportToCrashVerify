@@ -17,13 +17,13 @@ Work in `${PROJECT_ROOT}/.worktrees/v0.3-docker-validation` on `feature/v0.3-doc
 Use `.venv/bin/python`. A targeted test command is:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -p 'test_crash_stack.py' -v
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/skills/report-to-crash-verify/scripts" .venv/bin/python -m unittest discover -s tests -p 'test_crash_stack.py' -v
 ```
 
 The full-suite command is:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -q
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/skills/report-to-crash-verify/scripts" .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -q
 ```
 
 The path `bench/` is under the main worktree, not this branch. Do not edit the published run in `bench/` until Task 6's acceptance steps; the review run is evidence, not a fixture for unit tests.
@@ -124,13 +124,13 @@ def format_excerpt(value, *, omitted_label="... {count} frames omitted ..."):
 
 `frame_layout` rejects booleans/non-integers and zero. For `total <= 20`, show all frames in `head_frames`; for `21..30`, show 20 at the head and the remainder at the tail with zero omitted; for `>30`, show exactly 20 head and 10 tail and omit the rest.
 
-`validate_record_crash_stack` is a no-op when `dynamic.crash_stack` is absent. When present, it enforces all of the following, raising `ValueError` with a specific message:
+`validate_record_crash_stack` is a no-op when `dynamic.crash_stack` is absent. It also rejects `crash_stack` on any nested `dynamic.observations` control entry even when the primary entry has none. When the primary field is present, it enforces all of the following, raising `ValueError` with a specific message:
 
 - `dynamic.dynamic_verdict == "REPRODUCED"`, `dynamic.related is True`, and `source_log_ref` is in `dynamic.log_refs`.
 - The named artifact exists in the supplied ref-to-bytes mapping, decodes as UTF-8, and is read with ordinary line boundaries for 1-based inclusive spans. Span bounds are valid; `source_spans` has the ordered parts `error`, optional `head` (always), optional `tail` only when `tail_frames` is nonempty, and `summary`. Roles are unique and ranges do not overlap/reverse.
 - `error_text`, `summary_text`, each head frame and each tail frame equal their cited source lines exactly. Frame entries and the error/summary strings are single-source-line strings.
 - `sanitizer` is nonempty and appears in the two diagnostic lines; `error_text` has the sanitizer's `ERROR: <name>:` diagnostic and `summary_text` begins with `SUMMARY:` and names the same sanitizer. This prevents ordinary log text from being relabelled as a sanitizer stack.
-- Each frame line matches `^\s*#(\d+)\s` with the consecutive expected frame number. The first head frame is `#0`. The last tail frame is `#(total_frames - 1)`. For a displayed tail, its numbers continue the sequence.
+- Each frame line matches `^\s*#(\d+)\s` with the consecutive expected frame number. The first head frame is `#0`. The last tail frame is `#(total_frames - 1)`. For a displayed tail, its numbers continue the sequence. Every frame-like line between the ERROR and SUMMARY spans must equal the cited head + omitted gap + tail sequence: an extra uncited frame before the head or after the tail cannot hide behind an undercounted `total_frames`/absent tail.
 - `total_frames == len(head_frames) + len(tail_frames) + omitted_frames` and equals `frame_layout(total_frames)`'s head/tail/omitted counts. For a gap, the source lines strictly between the head and tail spans are exactly the omitted consecutive frame lines; the count is not merely trusted from the JSON. For an unomitted tail, the spans are adjacent.
 - The sum of the UTF-8 byte lengths of the selected strings is at most `MAX_EXCERPT_BYTES`. Never truncate a stored frame.
 
@@ -164,7 +164,7 @@ In a new class near `EvidenceArchiveTests`, overwrite `logs/run.txt` through `wr
 
 Then make one bad field value (start with a one-character mismatch in `head_frames[0]`) and call `self.evidence(bad, name="bad.json", code=2)`. Assert `BAD_ARGUMENTS`, a message naming the crash-stack provenance problem, no archive under the bad id, and no change to the state. Also test `LIKELY`/control-like input: a non-`REPRODUCED` or non-related dynamic record is rejected even if its text/spans look structurally valid. A record without `crash_stack` still archives exactly as before.
 
-Finally test reload protection: after archiving a valid record, tamper the archived `record.json` and rewrite its manifest's `record_sha256`/`record_size` to the tampered canonical record while leaving the original valid blob. The archive's digests are self-consistent, but `cli_review._inspect_archive` must set `valid=False` and `cli_review.load_archived_record` must refuse it. This proves validation is not only an input-time check.
+Finally test reload protection: after archiving a valid record, tamper the archived `record.json` and rewrite its manifest's `record_sha256`/`record_size` to the tampered canonical record while leaving the original valid blob. Write that altered manifest with the same canonical serializer (`state._serialize` or equivalent), not plain `json.dumps`, so the canonical-manifest check cannot pass for the wrong reason. Include a control assertion that an untouched pair still validates or that the provenance validator is reached. The tampered archive's digests are self-consistent, but `cli_review._inspect_archive` must set `valid=False` and `cli_review.load_archived_record` must refuse it. This proves validation is not only an input-time check.
 
 **Step 2: Run the new tests and verify they fail because the archive accepts bad excerpts.**
 
@@ -243,7 +243,7 @@ git commit -m "feat: project reviewed crash stacks only for confirmed reports"
 
 **Step 1: Add failing renderer tests with a structured fixture in `test_report.py`.**
 
-With `render([row])`, where the row has `final_verdict: CONFIRMED` and a 249-frame crash stack, assert `md` contains a `Sanitizer crash stack` section, the `ERROR` line, frame `#0`, the exact marker `... 219 frames omitted ...`, frame `#248`, the `SUMMARY` line, the source log ref and its line spans. Assert the complete middle range (`#20` through `#238`) is not present, and assert a sentinel line from the larger test log that was not copied into `crash_stack` is absent. `render_finding(row)["md"]` must include the same block.
+With `render([row])`, where the row has `final_verdict: CONFIRMED` and a 249-frame crash stack, assert `md` contains a `Sanitizer crash stack` section, the `ERROR` line, frame `#0`, the exact marker `... 219 frames omitted ...`, frame `#248`, the `SUMMARY` line, the source log ref and its line spans. Assert the complete middle range (`#20` through `#238`) is not present, and assert a sentinel line from the larger test log that was not copied into `crash_stack` is absent. The single-finding `render_finding(row)` returns a Markdown **string** directly and must contain the same block; do not index it as a mapping or change its return type.
 
 Test short inputs: a 10-frame stack emits all 10 with no omission marker; a 25-frame stack emits 20 head and 5 tail with no omission marker. Include a frame containing `<script>`/HTML and backticks; assert Markdown has an HTML-escaped code-fenced literal and no raw `<script>` markup. Assert `json.loads(render([row])["json"])["rows"][0]["crash_stack"]` equals the structured input exactly.
 
@@ -251,7 +251,7 @@ Test short inputs: a 10-frame stack emits all 10 with no omission marker; a 25-f
 
 **Step 3: Add one Markdown helper built on `crash_stack.format_excerpt`.**
 
-In `report.py`, import the new module. Generalize the safe dynamically sized fence used by `_md_fenced_json` into a text helper: HTML-escape the assembled text with `quote=False`, choose a backtick fence longer than any backtick run in it, and wrap as a `text` fenced block. Do not split lines into inline Markdown and do not put stack text into HTML markup. Build a section that shows the heading `Sanitizer crash stack`, the fenced excerpt, and a plain escaped source caption listing `source_log_ref` and the line span roles (`error 543`, `head 544-563`, etc.). This is the only place that assembles the omission marker for English: call `format_excerpt(crash_stack, omitted_label="... {count} frames omitted ...")`.
+In `report.py`, import the new module. Generalize the safe dynamically sized fence used by `_md_fenced_json` into a text helper: HTML-escape the assembled text with `quote=False`, choose a backtick fence of `max(3, longest_run + 1)` so it is longer than any backtick run in it, and wrap as a `text` fenced block. Do not split lines into inline Markdown and do not put stack text into HTML markup. Build a section that shows the heading `Sanitizer crash stack`, the fenced excerpt, and a source caption listing `source_log_ref` and the line span roles (`error 543`, `head 544-563`, etc.). The **whole caption**, including the untrusted `source_log_ref` and backticks/autolink-like text such as ``logs/www.example.com/a`b.log``, must pass through `_md_text`, not merely HTML escaping. This is the only place that assembles the omission marker for English: call `format_excerpt(crash_stack, omitted_label="... {count} frames omitted ...")`.
 
 In `_markdown`, after the existing `- References:` line for each row that has a `crash_stack` mapping, append the section. Add a `{{CRASH_STACK}}` placeholder to `templates/finding.md` between `{{REFERENCES}}` and `## Available row data`; in `render_finding`, set it to the section for rows with the field and to an empty string otherwise. Keep the existing title/text escaping helpers for source metadata. Do not depend on `final_verdict` again at this rendering layer: the projection is the gate, and the low-level renderer contract accepts already-allowlisted public rows.
 
@@ -277,7 +277,7 @@ git commit -m "feat: render bounded sanitizer stack excerpts in Markdown reports
 
 In `test_report.py`, use the confirmed row fixture and assert the interactive HTML template includes safe rendering hooks such as `function crashStackText(stack)`, `function appendCrashStack(panel, row)`, `pre.textContent = crashStackText(crashStack)`, and a call to `appendCrashStack(panel, row)` inside `openDetail`. Assert the crash text is not interpolated into raw HTML with `innerHTML`; the existing forbidden-token test must stay green. HTML source must not contain an unescaped `<script>` payload supplied as a frame line. Since this suite does not execute a browser, describe this as static HTML/JS contract coverage, not browser acceptance.
 
-In `test_zreport_zh.py`, call `report_zh.render_summary` and `report_zh.render_finding` on a row with the real-shaped 249-frame fixture. Assert both contain `Sanitizer 崩溃栈`, `ERROR`, `#0`, the localized marker `…… 省略 219 帧 ……`, `#248`, `SUMMARY`, the source reference and span numbers. Assert frames `#20`..`#238` are omitted and HTML-special characters in one frame are escaped. Assert a row without `crash_stack` has no new heading and existing Chinese output is otherwise unchanged.
+In `test_zreport_zh.py`, call `report_zh.render_summary` and `report_zh.render_finding` on a row with the real-shaped 249-frame fixture. Assert both contain `Sanitizer 崩溃栈`, `ERROR`, `#0`, the localized marker `…… 省略 219 帧 ……`, `#248`, `SUMMARY`, the source reference and span numbers. Assert frames `#20`..`#238` are omitted and HTML-special characters in one frame are escaped. Assert a row without `crash_stack` has no new heading. Do not assert byte-identical old HTML: adding CSS/JS/template code may make every pre-existing report artifact stale until `rtc report` regenerates it. For direct low-level calls with a malformed non-mapping `crash_stack`, guard with `isinstance(..., Mapping)` rather than raising an unindexed `KeyError`/`TypeError`.
 
 **Step 2: Run the report tests and see the new assertions fail.**
 
@@ -305,12 +305,14 @@ git commit -m "feat: render reviewed crash stacks in HTML and Chinese reports"
 - Modify: `skills/report-to-crash-verify/references/dynamic-testing.md`
 - Modify: `skills/report-to-crash-verify/agents/test-reviewer.md`
 - Modify: `skills/report-to-crash-verify/SKILL.md`
+- Modify: `skills/report-to-crash-verify/references/evidence-review.md`
+- Modify: `skills/report-to-crash-verify/scripts/cli_reports.py` module docstring
 - Modify: `docs/design-v0.3.md` and/or `docs/usage.md` where the current public-row/report contract is described
 - No production verification logs are committed; acceptance updates artifacts under the main worktree's `bench/`.
 
 **Step 1: Update the written contract without contradicting existing redaction rules.**
 
-In `report-generation.md`, change the absolute “logs, evidence prose ... never embedded” wording to state the narrow exception: only the reviewed structured `crash_stack` excerpt is projected, only for a current trusted `CONFIRMED` verdict, and all other raw logs/prose remain excluded. Document the exact field, caps (20/10/30-boundary rule), optionality, no-scanning rule, line provenance, and that a missing field is not a negative verdict. Keep the redaction warning: reviewer attests the selected lines are safe to publish; escaping is not sanitization.
+In `report-generation.md`, change the absolute “logs, evidence prose ... never embedded” wording to state the narrow exception: only the reviewed structured `crash_stack` excerpt is projected, only for a current trusted `CONFIRMED` verdict, and all other raw logs/prose remain excluded. Document the exact field, caps (20/10/30-boundary rule), optionality, no-scanning rule, line provenance, and that a missing field is not a negative verdict. Keep the redaction warning: reviewer attests the selected lines are safe to publish; escaping is not sanitization. Also update the inaccurate no-raw-log statements in `cli_reports.py`'s module docstring and `references/evidence-review.md` so all descriptions agree that the narrowly validated `crash_stack` display field is the sole excerpt exception. Template/CSS changes may make existing report artifacts stale; `rtc report` regenerates them and is the intended upgrade path.
 
 In `dynamic-testing.md` and `agents/test-reviewer.md`, add an actionable instruction for a reproducing sanitizer observation: include the optional field only for the primary reproduced, related observation; choose exact source lines; use `ERROR`, first up-to-20 frames, optional last-up-to-10, `SUMMARY`; state all/counts and spans; do not copy callback logs, raw URLs, unrelated output, or reword frames. Explain that the CLI rejects mismatched source lines/counts and that a control run cannot carry the field. In `SKILL.md` add a short report-contract note. Update the existing design/usage contract sentences found by `grep -RIn "never embedded\|raw logs\|not projected" docs skills/report-to-crash-verify` only where they are made inaccurate by the exception.
 
@@ -320,14 +322,17 @@ Run the docs-focused tests already present and inspect the diff. Commit:
 git add skills/report-to-crash-verify/references/report-generation.md \
   skills/report-to-crash-verify/references/dynamic-testing.md \
   skills/report-to-crash-verify/agents/test-reviewer.md \
-  skills/report-to-crash-verify/SKILL.md docs/design-v0.3.md docs/usage.md
+  skills/report-to-crash-verify/SKILL.md \
+  skills/report-to-crash-verify/references/evidence-review.md \
+  skills/report-to-crash-verify/scripts/cli_reports.py \
+  docs/design-v0.3.md docs/usage.md
 git commit -m "docs: define reviewed sanitizer crash stack reporting"
 ```
 
 **Step 2: Run the pre-acceptance full suite.**
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -q
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/skills/report-to-crash-verify/scripts" .venv/bin/python -m unittest discover -s tests -p 'test_*.py' -q
 ```
 
 Expected: exit 0, all tests passing, one existing skip; the count is larger than the baseline 1126 because of the new tests.

@@ -1249,6 +1249,39 @@ def _check_report(run_dir, state_doc, rows, verdict_sha_map, metadata, add, issu
                     add('report.freshness', 'REPORT_STALE',
                         'a stored report artifact is not the fresh render',
                         path=ref)
+        if manifest.get('locale') == 'zh-CN' and expected_summary is not None:
+            try:
+                import dimensions as _dimensions
+                import report_zh as _report_zh
+                dim_map = {row['id']: _dimensions.build_dimensions(row, ()) for row in rows}
+                rendered_zh = _report_zh.render_summary(
+                    rows, expected_summary, metadata=render_metadata, dimensions=dim_map)
+                saved_zh = files.get('reports/summary.zh-CN.html')
+                if saved_zh is not None and saved_zh != rendered_zh.encode('utf-8'):
+                    fresh = False
+                    add('report.freshness', 'REPORT_STALE',
+                        'the localized summary is not the fresh render',
+                        path='reports/summary.zh-CN.html')
+                for row in rows:
+                    ref = 'reports/findings/' + row['id'] + '.html'
+                    saved = files.get(ref)
+                    expected_html = _report_zh.render_finding(row, dim_map[row['id']])
+                    if saved is None or saved != expected_html.encode('utf-8'):
+                        fresh = False
+                        add('report.freshness', 'REPORT_STALE',
+                            'a localized finding detail is missing or stale', path=ref)
+                expected_refs = {'reports/summary.zh-CN.html'} | {
+                    'reports/findings/' + row['id'] + '.html' for row in rows}
+                localized = manifest.get('localized_artifacts') or {}
+                if not isinstance(localized, dict) or set(localized) != expected_refs:
+                    fresh = False
+                    add('report.freshness', 'REPORT_STALE',
+                        'the localized artifact set does not match the report rows',
+                        path=REPORT_MANIFEST_REF)
+            except Exception:
+                fresh = False
+                add('report.freshness', 'REPORT_UNRENDERABLE',
+                    'localized report freshness could not be recomputed')
     else:
         fresh = False
 

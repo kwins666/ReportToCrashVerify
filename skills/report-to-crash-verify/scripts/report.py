@@ -161,6 +161,8 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+import crash_stack
+
 
 VERDICTS = (
     'CONFIRMED',
@@ -838,6 +840,47 @@ def _md_table_cell(value):
     return _md_text(value).replace('|', '&#124;')
 
 
+def _markdown_crash_stack(value, heading_level):
+    """Render one validated structured crash-stack excerpt as Markdown."""
+    excerpt = crash_stack.format_excerpt(
+        value, omitted_label='... {count} frames omitted ...')
+    span_labels = []
+    source_spans = value.get('source_spans')
+    if isinstance(source_spans, (list, tuple)):
+        for span in source_spans:
+            if not isinstance(span, Mapping):
+                continue
+            part = span.get('part')
+            start = span.get('start_line')
+            end = span.get('end_line')
+            if part is None or start is None:
+                continue
+            label = f'{_display(part)} {_display(start)}'
+            if end is not None and end != start:
+                label += f'-{_display(end)}'
+            span_labels.append(label)
+    caption = 'Source: ' + _display(value.get('source_log_ref'))
+    if span_labels:
+        caption += ' (' + '; '.join(span_labels) + ')'
+    return '\n'.join([
+        '#' * heading_level + ' Sanitizer crash stack',
+        '',
+        _md_fenced_text(excerpt),
+        '',
+        _md_text(caption),
+    ])
+
+
+def _row_markdown_crash_stack(row, heading_level):
+    value = row.get('crash_stack')
+    if not isinstance(value, Mapping):
+        return ''
+    try:
+        return _markdown_crash_stack(value, heading_level)
+    except (KeyError, TypeError, AttributeError):
+        return ''
+
+
 def _markdown(payload):
     summary = payload['summary']
     rows = payload['rows']
@@ -892,6 +935,9 @@ def _markdown(payload):
                 f'- References: {_markdown_references(row)}',
                 '',
             ])
+            crash_stack_section = _row_markdown_crash_stack(row, 5)
+            if crash_stack_section:
+                lines.extend([crash_stack_section, ''])
         records = '\n'.join(lines).rstrip()
     values = {
         'SUMMARY_BULLETS': summary_bullets,
@@ -989,11 +1035,15 @@ def _validated_single_row(row):
 def _md_fenced_json(row):
     text = json.dumps(row, ensure_ascii=False, sort_keys=True, indent=2,
                       allow_nan=False)
+    return _md_fenced_text(text, 'json')
+
+
+def _md_fenced_text(text, language='text'):
     text = html.escape(text, quote=False)
     longest_run = max((len(match.group(0))
                        for match in re.finditer(r'`+', text)), default=0)
     fence = '`' * max(3, longest_run + 1)
-    return f'{fence}json\n{text}\n{fence}'
+    return f'{fence}{language}\n{text}\n{fence}'
 
 
 def _display_or_missing(value):
@@ -1025,6 +1075,7 @@ def render_finding(row):
         row, ('unknowns', 'unknown', 'limitations', 'limitation',
               'missing_info', 'static_limitation', 'dynamic_limitation',
               'review_reasons'))
+    crash_stack_markdown = _row_markdown_crash_stack(row, 2)
     values = {
         'ID': _md_text(row['id']),
         'TITLE': _md_text(row['title']),
@@ -1043,6 +1094,9 @@ def render_finding(row):
         'COUNTER': _markdown_items(counter),
         'UNKNOWNS': _markdown_items(unknowns),
         'REFERENCES': _markdown_references(row),
+        'CRASH_STACK': (
+            '\n' + crash_stack_markdown + '\n'
+            if crash_stack_markdown else ''),
         'ROW_JSON': _md_fenced_json(row),
     }
     template = _load_template('finding.md')

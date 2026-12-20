@@ -33,7 +33,7 @@
 ## References
 
 {{REFERENCES}}
-
+{{CRASH_STACK}}
 ## Available row data
 
 {{ROW_JSON}}

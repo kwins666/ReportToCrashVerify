@@ -11,6 +11,7 @@ import report as report_module
 from observations import assess
 from records import register
 from report import render
+from test_crash_stack import valid_case as crash_stack_valid_case
 from verdict import decide, resolve_assessment
 
 
@@ -1054,6 +1055,121 @@ class ReportFindingMarkdownTests(unittest.TestCase):
             'description': '# https://example.invalid/a',
         })
         self.assertIn('\\# `https://example.invalid/a`', markdown)
+
+
+class ReportCrashStackMarkdownTests(unittest.TestCase):
+    def confirmed_row(self, crash_stack):
+        return {
+            'id': 'FIND-001',
+            'title': 'Sanitizer finding',
+            'final_verdict': 'CONFIRMED',
+            'confirmation_type': 'DYNAMIC_ONLY',
+            'crash_stack': crash_stack,
+        }
+
+    def assert_crash_stack_block(self, markdown, crash_stack):
+        self.assertIn('Sanitizer crash stack', markdown)
+        self.assertIn(crash_stack['error_text'], markdown)
+        self.assertIn(crash_stack['head_frames'][0], markdown)
+        if crash_stack['tail_frames']:
+            self.assertIn(crash_stack['tail_frames'][0], markdown)
+            self.assertIn(crash_stack['tail_frames'][-1], markdown)
+        self.assertIn(crash_stack['summary_text'], markdown)
+        self.assertIn(crash_stack['source_log_ref'], markdown)
+        for span in crash_stack['source_spans']:
+            label = f"{span['part']} {span['start_line']}"
+            if span['end_line'] != span['start_line']:
+                label += f"-{span['end_line']}"
+            self.assertIn(label, markdown)
+
+    def test_249_frame_stack_renders_bounded_excerpt_in_both_markdown_views(self):
+        crash_stack, _, _ = crash_stack_valid_case(249)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        markdown = render([row])['md']
+        self.assert_crash_stack_block(markdown, crash_stack)
+        self.assertIn('... 219 frames omitted ...', markdown)
+        for index in range(20, 239):
+            self.assertNotIn(f'#{index} ', markdown)
+        self.assertNotIn('CALLBACK skip=1', markdown)
+
+        finding = report_module.render_finding(row)
+        self.assertIsInstance(finding, str)
+        self.assert_crash_stack_block(finding, crash_stack)
+        self.assertIn('... 219 frames omitted ...', finding)
+        for index in range(20, 239):
+            self.assertNotIn(f'#{index} ', finding)
+        self.assertNotIn('CALLBACK skip=1', finding)
+
+    def test_short_stacks_show_all_frames_without_an_omission_marker(self):
+        for total_frames, tail_length in ((10, 0), (25, 5)):
+            with self.subTest(total_frames=total_frames):
+                crash_stack, _, _ = crash_stack_valid_case(total_frames)
+                row = self.confirmed_row(deepcopy(crash_stack))
+                markdown = render([row])['md']
+                self.assertEqual(len(crash_stack['head_frames']),
+                                 min(20, total_frames))
+                self.assertEqual(len(crash_stack['tail_frames']), tail_length)
+                self.assertNotIn('frames omitted', markdown)
+                for frame in (crash_stack['head_frames']
+                              + crash_stack['tail_frames']):
+                    self.assertIn(frame, markdown)
+                self.assert_crash_stack_block(markdown, crash_stack)
+
+    def test_frames_are_html_escaped_in_a_longer_dynamic_fence(self):
+        crash_stack, _, _ = crash_stack_valid_case(10)
+        hostile = (
+            '    #0 0x0 in <script>alert("x")</script> '
+            '`tick` ```triple```'
+        )
+        crash_stack = deepcopy(crash_stack)
+        crash_stack['head_frames'][0] = hostile
+        row = self.confirmed_row(crash_stack)
+        for markdown in (render([row])['md'],
+                         report_module.render_finding(row)):
+            self.assertNotIn('<script>', markdown)
+            self.assertNotIn('</script>', markdown)
+            self.assertIn('&lt;script&gt;', markdown)
+            self.assertIn('&lt;/script&gt;', markdown)
+            self.assertIn(hostile.replace('<', '&lt;').replace('>', '&gt;'),
+                          markdown)
+            self.assertIn('````text\n', markdown)
+            self.assertIn('\n````', markdown)
+
+    def test_source_caption_uses_markdown_escaping_for_untrusted_reference(self):
+        crash_stack, _, _ = crash_stack_valid_case(10)
+        crash_stack = deepcopy(crash_stack)
+        crash_stack['source_log_ref'] = (
+            'logs/www.example.com/a`b_<script>name*.log')
+        row = self.confirmed_row(crash_stack)
+        for markdown in (render([row])['md'],
+                         report_module.render_finding(row)):
+            self.assertNotIn('<script>', markdown)
+            self.assertIn('&lt;script&gt;', markdown)
+            # _md_text wraps the bare GFM autolink candidate, including its
+            # backtick, in a renderer-created code span. Plain HTML escaping
+            # would leave an active autolink and an unescaped Markdown tick.
+            self.assertIn('``www.example.com/a`b_``', markdown)
+            self.assertIn(r'&lt;script&gt;name\*.log', markdown)
+            self.assertIn('error ' + str(
+                crash_stack['source_spans'][0]['start_line']), markdown)
+
+    def test_json_rows_preserve_the_structured_crash_stack_exactly(self):
+        crash_stack, _, _ = crash_stack_valid_case(249)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        out = render([row])
+        self.assertEqual(
+            json.loads(out['json'])['rows'][0]['crash_stack'], crash_stack)
+        self.assertNotIn('CALLBACK skip=1', out['json'])
+
+    def test_rows_without_a_crash_stack_mapping_have_no_section(self):
+        base = {'id': 'FIND-001', 'title': 'A',
+                'final_verdict': 'CONFIRMED'}
+        for crash_stack in (None, '', 'text', [], 7, {}):
+            with self.subTest(crash_stack=crash_stack):
+                row = {**base, 'crash_stack': crash_stack}
+                for markdown in (render([row])['md'],
+                                 report_module.render_finding(row)):
+                    self.assertNotIn('Sanitizer crash stack', markdown)
 
 
 class ReportTemplateSourceTests(unittest.TestCase):

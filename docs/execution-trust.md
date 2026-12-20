@@ -70,16 +70,49 @@ Agent/model process.
 
 ### File backend integrity and atomicity
 
-`ApprovalAuthority(store_dir, workspace_root=...)` refuses a store equal to or
-inside the given project workspace. `FileApprovalBackend` requires a private
-directory (`0700`, owned by the current controller account) and creates
-`authority.key` (32 random bytes, `0600`), `state.json` and `approval.lock`
-(both `0600`). `state.json` contains grants, leases and consumed-grant markers
-and is authenticated by HMAC-SHA256 under the controller key; every record
-also carries its canonical `record_digest`. Any modified field, injected
-record, reactivated lease, malformed JSON, unsafe file type or insecure state
-file permission fails closed. Updates use a same-directory temporary file,
-`fsync`, `os.replace` and directory `fsync`.
+`ApprovalAuthority(store_dir, workspace_root=...)` refuses a store equal to,
+inside, or an ancestor of the given project workspace, before creating any
+store directory or key. The guard combines a conservative case-folded
+lexical containment check with filesystem identity: `st_dev`/`st_ino` from
+`os.stat` of the existing path and each existing ancestor, plus
+`os.path.samefile` on the resolved paths. On default case-insensitive APFS,
+for example, `Workspace/approvals`, `workspace/approvals` and
+`WORKSPACE/nested/approvals` all reach the same existing workspace directory
+identity even though `Path.resolve(strict=False)` preserves the caller's
+casing for the missing leaf. A store directory that is a parent of the
+workspace is refused by the same identity check, and symlink aliases are
+caught through resolved paths and identity. Any path that cannot be inspected
+fails closed with `UNSAFE_STORE_LOCATION`.
+
+`FileApprovalBackend` requires a private directory (`0700`, owned by the
+current controller account) and creates `authority.key` (32 random bytes,
+`0600`), `state.json` and `approval.lock` (both `0600`). `state.json` contains
+grants, leases and consumed-grant markers and is authenticated by HMAC-SHA256
+under the controller key; every record also carries its canonical
+`record_digest`. Any modified field, injected record, reactivated lease,
+malformed JSON, unsafe file type or insecure state file permission fails
+closed. Updates use a same-directory temporary file created with
+`O_CREAT|O_EXCL|O_NOFOLLOW`, `fchmod`, `fsync`, `os.replace` and directory
+`fsync`, all anchored to the store directory descriptor.
+
+The directory and key are revalidated on every transaction, not only at
+construction. The backend opens the store directory with
+`O_DIRECTORY|O_NOFOLLOW` and checks that its `st_dev`/`st_ino` still match
+the pinned identity, that the owner is still the controller account and that
+its mode is still private. The key is opened relative to that directory
+descriptor with `O_NOFOLLOW`; `fstat` and a bounded read check that it is
+still the pinned inode, regular file, controller-owned, private and
+byte-for-byte the originally loaded key. The lock and state files are also
+opened relative to the directory descriptor with `O_NOFOLLOW` and checked
+via `fstat` for type, owner and private mode; the lock inode is pinned after
+first use. If the directory becomes group/world-accessible, is replaced by a
+symlink or a different directory inode, or if the key file changes
+permissions, inode, contents, becomes a symlink or disappears, subsequent
+transactions raise `APPROVAL_STORE_TAMPERED` and `authorize` returns
+`BLOCKED` without starting a job. Restoring the exact original private
+directory/key/lock identities restores service; otherwise service remains
+blocked. These checks narrow race windows and detect post-startup weakening
+but are still not a substitute for OS-level account separation.
 
 Every transaction holds an exclusive `fcntl.flock` on `approval.lock` (and an
 in-process lock for threads), verifies the store signature, validates the
@@ -87,6 +120,30 @@ request through the pure layer, and commits the consumed marker plus new
 lease in one write. A concurrency test with eight threads observes exactly
 one `ALLOW` and seven `GRANT_ALREADY_CONSUMED` denials with one recorded job
 and one persisted lease.
+
+### Rollback and key compromise: accepted limitations
+
+The HMAC and per-record digests provide authenticity and integrity under the
+controller key, not freshness or monotonicity. The file backend has **no
+external monotonic anchor** (no remote counter, append-only ledger, HSM
+counter or trusted timestamp). Restoring an older validly signed
+`state.json` snapshot — from a backup, VM/filesystem snapshot, operator
+restore or controller-account compromise — passes HMAC verification exactly
+like current state. A snapshot taken before a grant was consumed, before a
+revocation, or before `finish_lease`/`cancel_lease` can be restored to make
+the consumed grant usable again, undo the revocation, or make the closed
+lease `ACTIVE` again.
+
+**Restore/rollback resistance is explicitly out of scope for this v0.3 Task
+2 offline checkpoint, alongside compromise of the controller account or its
+`authority.key`.** Single-use, revocation and lease-closure guarantees are
+conditional on the store's current signed state being the latest state.
+`test_signed_file_state_rollback_is_a_documented_limitation` demonstrates
+this behavior and pins the honest limitation; the backend does not detect a
+rollback. Production deployment must not claim rollback-resistant approvals
+until an external monotonic anchor that cannot be rolled back with the file
+is deployed and independently tested, and restore procedures must treat
+snapshots as stale/deny-by-default.
 
 ## Deployment prerequisites (not yet deployed)
 
@@ -105,12 +162,15 @@ acceptance with real OS accounts/permissions and a real user channel.
 | Agent/model and project workspace | Proposes actions/plans and reads/writes ordinary project/run files. | No controller credentials, no store access, no grant issuance API, no Docker socket. If the host cannot prove the Agent cannot bypass the controller and reach the store/backend directly, only the simulated/offline mode may be used. |
 
 The file backend's key is currently a `0600` file beside the store. It detects
-workspace/user tampering and torn or forged records, but it does not protect
-against compromise of the controller account itself; a deployed service
-should place key custody in OS keystore/HSM or an equivalently isolated
-secret store. The permission checks and location guard are necessary but not
-a substitute for OS-level account separation that this offline environment
-cannot create or verify.
+workspace/user tampering and torn or forged records while permissions hold,
+but it does not protect against compromise of the controller account itself:
+such compromise exposes the key and store, allowing forged state or restoring
+an older validly signed snapshot (the rollback limitation above). A deployed
+service should place key custody in OS keystore/HSM or an equivalently
+isolated secret store and pair it with an external monotonic anchor. The
+permission checks, per-transaction revalidation and location guard are
+necessary but not a substitute for OS-level account separation that this
+offline environment cannot create or verify.
 
 ### Controller endpoint and calling identity
 
@@ -149,6 +209,12 @@ completion/cancellation uses `finish_lease`/`cancel_lease`; expiry is checked
 against the trusted clock; changed plan digest or widened scope invalidates
 the lease/grant. An emergency stop may disable the controller service; store
 deletion/key loss invalidates all records but must follow audit procedures.
+Revocation and lease closure are recorded only in the current signed state:
+restoring an older signed snapshot undoes them (see "Rollback and key
+compromise" above). There is no external revocation tar pit or monotonic
+anchor in this checkpoint. Invalid grant/lease identifiers and malformed
+admin inputs raise `ApprovalError` with a stable code; trusted-admin APIs do
+not leak raw `TypeError` or policy-internal exceptions.
 No real operator UI or external revocation channel is deployed in this task;
 revocation is tested by direct trusted calls to the authority.
 
@@ -168,6 +234,12 @@ revocation is tested by direct trusted calls to the authority.
   is uncompromised; the tests run as one user and cannot prove OS account
   isolation. Workspace JSON/env/CLI tests prove the authority ignores those
   inputs, not that a hostile same-user Agent is isolated at the OS level.
+- **No rollback resistance:** `FileApprovalBackend` has no external monotonic
+  anchor. Restoring an older validly signed `state.json` snapshot is not
+  detected and revives consumed grants, undoes revocations and reopens closed
+  leases; this is accepted alongside key compromise and explicitly out of
+  scope until a production monotonic anchor exists. The rollback test is a
+  characterization test of this limitation, not a security guarantee.
 - Scope fields (network sources, dependencies, image digest, resource/retry
   budgets) are validated/bound as data only. No image pulling, dependency
   fetching, container build, budget accounting/ledger or job execution is

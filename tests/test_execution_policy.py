@@ -1404,6 +1404,389 @@ class L2AuthorityReapprovalTests(unittest.TestCase):
 
 
 class ApprovalStoreTrustTests(unittest.TestCase):
+    def test_transaction_revalidates_store_directory_permissions_and_inode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / 'controller-approvals'
+            authority = ApprovalAuthority(store_dir=store)
+            plan = sample_plan()
+            grant = issue(authority, plan)
+            started = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW, mode='auto',
+                gate_request=gate_request('auto'))
+            self.assertEqual(started['decision'], 'ALLOW')
+            lease_id = started['lease_id']
+
+            # A directory that becomes group/world-accessible after startup
+            # must stop authorizing until its private mode is restored.
+            os.chmod(store, 0o755)
+            denied = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 1, mode='auto',
+                gate_request=gate_request('auto'), lease_id=lease_id)
+            self.assertEqual(denied['decision'], 'BLOCKED')
+            self.assertEqual(denied['reason'], 'APPROVAL_STORE_TAMPERED')
+            with self.assertRaises(ApprovalError) as caught:
+                authority.get_grant(grant['grant_id'])
+            self.assertEqual(caught.exception.code, 'APPROVAL_STORE_TAMPERED')
+            os.chmod(store, 0o700)
+            recovered = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 2, mode='auto',
+                gate_request=gate_request('auto'), lease_id=lease_id)
+            self.assertEqual(recovered['decision'], 'ALLOW')
+
+            # Replacing the store directory with a symlink is refused even if
+            # the symlink target is a private directory.
+            moved = root / 'moved-approvals'
+            os.rename(store, moved)
+            os.symlink(moved, store)
+            try:
+                denied = authority.authorize(
+                    plan, 'test', PRINCIPAL, NOW + 3, mode='auto',
+                    gate_request=gate_request('auto'), lease_id=lease_id)
+                self.assertEqual(denied['decision'], 'BLOCKED')
+                self.assertEqual(denied['reason'], 'APPROVAL_STORE_TAMPERED')
+                with self.assertRaises(ApprovalError) as caught:
+                    authority.get_grant(grant['grant_id'])
+                self.assertEqual(caught.exception.code,
+                                 'APPROVAL_STORE_TAMPERED')
+            finally:
+                store.unlink()
+                os.rename(moved, store)
+
+            # A different real directory at the same path has a different
+            # filesystem identity and is refused as well.
+            os.rename(store, moved)
+            os.mkdir(store, 0o700)
+            os.chmod(store, 0o700)
+            try:
+                denied = authority.authorize(
+                    plan, 'test', PRINCIPAL, NOW + 4, mode='auto',
+                    gate_request=gate_request('auto'), lease_id=lease_id)
+                self.assertEqual(denied['decision'], 'BLOCKED')
+                self.assertEqual(denied['reason'], 'APPROVAL_STORE_TAMPERED')
+            finally:
+                store.rmdir()
+                os.rename(moved, store)
+            self.assertEqual(authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 5, mode='auto',
+                gate_request=gate_request('auto'), lease_id=lease_id)
+                ['decision'], 'ALLOW')
+
+    def test_state_symlink_and_lock_swap_are_refused_per_transaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / 'controller-approvals'
+            authority = ApprovalAuthority(store_dir=store)
+            plan = sample_plan()
+            issue(authority, plan)
+            started = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW, mode='auto',
+                gate_request=gate_request('auto'))
+            self.assertEqual(started['decision'], 'ALLOW')
+            lease_id = started['lease_id']
+            state_path = store / 'state.json'
+            lock_path = store / 'approval.lock'
+
+            def assert_tampered(now):
+                denied = authority.authorize(
+                    plan, 'test', PRINCIPAL, NOW + now, mode='auto',
+                    gate_request=gate_request('auto'), lease_id=lease_id)
+                self.assertEqual(denied['decision'], 'BLOCKED')
+                self.assertEqual(denied['reason'], 'APPROVAL_STORE_TAMPERED')
+
+            def assert_recovered(now):
+                retry = authority.authorize(
+                    plan, 'test', PRINCIPAL, NOW + now, mode='auto',
+                    gate_request=gate_request('auto'), lease_id=lease_id)
+                self.assertEqual(retry['decision'], 'ALLOW')
+
+            # Replacing signed state with a symlink to identical state bytes.
+            saved_state = root / 'saved-state.json'
+            os.rename(state_path, saved_state)
+            os.symlink(saved_state, state_path)
+            try:
+                assert_tampered(1)
+            finally:
+                state_path.unlink()
+                os.rename(saved_state, state_path)
+            assert_recovered(2)
+
+            # A symlink at the lock path is never followed.
+            saved_lock = root / 'saved-approval.lock'
+            os.rename(lock_path, saved_lock)
+            os.symlink(saved_lock, lock_path)
+            try:
+                assert_tampered(3)
+            finally:
+                lock_path.unlink()
+                os.rename(saved_lock, lock_path)
+            assert_recovered(4)
+
+            # A new private regular file at the lock path is a new inode and
+            # cannot silently replace the pinned lock.
+            os.rename(lock_path, saved_lock)
+            lock_path.write_bytes(b'')
+            os.chmod(lock_path, 0o600)
+            try:
+                assert_tampered(5)
+            finally:
+                lock_path.unlink()
+                os.rename(saved_lock, lock_path)
+            assert_recovered(6)
+
+    def test_transaction_revalidates_key_permissions_inode_symlink_and_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / 'controller-approvals'
+            authority = ApprovalAuthority(store_dir=store)
+            plan = sample_plan()
+            grant = issue(authority, plan)
+            key_path = store / 'authority.key'
+            original_key = key_path.read_bytes()
+            backup = root / 'original-authority.key'
+
+            def assert_key_tampered(now):
+                denied = authority.authorize(
+                    plan, 'test', PRINCIPAL, now, mode='auto',
+                    gate_request=gate_request('auto'))
+                self.assertEqual(denied['decision'], 'BLOCKED')
+                self.assertEqual(denied['reason'], 'APPROVAL_STORE_TAMPERED')
+                with self.assertRaises(ApprovalError) as caught:
+                    authority.get_grant(grant['grant_id'])
+                self.assertEqual(caught.exception.code,
+                                 'APPROVAL_STORE_TAMPERED')
+
+            # Permission change on the key file after startup.
+            os.chmod(key_path, 0o644)
+            try:
+                assert_key_tampered(NOW + 1)
+            finally:
+                os.chmod(key_path, 0o600)
+            recovered = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 2, mode='auto',
+                gate_request=gate_request('auto'))
+            self.assertEqual(recovered['decision'], 'ALLOW')
+            lease_id = recovered['lease_id']
+
+            # Same valid bytes, but a brand-new key inode.
+            os.rename(key_path, backup)
+            try:
+                key_path.write_bytes(original_key)
+                os.chmod(key_path, 0o600)
+                assert_key_tampered(NOW + 3)
+            finally:
+                key_path.unlink()
+                os.rename(backup, key_path)
+
+            # Symlink to a private copy holding identical key bytes.
+            os.rename(key_path, backup)
+            decoy = root / 'decoy.key'
+            decoy.write_bytes(original_key)
+            os.chmod(decoy, 0o600)
+            try:
+                os.symlink(decoy, key_path)
+                assert_key_tampered(NOW + 4)
+            finally:
+                key_path.unlink()
+                os.rename(backup, key_path)
+
+            # Same inode and mode, but modified key material: transactions
+            # must use the originally loaded key only if the file still
+            # matches its pinned identity and content.
+            altered = bytes((value ^ 0xFF) for value in original_key)
+            with open(key_path, 'r+b') as handle:
+                handle.write(altered)
+            try:
+                assert_key_tampered(NOW + 5)
+            finally:
+                with open(key_path, 'r+b') as handle:
+                    handle.write(original_key)
+            self.assertEqual(authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 6, mode='auto',
+                gate_request=gate_request('auto'), lease_id=lease_id)
+                ['decision'], 'ALLOW')
+
+            # A removed key is not silently recreated or ignored.
+            os.rename(key_path, backup)
+            try:
+                assert_key_tampered(NOW + 7)
+            finally:
+                os.rename(backup, key_path)
+            self.assertEqual(authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 8, mode='auto',
+                gate_request=gate_request('auto'), lease_id=lease_id)
+                ['decision'], 'ALLOW')
+
+    def test_signed_file_state_rollback_is_a_documented_limitation(self):
+        # Characterization test of a known, documented limitation: the HMAC
+        # authenticates old signed state just as well as current state.  No
+        # external monotonic anchor exists, so restoring a snapshot is not
+        # detected.  This test pins that honest limitation until a deployed
+        # controller can provide rollback-resistant storage.
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / 'controller-approvals'
+            authority = ApprovalAuthority(store_dir=store)
+            plan = sample_plan()
+            first = issue(authority, plan)
+            state_path = store / 'state.json'
+            before_consume = state_path.read_bytes()
+            started = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW, mode='auto',
+                gate_request=gate_request('auto'))
+            self.assertEqual(started['decision'], 'ALLOW')
+            self.assertEqual(started['grant_id'], first['grant_id'])
+
+            # Restore the validly signed state from before consumption.
+            state_path.write_bytes(before_consume)
+            os.chmod(state_path, 0o600)
+            replayed = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 1, mode='auto',
+                gate_request=gate_request('auto'))
+            self.assertEqual(replayed['decision'], 'ALLOW')
+            self.assertEqual(replayed['grant_id'], first['grant_id'])
+            self.assertNotEqual(replayed['lease_id'], started['lease_id'])
+            self.assertTrue(authority.get_grant(first['grant_id'])['revoked']
+                            is False)
+
+            # The same snapshot rollback also undoes a revocation.
+            revocable = issue(authority, plan)
+            before_revoke = state_path.read_bytes()
+            self.assertTrue(authority.revoke_grant(revocable['grant_id']))
+            denied = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 2, mode='auto',
+                gate_request=gate_request('auto'))
+            self.assertEqual(denied['decision'], 'NEED_AUTHORIZATION')
+            self.assertEqual(denied['reason'], 'GRANT_REVOKED')
+            state_path.write_bytes(before_revoke)
+            os.chmod(state_path, 0o600)
+            self.assertFalse(
+                authority.get_grant(revocable['grant_id'])['revoked'])
+            revived = authority.authorize(
+                plan, 'test', PRINCIPAL, NOW + 3, mode='auto',
+                gate_request=gate_request('auto'))
+            self.assertEqual(revived['decision'], 'ALLOW')
+            self.assertEqual(revived['grant_id'], revocable['grant_id'])
+
+    def test_authority_contract_reports_invalid_admin_inputs_as_approval_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            store = root / 'controller-approvals'
+            workspace = root / 'workspace'
+            workspace.mkdir(mode=0o700)
+            invalid_configurations = (
+                {'store_dir': 123},
+                {'store_dir': 'unsafe\x00path'},
+                {'store_dir': store, 'workspace_root': object()},
+                {'store_dir': store, 'workspace_root': b'/tmp'},
+                {'backend': object()},
+            )
+            for kwargs in invalid_configurations:
+                with self.subTest(configuration=kwargs):
+                    with self.assertRaises(ApprovalError) as caught:
+                        ApprovalAuthority(**kwargs)
+                    self.assertIsInstance(caught.exception, ValueError)
+                    self.assertEqual(caught.exception.code,
+                                     'INVALID_AUTHORITY_CONFIGURATION')
+                    self.assertFalse(store.exists())
+            with self.assertRaises(ApprovalError) as caught:
+                approval.FileApprovalBackend(123)
+            self.assertEqual(caught.exception.code,
+                             'INVALID_AUTHORITY_CONFIGURATION')
+
+            for name, backend in (
+                    ('memory', InMemoryApprovalBackend()),
+                    ('file', None)):
+                with self.subTest(backend=name):
+                    if backend is None:
+                        authority = ApprovalAuthority(store_dir=store)
+                    else:
+                        authority = ApprovalAuthority(backend=backend)
+                    for bad_grant_id in ([], {}, {'id': 1}, None, 7, 'bad id'):
+                        for method in ('get_grant', 'revoke_grant'):
+                            with self.subTest(method=method,
+                                              grant_id=bad_grant_id):
+                                with self.assertRaises(ApprovalError) as caught:
+                                    getattr(authority, method)(bad_grant_id)
+                                self.assertEqual(caught.exception.code,
+                                                 'INVALID_GRANT_ID')
+                    for bad_lease_id in ([], {}, {'id': 1}, None, 7, 'bad id'):
+                        for method in ('get_lease', 'finish_lease',
+                                       'cancel_lease'):
+                            with self.subTest(method=method,
+                                              lease_id=bad_lease_id):
+                                with self.assertRaises(ApprovalError) as caught:
+                                    getattr(authority, method)(bad_lease_id)
+                                self.assertEqual(caught.exception.code,
+                                                 'INVALID_LEASE_ID')
+                    for overrides, expected_code in (
+                            ({'plan': []}, 'INVALID_PLAN'),
+                            ({'actions': ['build', 'host_direct']},
+                             'FORBIDDEN_ACTION'),
+                            ({'expires_at': ISSUED}, 'INVALID_TIME'),
+                            ({'principal': []}, 'INVALID_PRINCIPAL')):
+                        arguments = {
+                            'plan': sample_plan(), 'principal': PRINCIPAL,
+                            'actions': ['build', 'test'], 'issued_at': ISSUED,
+                            'expires_at': EXPIRES,
+                        }
+                        arguments.update(overrides)
+                        with self.subTest(issue_error=expected_code):
+                            with self.assertRaises(ApprovalError) as caught:
+                                authority.issue_grant(**arguments)
+                            self.assertEqual(caught.exception.code,
+                                             expected_code)
+                    self.assertEqual(authority._backend.transact(
+                        lambda state: (len(state['grants']), None)), 0)
+
+    def test_workspace_guard_rejects_case_aliases_and_store_ancestors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            workspace = base / 'Workspace'
+            workspace.mkdir(mode=0o700)
+            unsafe_descendants = [workspace, workspace / 'approvals']
+            case_alias = base / 'workspace'
+            if case_alias.exists() and os.path.samefile(workspace, case_alias):
+                # APFS is case-insensitive by default: these spellings refer
+                # to the real workspace directory even though Path.resolve()
+                # preserves the caller's casing for a missing leaf.
+                unsafe_descendants += [
+                    case_alias,
+                    case_alias / 'approvals',
+                    base / 'WORKSPACE' / 'nested' / 'approvals',
+                ]
+            for unsafe in unsafe_descendants:
+                with self.subTest(unsafe=unsafe):
+                    with self.assertRaises(ApprovalError) as caught:
+                        ApprovalAuthority(
+                            store_dir=unsafe, workspace_root=workspace)
+                    self.assertEqual(caught.exception.code,
+                                     'UNSAFE_STORE_LOCATION')
+                    self.assertFalse((workspace / 'approvals').exists())
+                    self.assertFalse((workspace / 'nested').exists())
+                    self.assertFalse((workspace / 'authority.key').exists())
+                    self.assertFalse((workspace / 'state.json').exists())
+
+            ancestor = base / 'ControllerStore'
+            ancestor.mkdir(mode=0o700)
+            nested_workspace = ancestor / 'Workspace'
+            nested_workspace.mkdir(mode=0o700)
+            unsafe_ancestors = [ancestor]
+            case_ancestor = base / 'controllerstore'
+            if case_ancestor.exists() and os.path.samefile(
+                    ancestor, case_ancestor):
+                unsafe_ancestors.append(case_ancestor)
+            for unsafe in unsafe_ancestors:
+                with self.subTest(unsafe_ancestor=unsafe):
+                    with self.assertRaises(ApprovalError) as caught:
+                        ApprovalAuthority(
+                            store_dir=unsafe,
+                            workspace_root=nested_workspace)
+                    self.assertEqual(caught.exception.code,
+                                     'UNSAFE_STORE_LOCATION')
+                    self.assertFalse((ancestor / 'authority.key').exists())
+                    self.assertFalse((ancestor / 'state.json').exists())
+                    self.assertFalse((ancestor / 'approval.lock').exists())
+
     def test_file_store_persists_signed_state_and_enforces_location(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -14,6 +14,12 @@ atomically consumes a single-use task lease under an exclusive file lock.
 Passing a self-signed dictionary or workspace JSON to :func:`authorize` or
 :func:`check` grants nothing and starts no job; the CLI has no approval
 command and never calls these helpers to issue a grant.
+Single-use consumption and revocation are enforced by that authority only
+against its current signed store state: the file backend has no external
+monotonic anchor, so restoring an older validly signed snapshot can undo
+consumption, revocation and lease closure.  That restore/rollback limitation
+is accepted alongside controller key compromise in this offline checkpoint;
+see ``docs/execution-trust.md`` and ``tools/controller/approval.py``.
 
 Levels and actions
 ------------------

@@ -10,6 +10,10 @@ project workspace.  Every transaction takes an exclusive ``fcntl.flock`` on a
 private lock file (plus an in-process re-entrant lock for threads), verifies
 the HMAC-SHA256 state signature with a controller-owned key, and installs
 updates with a same-directory temp file, ``fsync`` and ``os.replace``.
+Each transaction re-verifies the pinned store directory identity, ownership
+and private mode, the pinned key file identity, ownership, mode and bytes,
+and opens the lock/state/key with ``O_NOFOLLOW`` and ``fstat`` checks relative
+to the verified directory descriptor.
 
 A grant is single-use.  :meth:`ApprovalAuthority.authorize` scans only the
 controller store, validates records through the pure evaluator, and in the
@@ -19,6 +23,20 @@ the same ``lease_id``.  Finishing/canceling the lease, grant revocation,
 expiry, a changed plan digest or a changed requested scope invalidates it.
 L2 actions require a separate L2 grant and a valid L1 approval on the same
 plan; the L1 approval may be an unconsumed L1 grant or an active L1 lease.
+
+Rollback is explicitly out of scope
+-----------------------------------
+The HMAC authenticates state and detects modification, injection, torn writes
+and forgery without the controller key, but it does not prove freshness or
+monotonicity.  ``state.json`` has no external monotonic anchor (no remote
+counter, append-only ledger, HSM counter or trusted timestamp).  Anyone able
+to restore an older validly signed ``state.json`` snapshot (for example from
+a backup, filesystem snapshot or by compromising the controller account) can
+undo consumption markers, revocations and lease closure.  A consumed grant or
+a revoked grant recorded in that older snapshot becomes usable again.  This
+restore/rollback limitation is accepted alongside compromise of the
+controller account or its ``authority.key``; it is not detected here and is
+not a production-ready durability guarantee.  See ``docs/execution-trust.md``.
 
 ``InMemoryApprovalBackend`` is an explicit in-process backend for tests and
 offline simulation only.  It is non-persistent and is not a production
@@ -32,15 +50,22 @@ Public API
 ``ApprovalAuthority(store_dir=None, *, backend=None, workspace_root=None,
 issuer=execution_policy.DEFAULT_ISSUER)``
     ``store_dir`` creates a :class:`FileApprovalBackend` and refuses a path
-    inside ``workspace_root``.  Pass exactly one of ``store_dir``/``backend``.
+    equal to, inside or an ancestor of ``workspace_root``, using filesystem
+    identity through case-insensitive path aliases.  Pass exactly one of
+    ``store_dir``/``backend``.  Invalid path/backend types raise
+    ``ApprovalError('INVALID_AUTHORITY_CONFIGURATION', ...)``.
 ``issue_grant(plan, *, principal, actions, issued_at, expires_at, scope=None,
 level=None, grant_id=None) -> dict``
     Trusted user-confirmation/admin operation.  Only trusted controller code
     should call it after the real user confirmation channel approves the
     displayed task.  It is not reachable from ``rtc`` or Agent input.
+    Invalid plans/records raise :class:`ApprovalError` carrying the pure
+    policy's stable code (never a raw ``TypeError``).
 ``revoke_grant(grant_id) -> bool``
     Mark a grant revoked and every ACTIVE lease for it REVOKED; returns
-    ``False`` only when the grant does not exist.
+    ``False`` only when a valid grant id does not exist.  The revocation is
+    durable only relative to the current store state; restoring an older
+    signed snapshot undoes it (see the rollback limitation above).
 ``authorize(plan, action, principal, now, *, mode='auto', gate_request=None,
 requested_scope=None, lease_id=None) -> dict``
     Controller decision.  Without ``lease_id`` this consumes one matching
@@ -53,13 +78,18 @@ requested_scope=None, lease_id=None) -> dict``
     terminal leases are not reopened.
 ``get_grant(grant_id) -> dict | None`` / ``get_lease(lease_id) -> dict | None``
     Read-only copies for trusted auditing/tests.
+    Invalid grant/lease id types or syntax raise ``ApprovalError`` with
+    ``INVALID_GRANT_ID``/``INVALID_LEASE_ID`` instead of leaking ``TypeError``.
 ``ApprovalError(ValueError)``
     Stable ``code``/short ``message`` for trusted-admin or store failures.
+    Trusted-admin methods do not leak raw ``TypeError`` or
+    ``ExecutionPolicyError`` for malformed inputs.
 """
 
 from __future__ import annotations
 
 import copy
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -68,7 +98,6 @@ import os
 import re
 import secrets
 import stat
-import tempfile
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -228,44 +257,66 @@ def _fsync_directory(directory):
         os.close(descriptor)
 
 
-def _read_bounded_regular(path, max_bytes):
-    """Read a regular non-symlink file up to ``max_bytes``; None if missing."""
-    path = Path(path)
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return None
-    except NotADirectoryError:
-        raise ApprovalError(
-            'APPROVAL_STORE_TAMPERED',
-            'approval store path is not a directory') from None
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise ApprovalError(
-            'APPROVAL_STORE_TAMPERED',
-            'approval store file is not a regular file')
-    if info.st_size < 0 or info.st_size > max_bytes:
-        raise ApprovalError(
-            'APPROVAL_STORE_TAMPERED',
-            'approval store file is too large or invalid')
-    try:
-        with path.open('rb') as handle:
-            raw = handle.read(max_bytes + 1)
-        current = os.lstat(path)
-    except OSError:
-        raise ApprovalError(
-            'APPROVAL_STORE_UNAVAILABLE',
-            'approval store file is unavailable') from None
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)
+
+
+def _read_bounded_fd(descriptor, max_bytes, label):
+    """Read at most ``max_bytes`` from an already verified descriptor."""
+    chunks = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        try:
+            chunk = os.read(descriptor, min(65536, remaining))
+        except OSError:
+            raise ApprovalError(
+                'APPROVAL_STORE_UNAVAILABLE',
+                label + ' is unavailable') from None
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    raw = b''.join(chunks)
     if len(raw) > max_bytes:
         raise ApprovalError(
             'APPROVAL_STORE_TAMPERED',
-            'approval store file exceeded its bound')
-    if (not stat.S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-            or len(raw) != info.st_size):
+            label + ' exceeded its size bound')
+    return raw
+
+
+def _read_key_fd(descriptor, permission_code):
+    """Validate and read the key through one ``O_NOFOLLOW`` descriptor."""
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode):
         raise ApprovalError(
             'APPROVAL_STORE_TAMPERED',
-            'approval store file changed while reading')
-    return raw
+            'approval store key must be a regular file')
+    if info.st_uid != os.geteuid():
+        raise ApprovalError(
+            'APPROVAL_STORE_TAMPERED',
+            'approval store key must be owned by the controller account')
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        if permission_code == 'UNSAFE_STORE_PERMISSIONS':
+            raise ApprovalError(
+                permission_code,
+                'approval store key file must not be accessible by '
+                'group or others')
+        raise ApprovalError(
+            permission_code,
+            'approval store key file must remain private')
+    if info.st_size != KEY_BYTES:
+        raise ApprovalError(
+            'APPROVAL_STORE_TAMPERED',
+            'approval store key is missing or invalid')
+    raw = _read_bounded_fd(descriptor, KEY_BYTES, 'approval store key')
+    current = os.fstat(descriptor)
+    if (len(raw) != KEY_BYTES
+            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+            or current.st_size != info.st_size):
+        raise ApprovalError(
+            'APPROVAL_STORE_TAMPERED',
+            'approval store key changed while reading')
+    return raw, (info.st_dev, info.st_ino)
 
 
 def _check_private_mode(info, label):
@@ -275,20 +326,152 @@ def _check_private_mode(info, label):
             label + ' must not be accessible by group or others')
 
 
+def _validated_grant_id(grant_id):
+    try:
+        return _policy._check_grant_id(grant_id)
+    except _policy.ExecutionPolicyError:
+        raise ApprovalError(
+            'INVALID_GRANT_ID', 'grant id is invalid') from None
+
+
+def _validated_lease_id(lease_id):
+    try:
+        return _policy._check_lease_id(lease_id)
+    except _policy.ExecutionPolicyError:
+        raise ApprovalError(
+            'INVALID_LEASE_ID', 'lease id is invalid') from None
+
+
+def _location_error():
+    return ApprovalError(
+        'UNSAFE_STORE_LOCATION',
+        'approval store must live outside the project workspace')
+
+
+def _overlaps_lexically(first, second):
+    """Conservative component-prefix overlap (case-folded, fail closed)."""
+    first_parts = tuple(part.casefold() for part in first.parts)
+    second_parts = tuple(part.casefold() for part in second.parts)
+    shorter = min(len(first_parts), len(second_parts))
+    return first_parts[:shorter] == second_parts[:shorter]
+
+
+def _existing_self_and_ancestors(path):
+    """Return ``(self_stat_or_None, [stat, ...])`` following symlinks.
+
+    The list contains the stat result for ``path`` (when it exists) and for
+    every existing lexical ancestor up to the filesystem root.  Missing
+    trailing components are tolerated so a not-yet-created store leaf can
+    still be compared through its nearest existing ancestor's identity.
+    """
+    self_info = None
+    chain = []
+    current = path
+    first = True
+    while True:
+        try:
+            info = os.stat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            raise ApprovalError(
+                'UNSAFE_STORE_LOCATION',
+                'approval store location could not be verified') from None
+        else:
+            if first:
+                self_info = info
+            chain.append(info)
+        first = False
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return self_info, chain
+
+
+def _assert_store_outside_workspace(store_dir, workspace_root):
+    """Refuse a store inside, equal to, or an ancestor of the workspace.
+
+    String prefix checks alone are insufficient on case-insensitive
+    filesystems such as default APFS, where ``Workspace/approvals`` and
+    ``workspace/approvals`` name the same directory.  We therefore combine a
+    conservative (case-folded) lexical check with filesystem identity:
+    ``st_dev``/``st_ino`` from ``os.stat`` of the existing paths/ancestors
+    and ``os.path.samefile`` for the two resolved paths.  Identity is checked
+    in both directions so a store that contains the workspace is refused as
+    well.  Any path that cannot be inspected fails closed.
+    """
+    try:
+        store_path = Path(store_dir)
+        workspace_path = Path(workspace_root)
+    except TypeError:
+        raise ApprovalError(
+            'INVALID_AUTHORITY_CONFIGURATION',
+            'store_dir and workspace_root must be filesystem paths') from None
+    try:
+        store_absolute = Path(os.path.abspath(os.fspath(store_path)))
+        workspace_absolute = Path(os.path.abspath(os.fspath(workspace_path)))
+        store_resolved = store_path.resolve(strict=False)
+        workspace_resolved = workspace_path.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        raise _location_error() from None
+    if (_overlaps_lexically(store_absolute, workspace_absolute)
+            or _overlaps_lexically(store_resolved, workspace_resolved)):
+        raise _location_error()
+    workspace_info, workspace_chain = _existing_self_and_ancestors(
+        workspace_resolved)
+    store_info, store_chain = _existing_self_and_ancestors(store_resolved)
+    if workspace_info is not None and store_info is not None:
+        try:
+            if os.path.samefile(workspace_resolved, store_resolved):
+                raise _location_error()
+        except OSError:
+            raise ApprovalError(
+                'UNSAFE_STORE_LOCATION',
+                'approval store location could not be verified') from None
+    # Store equal to or below the workspace: some existing prefix of the
+    # store (possibly an alias or a case variant) is the workspace itself.
+    if workspace_info is not None and stat.S_ISDIR(workspace_info.st_mode):
+        workspace_identity = (workspace_info.st_dev, workspace_info.st_ino)
+        for info in store_chain:
+            if (info.st_dev, info.st_ino) == workspace_identity:
+                raise _location_error()
+    # Store equal to or above the workspace: the store is an existing
+    # ancestor of the workspace path (or of its not-yet-existing leaf).
+    if store_info is not None and stat.S_ISDIR(store_info.st_mode):
+        store_identity = (store_info.st_dev, store_info.st_ino)
+        for info in workspace_chain:
+            if (info.st_dev, info.st_ino) == store_identity:
+                raise _location_error()
+
+
 class FileApprovalBackend:
     """Signed JSON approval store with exclusive cross-process file locking.
 
     This is controller-side storage, not a network service.  The directory
     and its files must be owned by the controller account with private
     permissions; the deployment of that account/service is documented as a
-    prerequisite and is not provided by this module.
+    prerequisite and is not provided by this module.  Every transaction
+    revalidates the directory and key identity/permissions and opens files
+    with ``O_NOFOLLOW`` relative to the pinned directory descriptor.
+
+    Limitation: the HMAC proves authenticity/integrity under the key, not
+    freshness.  Restoring an older validly signed state snapshot rolls back
+    consumed-grant markers, revocations and lease closures.  Restore/rollback
+    resistance is out of scope, alongside compromise of the controller
+    account/key; no external monotonic anchor exists.
     """
 
     _thread_locks = {}
     _thread_locks_guard = threading.Lock()
 
     def __init__(self, directory):
-        self.directory = Path(directory)
+        try:
+            self.directory = Path(directory)
+        except TypeError:
+            raise ApprovalError(
+                'INVALID_AUTHORITY_CONFIGURATION',
+                'approval store directory must be a filesystem path') from None
         try:
             try:
                 existing = os.lstat(self.directory)
@@ -318,28 +501,112 @@ class FileApprovalBackend:
             _check_private_mode(info, 'approval store directory')
         except ApprovalError:
             raise
+        except ValueError:
+            raise ApprovalError(
+                'INVALID_AUTHORITY_CONFIGURATION',
+                'approval store directory path is invalid') from None
         except OSError:
             raise ApprovalError(
                 'APPROVAL_STORE_UNAVAILABLE',
                 'approval store directory is unavailable') from None
-        self._key = self._load_or_create_key()
+        self._dir_identity = (info.st_dev, info.st_ino)
+        self._lock_identity = None
+        key, key_identity = self._load_or_create_key()
+        self._key = key
+        self._key_identity = key_identity
+
+    def _verify_directory_fd(self, descriptor):
+        info = os.fstat(descriptor)
+        if not stat.S_ISDIR(info.st_mode):
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store must be a real private directory')
+        if (info.st_dev, info.st_ino) != self._dir_identity:
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store directory identity changed')
+        if info.st_uid != os.geteuid():
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store must remain owned by the controller account')
+        if stat.S_IMODE(info.st_mode) & 0o077:
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store directory must remain private')
+
+    def _open_directory_fd(self):
+        flags = os.O_RDONLY | _DIRECTORY | _NOFOLLOW
+        try:
+            descriptor = os.open(self.directory, flags)
+        except FileNotFoundError:
+            raise ApprovalError(
+                'APPROVAL_STORE_UNAVAILABLE',
+                'approval store directory is unavailable') from None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store must be a real private directory') from None
+            raise ApprovalError(
+                'APPROVAL_STORE_UNAVAILABLE',
+                'approval store directory is unavailable') from None
+        try:
+            self._verify_directory_fd(descriptor)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        return descriptor
+
+    def _read_existing_key(self, directory_fd, permission_code):
+        try:
+            descriptor = os.open(
+                KEY_FILE, os.O_RDONLY | _NOFOLLOW, dir_fd=directory_fd)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store key must be a regular file') from None
+            raise ApprovalError(
+                'APPROVAL_STORE_UNAVAILABLE',
+                'approval store key is unavailable') from None
+        try:
+            return _read_key_fd(descriptor, permission_code)
+        finally:
+            os.close(descriptor)
 
     def _load_or_create_key(self):
-        path = self.directory / KEY_FILE
+        directory_fd = self._open_directory_fd()
         try:
-            info = os.lstat(path)
-        except FileNotFoundError:
+            try:
+                return self._read_existing_key(
+                    directory_fd, 'UNSAFE_STORE_PERMISSIONS')
+            except FileNotFoundError:
+                pass
             key = secrets.token_bytes(KEY_BYTES)
             try:
                 descriptor = os.open(
-                    path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    KEY_FILE,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                    0o600, dir_fd=directory_fd)
             except FileExistsError:
-                pass
-            except OSError:
+                try:
+                    return self._read_existing_key(
+                        directory_fd, 'UNSAFE_STORE_PERMISSIONS')
+                except FileNotFoundError:
+                    raise ApprovalError(
+                        'APPROVAL_STORE_UNAVAILABLE',
+                        'approval store key is unavailable') from None
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                    raise ApprovalError(
+                        'APPROVAL_STORE_TAMPERED',
+                        'approval store key must be a regular file') from None
                 raise ApprovalError(
                     'APPROVAL_STORE_UNAVAILABLE',
                     'approval store key could not be created') from None
-            else:
+            try:
                 try:
                     view = memoryview(key)
                     while view:
@@ -349,39 +616,41 @@ class FileApprovalBackend:
                         view = view[written:]
                     os.fchmod(descriptor, 0o600)
                     os.fsync(descriptor)
+                    created = os.fstat(descriptor)
+                    identity = (created.st_dev, created.st_ino)
                 except OSError:
                     raise ApprovalError(
                         'APPROVAL_STORE_UNAVAILABLE',
                         'approval store key could not be written') from None
-                finally:
-                    os.close(descriptor)
-                try:
-                    _fsync_directory(self.directory)
-                except OSError:
-                    raise ApprovalError(
-                        'APPROVAL_STORE_UNAVAILABLE',
-                        'approval store key could not be synced') from None
-                return key
+            finally:
+                os.close(descriptor)
             try:
-                info = os.lstat(path)
+                os.fsync(directory_fd)
             except OSError:
                 raise ApprovalError(
                     'APPROVAL_STORE_UNAVAILABLE',
-                    'approval store key is unavailable') from None
-        except OSError:
-            raise ApprovalError(
-                'APPROVAL_STORE_UNAVAILABLE',
-                'approval store key is unavailable') from None
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    'approval store key could not be synced') from None
+            return key, identity
+        finally:
+            os.close(directory_fd)
+
+    def _verify_key(self, directory_fd):
+        """Re-check key type, ownership, mode, inode and bytes per tx."""
+        try:
+            raw, identity = self._read_existing_key(
+                directory_fd, 'APPROVAL_STORE_TAMPERED')
+        except FileNotFoundError:
             raise ApprovalError(
                 'APPROVAL_STORE_TAMPERED',
-                'approval store key must be a regular file')
-        _check_private_mode(info, 'approval store key file')
-        raw = _read_bounded_regular(path, KEY_BYTES)
-        if raw is None or len(raw) != KEY_BYTES:
+                'approval store key is missing') from None
+        if identity != self._key_identity:
             raise ApprovalError(
                 'APPROVAL_STORE_TAMPERED',
-                'approval store key is missing or invalid')
+                'approval store key identity changed')
+        if not hmac.compare_digest(raw, self._key):
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store key material changed')
         return raw
 
     def _thread_lock(self):
@@ -393,65 +662,105 @@ class FileApprovalBackend:
                 self.__class__._thread_locks[key] = lock
             return lock
 
-    def _load_state_locked(self):
-        state_path = self.directory / STATE_FILE
+    def _load_state_locked(self, directory_fd, key):
         try:
-            info = os.lstat(state_path)
+            descriptor = os.open(
+                STATE_FILE, os.O_RDONLY | _NOFOLLOW, dir_fd=directory_fd)
         except FileNotFoundError:
             return _empty_state()
-        except NotADirectoryError:
-            raise ApprovalError(
-                'APPROVAL_STORE_TAMPERED',
-                'approval store path is not a directory') from None
-        except OSError:
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENOTDIR):
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store state must be a regular file') from None
             raise ApprovalError(
                 'APPROVAL_STORE_UNAVAILABLE',
                 'approval store state is unavailable') from None
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise ApprovalError(
-                'APPROVAL_STORE_TAMPERED',
-                'approval store state must be a regular file')
-        if stat.S_IMODE(info.st_mode) & 0o077:
-            raise ApprovalError(
-                'APPROVAL_STORE_TAMPERED',
-                'approval store state file must be private')
-        raw = _read_bounded_regular(
-            state_path, MAX_STATE_BYTES)
-        if raw is None:
-            raise ApprovalError(
-                'APPROVAL_STORE_TAMPERED',
-                'approval store state disappeared during read')
-        document = _strict_json_bytes(raw)
-        return _verify_state_document(self._key, document)
-
-    def _save_state_locked(self, state):
         try:
-            document = _sign_state(self._key, state)
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store state must be a regular file')
+            if info.st_uid != os.geteuid():
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store state must be owned by the controller '
+                    'account')
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store state file must be private')
+            if info.st_size < 0 or info.st_size > MAX_STATE_BYTES:
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store state file is too large or invalid')
+            raw = _read_bounded_fd(
+                descriptor, MAX_STATE_BYTES, 'approval store state')
+            current = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        if (len(raw) != info.st_size
+                or (current.st_dev, current.st_ino)
+                != (info.st_dev, info.st_ino)):
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store file changed while reading')
+        document = _strict_json_bytes(raw)
+        return _verify_state_document(key, document)
+
+    def _save_state_locked(self, state, directory_fd, key):
+        try:
+            document = _sign_state(key, state)
             payload = _canonical_bytes(document) + b'\n'
         except (TypeError, ValueError, UnicodeError, OverflowError,
                 RecursionError):
             raise ApprovalError(
                 'APPROVAL_STORE_UNAVAILABLE',
                 'approval store state is not serializable') from None
-        target = self.directory / STATE_FILE
-        try:
-            descriptor, temp_name = tempfile.mkstemp(
-                prefix='.state.', suffix='.tmp', dir=str(self.directory))
-        except OSError:
+        if len(payload) > MAX_STATE_BYTES:
             raise ApprovalError(
                 'APPROVAL_STORE_UNAVAILABLE',
-                'approval store temporary file could not be created') from None
-        temp_path = Path(temp_name)
+                'approval store state exceeds its size bound')
+        descriptor = None
+        temp_name = None
+        for _attempt in range(16):
+            candidate = '.state.%s.tmp' % secrets.token_hex(8)
+            try:
+                descriptor = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                    0o600, dir_fd=directory_fd)
+                temp_name = candidate
+                break
+            except FileExistsError:
+                continue
+            except OSError:
+                raise ApprovalError(
+                    'APPROVAL_STORE_UNAVAILABLE',
+                    'approval store temporary file could not be created'
+                ) from None
+        if descriptor is None:
+            raise ApprovalError(
+                'APPROVAL_STORE_UNAVAILABLE',
+                'approval store temporary file could not be created')
         installed = False
         try:
-            with os.fdopen(descriptor, 'wb') as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fchmod(handle.fileno(), 0o600)
-                os.fsync(handle.fileno())
-            os.replace(temp_path, target)
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise OSError('short state write')
+                    view = view[written:]
+                os.fchmod(descriptor, 0o600)
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.replace(temp_name, STATE_FILE,
+                       src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             installed = True
-            _fsync_directory(self.directory)
+            os.fsync(directory_fd)
         except OSError:
             raise ApprovalError(
                 'APPROVAL_STORE_UNAVAILABLE',
@@ -459,7 +768,7 @@ class FileApprovalBackend:
         finally:
             if not installed:
                 try:
-                    temp_path.unlink(missing_ok=True)
+                    os.unlink(temp_name, dir_fd=directory_fd)
                 except OSError:
                     pass
 
@@ -468,18 +777,29 @@ class FileApprovalBackend:
 
         ``operation`` returns ``(result, new_state_or_None)``.  A returned
         state is signed and atomically installed; ``None`` means read-only.
+        The store directory and key file are re-verified on every call and
+        all file access is relative to the pinned directory descriptor.
+        Rollback of the whole signed state to an older valid snapshot is a
+        documented limitation: it is not detected here.
         """
         with self._thread_lock():
+            directory_fd = None
             descriptor = None
+            locked = False
             try:
-                lock_path = self.directory / LOCK_FILE
+                directory_fd = self._open_directory_fd()
                 try:
                     descriptor = os.open(
-                        lock_path,
-                        os.O_RDWR | os.O_CREAT
-                        | getattr(os, 'O_NOFOLLOW', 0),
-                        0o600)
-                except OSError:
+                        LOCK_FILE,
+                        os.O_RDWR | os.O_CREAT | _NOFOLLOW,
+                        0o600, dir_fd=directory_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.EISDIR,
+                                     errno.ENOTDIR):
+                        raise ApprovalError(
+                            'APPROVAL_STORE_TAMPERED',
+                            'approval store lock is not a regular file'
+                        ) from None
                     raise ApprovalError(
                         'APPROVAL_STORE_UNAVAILABLE',
                         'approval store lock is unavailable') from None
@@ -488,12 +808,32 @@ class FileApprovalBackend:
                     raise ApprovalError(
                         'APPROVAL_STORE_TAMPERED',
                         'approval store lock is not a regular file')
-                _check_private_mode(info, 'approval store lock file')
+                if info.st_uid != os.geteuid():
+                    raise ApprovalError(
+                        'APPROVAL_STORE_TAMPERED',
+                        'approval store lock must be owned by the controller '
+                        'account')
+                if stat.S_IMODE(info.st_mode) & 0o077:
+                    raise ApprovalError(
+                        'APPROVAL_STORE_TAMPERED',
+                        'approval store lock file must remain private')
+                lock_identity = (info.st_dev, info.st_ino)
+                if self._lock_identity is None:
+                    self._lock_identity = lock_identity
+                elif lock_identity != self._lock_identity:
+                    raise ApprovalError(
+                        'APPROVAL_STORE_TAMPERED',
+                        'approval store lock identity changed')
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
-                state = self._load_state_locked()
+                locked = True
+                # Re-check after waiting for the lock, then keep all I/O
+                # anchored to the verified directory descriptor.
+                self._verify_directory_fd(directory_fd)
+                key = self._verify_key(directory_fd)
+                state = self._load_state_locked(directory_fd, key)
                 result, new_state = operation(state)
                 if new_state is not None:
-                    self._save_state_locked(new_state)
+                    self._save_state_locked(new_state, directory_fd, key)
                 return result
             except ApprovalError:
                 raise
@@ -503,12 +843,18 @@ class FileApprovalBackend:
                     'approval store operation failed') from None
             finally:
                 if descriptor is not None:
-                    try:
-                        fcntl.flock(descriptor, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
+                    if locked:
+                        try:
+                            fcntl.flock(descriptor, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
                     try:
                         os.close(descriptor)
+                    except OSError:
+                        pass
+                if directory_fd is not None:
+                    try:
+                        os.close(directory_fd)
                     except OSError:
                         pass
 
@@ -551,18 +897,12 @@ class ApprovalAuthority:
                 'approval authority issuer is invalid') from None
         if store_dir is not None:
             if workspace_root is not None:
-                try:
-                    workspace = Path(workspace_root).resolve(strict=False)
-                    candidate = Path(store_dir).resolve(strict=False)
-                except (OSError, RuntimeError):
-                    raise ApprovalError(
-                        'UNSAFE_STORE_LOCATION',
-                        'approval store location could not be verified') from None
-                if candidate == workspace or candidate.is_relative_to(workspace):
-                    raise ApprovalError(
-                        'UNSAFE_STORE_LOCATION',
-                        'approval store must live outside the project workspace')
+                _assert_store_outside_workspace(store_dir, workspace_root)
             backend = FileApprovalBackend(store_dir)
+        elif not callable(getattr(backend, 'transact', None)):
+            raise ApprovalError(
+                'INVALID_AUTHORITY_CONFIGURATION',
+                'approval backend must provide transact(operation)')
         self._backend = backend
         self._issuer = issuer
 
@@ -575,10 +915,13 @@ class ApprovalAuthority:
         """Trusted user-confirmation operation: record one scoped grant."""
         if grant_id is None:
             grant_id = 'gr-' + secrets.token_hex(16)
-        record = _policy.create_grant(
-            plan, grant_id=grant_id, principal=principal, actions=actions,
-            issued_at=issued_at, expires_at=expires_at, scope=scope,
-            level=level, issuer=self._issuer)
+        try:
+            record = _policy.create_grant(
+                plan, grant_id=grant_id, principal=principal, actions=actions,
+                issued_at=issued_at, expires_at=expires_at, scope=scope,
+                level=level, issuer=self._issuer)
+        except _policy.ExecutionPolicyError as exc:
+            raise ApprovalError(exc.code, exc.message) from None
 
         def operation(state):
             if record['grant_id'] in state['grants']:
@@ -590,6 +933,9 @@ class ApprovalAuthority:
         return self._backend.transact(operation)
 
     def get_grant(self, grant_id):
+        """Return a copy of one grant; invalid ids raise ``ApprovalError``."""
+        grant_id = _validated_grant_id(grant_id)
+
         def operation(state):
             record = state['grants'].get(grant_id)
             return (copy.deepcopy(record) if record is not None else None,
@@ -601,6 +947,9 @@ class ApprovalAuthority:
             raise
 
     def get_lease(self, lease_id):
+        """Return a copy of one lease; invalid ids raise ``ApprovalError``."""
+        lease_id = _validated_lease_id(lease_id)
+
         def operation(state):
             record = state['leases'].get(lease_id)
             return (copy.deepcopy(record) if record is not None else None,
@@ -609,7 +958,15 @@ class ApprovalAuthority:
         return self._backend.transact(operation)
 
     def revoke_grant(self, grant_id):
-        """Revoke one grant and invalidate every ACTIVE lease it issued."""
+        """Revoke one grant and invalidate every ACTIVE lease it issued.
+
+        The revocation is persisted in the signed store, but it is not
+        protected against rollback: restoring an older signed snapshot
+        revives the grant and its leases.  This accepted limitation is
+        documented in ``docs/execution-trust.md`` alongside key compromise.
+        """
+        grant_id = _validated_grant_id(grant_id)
+
         def operation(state):
             record = state['grants'].get(grant_id)
             if record is None:
@@ -640,6 +997,8 @@ class ApprovalAuthority:
         return self._backend.transact(operation)
 
     def _close_lease(self, lease_id, status):
+        lease_id = _validated_lease_id(lease_id)
+
         def operation(state):
             record = state['leases'].get(lease_id)
             if not isinstance(record, Mapping):
@@ -660,11 +1019,19 @@ class ApprovalAuthority:
         return self._backend.transact(operation)
 
     def finish_lease(self, lease_id):
-        """Close a completed task lease; retries and replay are then denied."""
+        """Close a completed task lease; retries and replay are then denied.
+
+        Closing is recorded in the current signed state only; an older state
+        snapshot can roll the lease back to ACTIVE (documented limitation).
+        """
         return self._close_lease(lease_id, _policy.LEASE_FINISHED)
 
     def cancel_lease(self, lease_id):
-        """Cancel a task lease; retries and replay are then denied."""
+        """Cancel a task lease; retries and replay are then denied.
+
+        Cancellation is subject to the same documented state-rollback
+        limitation as :meth:`finish_lease` and :meth:`revoke_grant`.
+        """
         return self._close_lease(lease_id, _policy.LEASE_CANCELED)
 
     def _find_l1(self, state, plan, principal, now, ctx):
@@ -693,6 +1060,13 @@ class ApprovalAuthority:
         ``lease_id`` an existing lease is rechecked for a retry.  Only the
         controller store is consulted for grants; no workspace JSON,
         environment variable, CLI switch or Agent boolean is read.
+
+        Single-use and revocation semantics apply to the current signed store
+        state.  Restoring an older validly signed state snapshot can revive a
+        consumed or revoked grant; rollback resistance requires an external
+        monotonic anchor that is not implemented here.  Store corruption or
+        per-transaction identity/permission failures return ``BLOCKED`` with
+        ``APPROVAL_STORE_TAMPERED``/``APPROVAL_STORE_UNAVAILABLE``.
         """
         try:
             action_name = _policy._canonical_action(action)

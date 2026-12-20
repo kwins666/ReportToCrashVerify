@@ -2269,25 +2269,25 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
                           'action': 'independent_review'}],
                 verdict='REVIEW')
 
-    doc = _build_final_document(
-        finding, finding_id, branches, result, inputs['reason_set'],
-        reviews, review_records,
-        baseline=_state_baseline_snapshot(state_doc))
-    try:
-        import cli_history
-        history_binding = cli_history.verdict_history_binding(
-            run_dir, finding_id, finding.get('version'))
-    except Exception:
-        history_binding = {'history_digest': None, 'record_ids': []}
-    doc['extensions']['history_binding'] = history_binding
-    try:
-        intake.validate_verdict(doc)
-    except (ValidationError, ValueError, TypeError, KeyError):
-        _conflict('the final verdict does not satisfy its schema')
-    record_ids = _record_ids_for(branches, review_records)
-    review_ids = [archive['id'] for archive in review_records]
-    return _save_final_verdict(
-        context, state_doc, finding_id, doc, record_ids, review_ids, result)
+        doc = _build_final_document(
+            finding, finding_id, branches, result, inputs['reason_set'],
+            reviews, review_records,
+            baseline=_state_baseline_snapshot(state_doc))
+        try:
+            import cli_history
+            history_binding = cli_history.verdict_history_binding(
+                run_dir, finding_id, finding.get('version'))
+        except Exception:
+            history_binding = {'history_digest': None, 'record_ids': []}
+        doc['extensions']['history_binding'] = history_binding
+        try:
+            intake.validate_verdict(doc)
+        except (ValidationError, ValueError, TypeError, KeyError):
+            _conflict('the final verdict does not satisfy its schema')
+        record_ids = _record_ids_for(branches, review_records)
+        review_ids = [archive['id'] for archive in review_records]
+        return _save_final_verdict(
+            context, state_doc, finding_id, doc, record_ids, review_ids, result)
 
 
 def adopt_orphan_archives(run_dir, state_doc):

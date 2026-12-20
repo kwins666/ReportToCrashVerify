@@ -180,6 +180,34 @@ def reconcile_after_restart(run_dir, *, jobs=None, now=None) -> dict:
     return report
 
 
+def reconcile_with_executor(run_dir, *, job_id, executor, plan, limits,
+                            workspace_root=None, now=None) -> dict:
+    """Reclaim only a container for a journaled job after a controller restart.
+
+    ``executor`` must be a DockerExecutor.  No plan execution, create, start
+    or budget reset is performed.  A missing journal is not authorization to
+    touch a container.  The function is idempotent; pending cleanup remains
+    visible and can be retried.
+    """
+    from tools.controller.docker_backend import DockerExecutor
+    if type(executor) is not DockerExecutor:
+        raise ExecutionRecoveryError('UNTRUSTED_EXECUTOR', 'a Docker executor is required')
+    doc = read_journal(run_dir, job_id)
+    if doc.get('state') not in ('BUILDING', 'TESTING', 'CANCEL_REQUESTED',
+                                 'AWAITING_APPROVAL', 'PREPARING', 'COLLECTING'):
+        raise ExecutionRecoveryError('RECOVERY_STATE_INVALID', 'journal state cannot be reconciled')
+    result = executor.reconcile_unknown_operation(
+        job_id=job_id, plan=plan, limits=limits,
+        snapshot_dir=str(Path(run_dir) / 'execution' / 'snapshots' /
+                         str(plan.source_sha256).split(':', 1)[-1]),
+        owner_token=executor.owner_token)
+    code = result.get('cleanup')
+    if code == 'CLEAN':
+        clear_journal(run_dir, job_id)
+    return {'job_id': job_id, 'cleanup': code, 'reconciled': code == 'CLEAN',
+            'code': result.get('code'), 'executing': False}
+
+
 __all__ = ['ExecutionRecoveryError', 'ACTIVE_STATES', 'read_journal',
            'write_journal', 'clear_journal', 'pending_recovery',
-           'reconcile_after_restart', 'journal_path']
+           'reconcile_after_restart', 'reconcile_with_executor', 'journal_path']

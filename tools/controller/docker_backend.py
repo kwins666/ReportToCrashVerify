@@ -2005,6 +2005,68 @@ class DockerExecutor(Executor):
                 remaining=list(record['remaining']), cleanup='CLEANUP_PENDING',
                 reconciled=True, enforcement=enforcement)
 
+    def reconcile_unknown_operation(self, *, job_id, plan, limits, snapshot_dir,
+                                    owner_token=None, uid=None, gid=None,
+                                    workspace_dir=None):
+        """Reclaim a named container after controller restart without replay.
+
+        Only a container whose actual name, managed marker, job id, plan id
+        and owner token all match is considered.  The deterministic container
+        name is ``rtc-<job_id without job->``.  Missing is not proven absent
+        when inspect itself is unavailable; in that case cleanup stays pending.
+        No create, start or wait is ever issued here.
+        """
+        try:
+            token = owner_token if owner_token is not None else self.owner_token
+            expected_name = 'rtc-' + job_id[4:]
+            kind, doc = self._inspect_container(expected_name)
+            if kind == 'missing':
+                return self._result('CANCELED', code='CANCELED', ok=True,
+                                    outcome='CANCELED', outcome_code='CANCELED',
+                                    job_id=job_id, cleanup='CLEAN', reconciled=True,
+                                    executing=False)
+            if kind != 'ok':
+                return self._result(
+                    'CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED', ok=False,
+                    job_id=job_id, cleanup='CLEANUP_PENDING', reconciled=True,
+                    remaining_resource_ids=[])
+            container_id = doc.get('Id')
+            if (not isinstance(container_id, str)
+                    or not _HEX64_RE.fullmatch(container_id)):
+                return self._result('CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED',
+                                    ok=False, cleanup='CLEANUP_PENDING', job_id=job_id)
+            if not _ownership_matches(
+                    doc, resource_id=container_id, owner_token=token,
+                    job_id=job_id, plan_id=plan.plan_id,
+                    container_name=expected_name):
+                return self._result('CLEANUP_PENDING', code='OWNERSHIP_MISMATCH',
+                                    ok=False, cleanup='CLEANUP_PENDING', job_id=job_id)
+            # Kill only a running owned container, then remove it; never start.
+            state = doc.get('State')
+            running = bool(isinstance(state, Mapping) and state.get('Running') is True)
+            if running:
+                killed = self._invoke((self._docker, 'kill', '--signal=KILL', container_id),
+                                      self._control_timeout)
+                if killed[0] != 'ok' or killed[1].returncode != 0:
+                    return self._result('CLEANUP_PENDING', code='CLEANUP_FAILED',
+                                        ok=False, cleanup='CLEANUP_PENDING',
+                                        remaining_resource_ids=[container_id],
+                                        resource_ids=[container_id], job_id=job_id)
+            removed = self._invoke((self._docker, 'rm', '--force', container_id),
+                                   self._control_timeout)
+            if removed[0] != 'ok' or removed[1].returncode != 0:
+                return self._result('CLEANUP_PENDING', code='CLEANUP_FAILED',
+                                    ok=False, cleanup='CLEANUP_PENDING',
+                                    remaining_resource_ids=[container_id],
+                                    resource_ids=[container_id], job_id=job_id)
+            return self._result('CANCELED', code='CANCELED', ok=True,
+                                outcome='CANCELED', outcome_code='CANCELED',
+                                job_id=job_id, cleanup='CLEAN', reconciled=True,
+                                resource_ids=[container_id], executing=False)
+        except Exception:
+            return self._result('CLEANUP_PENDING', code='CLEANUP_FAILED', ok=False,
+                                cleanup='CLEANUP_PENDING', job_id=job_id)
+
 
 # Convenient explicit alias used by controller composition code.
 DockerBackend = DockerExecutor

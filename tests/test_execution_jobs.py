@@ -2939,5 +2939,163 @@ class ProjectSlotExecutionTests(JobsTestBase):
             run.authority.get_project_slot(run.project_id)['state'], 'RELEASED')
 
 
+class JournalFailureFinalizationTests(JobsTestBase):
+    def test_building_journal_failure_finalizes_and_wakes_waiters(self):
+        run = self.run_harness(run_id='20261220-171701')
+        manager = run.jobs()
+        original = ej._journal.write_journal
+        entered = threading.Event()
+        release = threading.Event()
+
+        def fail_building(run_dir, job_id, *, state, **kwargs):
+            if state == 'BUILDING':
+                entered.set()
+                self.assertTrue(release.wait(5))
+                raise OSError('injected BUILDING journal failure')
+            return original(run_dir, job_id, state=state, **kwargs)
+
+        results = {}
+        errors = []
+        second_started = threading.Event()
+
+        def submit(slot):
+            if slot == 1:
+                second_started.set()
+            try:
+                results[slot] = run.submit(manager)
+            except BaseException as exc:
+                errors.append(exc)
+
+        with mock.patch.object(
+                ej._journal, 'write_journal', side_effect=fail_building):
+            first_thread = threading.Thread(target=submit, args=(0,))
+            second_thread = threading.Thread(target=submit, args=(1,))
+            first_thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                second_thread.start()
+                self.assertTrue(second_started.wait(5))
+                second_thread.join(0.1)
+                self.assertTrue(second_thread.is_alive())
+            finally:
+                release.set()
+                first_thread.join(5)
+                if second_thread.ident is not None:
+                    second_thread.join(5)
+        self.assertFalse(first_thread.is_alive())
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(set(results), {0, 1})
+        for result in results.values():
+            self.assertEqual(result.status, 'BLOCKED')
+            self.assertEqual(result.code, 'RECOVERY_JOURNAL_UNAVAILABLE')
+            self.assertFalse(result.ok)
+        record = manager._jobs[next(iter(results.values())).job_id]
+        self.assertTrue(record.terminal)
+        self.assertEqual(record.gaps[-1]['code'], 'RECOVERY_JOURNAL_UNAVAILABLE')
+        self.assertEqual(run.build_fake.prepare_count, 0)
+        self.assertEqual(run.build_fake.run_count, 0)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(
+            run.authority.get_lease(record.lease_id)['status'], 'CANCELED')
+        ledger = eb.BudgetLedger.load(
+            run.run_dir, workspace_root=run.workspace).snapshot()
+        self.assertEqual(ledger['status'], 'CANCELED')
+        self.assertIsNone(ledger['active_attempt'])
+        self.assertEqual(
+            run.authority.get_project_slot(run.project_id)['state'],
+            'RELEASED')
+        self.assertFalse(
+            (run.run_dir / 'execution' / 'jobs'
+             / (record.job_id + '.runtime.json')).exists())
+
+    def test_testing_journal_failure_after_build_marks_terminal_blocked(self):
+        run = self.run_harness(run_id='20261220-171702')
+        manager = run.jobs()
+        original = ej._journal.write_journal
+
+        def fail_testing(run_dir, job_id, *, state, **kwargs):
+            if state == 'TESTING':
+                raise OSError('injected TESTING journal failure')
+            return original(run_dir, job_id, state=state, **kwargs)
+
+        with mock.patch.object(
+                ej._journal, 'write_journal', side_effect=fail_testing):
+            job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'RECOVERY_JOURNAL_UNAVAILABLE')
+        self.assertEqual(run.build_fake.run_count, 1)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(run.test_fake.run_count, 0)
+        record = manager._jobs[job.job_id]
+        self.assertTrue(record.terminal)
+        self.assertEqual(
+            run.authority.get_lease(record.lease_id)['status'], 'CANCELED')
+        ledger = eb.BudgetLedger.load(
+            run.run_dir, workspace_root=run.workspace).snapshot()
+        self.assertEqual(ledger['status'], 'CANCELED')
+        self.assertIsNone(ledger['active_attempt'])
+        self.assertEqual(
+            run.authority.get_project_slot(run.project_id)['state'],
+            'RELEASED')
+        self.assertFalse(
+            (run.run_dir / 'execution' / 'jobs'
+             / (job.job_id + '.runtime.json')).exists())
+
+    def test_building_journal_failure_with_pending_cleanup_keeps_ownership(self):
+        run = self.run_harness(run_id='20261220-171703')
+        runner = FakeDockerCliRunner()
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        original = ej._journal.write_journal
+
+        def fail_building(run_dir, job_id, *, state, **kwargs):
+            if state == 'BUILDING':
+                raise OSError('injected BUILDING journal failure')
+            return original(run_dir, job_id, state=state, **kwargs)
+
+        with mock.patch.object(
+                ej._journal, 'write_journal', side_effect=fail_building), \
+                mock.patch.object(
+                    ej._workspace.BuildWorkspace, 'cleanup',
+                    return_value='CLEANUP_PENDING'):
+            job = run.submit(manager)
+        self.assertEqual(job.status, 'CLEANUP_PENDING')
+        self.assertEqual(job.code, 'RECOVERY_JOURNAL_UNAVAILABLE')
+        record = manager._jobs[job.job_id]
+        self.assertTrue(record.terminal)
+        self.assertEqual(record.workspace_cleanup, 'CLEANUP_PENDING')
+        self.assertEqual(
+            run.authority.get_project_slot(run.project_id)['state'], 'ACTIVE')
+        self.assertTrue(
+            (run.run_dir / 'execution' / 'jobs'
+             / (job.job_id + '.runtime.json')).exists())
+        reconciled = manager.reconcile(job.job_id)
+        self.assertEqual(reconciled.status, 'BLOCKED')
+        self.assertEqual(reconciled.code, 'RECOVERY_JOURNAL_UNAVAILABLE')
+        self.assertEqual(
+            run.authority.get_project_slot(run.project_id)['state'],
+            'RELEASED')
+
+    def test_preparing_journal_failure_keeps_existing_fast_denial(self):
+        run = self.run_harness(run_id='20261220-171704')
+        manager = run.jobs()
+
+        def fail_all(*args, **kwargs):
+            raise OSError('injected PREPARING journal failure')
+
+        with mock.patch.object(
+                ej._journal, 'write_journal', side_effect=fail_all):
+            job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'RECOVERY_JOURNAL_UNAVAILABLE')
+        self.assertEqual(manager._jobs, {})
+        self.assertEqual(run.build_fake.prepare_count, 0)
+        self.assertEqual(run.build_fake.run_count, 0)
+        self.assertEqual(
+            run.authority.get_project_slot(run.project_id)['state'],
+            'RELEASED')
+
+
 if __name__ == '__main__':
     unittest.main()

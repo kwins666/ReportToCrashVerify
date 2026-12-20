@@ -1897,6 +1897,9 @@ class ExecutionJobs:
         handle = getattr(record, 'workspace', None)
         if handle is None:
             return
+        if self._ledger_has_active_attempt(getattr(record, 'ledger', None)):
+            record.workspace_cleanup = 'CLEANUP_PENDING'
+            return
         if not self._containers_proven_removed(record):
             # A mounted workspace must never be removed while an owned
             # container may still be running or its REMOVAL is unproven.
@@ -2229,6 +2232,40 @@ class ExecutionJobs:
                 removed = True
         if removed:
             self._release_project_slot(record)
+
+    def _abort_phase_journal_failure(self, record, ledger, lease_id):
+        """Finish a job whose BUILDING/TESTING journal write failed."""
+        code = 'RECOVERY_JOURNAL_UNAVAILABLE'
+        try:
+            finish_now = self._finish_time(ledger)
+            if self._ledger_has_active_attempt(ledger):
+                record.workspace_cleanup = 'CLEANUP_PENDING'
+                status = 'CLEANUP_PENDING'
+            else:
+                self._cancel_idle_ledger(ledger, finish_now)
+                self._cancel_lease(lease_id)
+                self._cleanup_record_workspace(record)
+                status = ('CLEANUP_PENDING'
+                          if record.workspace_cleanup == 'CLEANUP_PENDING'
+                          else 'BLOCKED')
+            if status == 'CLEANUP_PENDING':
+                record.pending_terminal = ('BLOCKED', code, False)
+            record.gaps.append({
+                'code': code,
+                'message': 'phase recovery journal could not be persisted',
+            })
+            self._finalize_record(record, status, code, False, ledger)
+            return self._snapshot(record)
+        except Exception:
+            # Last resort: release local waiters, but do not clear ownership
+            # or the recovery journal unless the normal finalizer succeeded.
+            with self._condition:
+                record.status = 'BLOCKED'
+                record.code = code
+                record.ok = False
+                record.terminal = True
+                self._condition.notify_all()
+            return self._snapshot(record)
 
     def _install_attempt_callbacks(self):
         """Install the controller-owned durable ownership recorder."""
@@ -2809,7 +2846,7 @@ class ExecutionJobs:
             _journal.write_journal(self._run_dir, record.job_id, state='BUILDING',
                                    plan_id=plan_id, lease_id=lease_id, phase='build')
         except Exception:
-            return self._snapshot(record)
+            return self._abort_phase_journal_failure(record, ledger, lease_id)
         phase = self._run_phase(
             record, 'build', self._build_executor, frozen, plan_dict,
             snapshot_path, limits, ledger, lease, lease_id, principal, now,
@@ -2834,7 +2871,7 @@ class ExecutionJobs:
             _journal.write_journal(self._run_dir, record.job_id, state='TESTING',
                                    plan_id=plan_id, lease_id=lease_id, phase='test')
         except Exception:
-            return self._snapshot(record)
+            return self._abort_phase_journal_failure(record, ledger, lease_id)
         phase = self._run_phase(
             record, 'test', self._test_executor, frozen, plan_dict,
             snapshot_path, limits, ledger, lease, lease_id, principal, now,
@@ -2927,7 +2964,7 @@ class ExecutionJobs:
             status, code = self._map_build_failure(
                 {'kind': 'terminal', 'result': build})
             return status, code, False
-        return record.status, record.code, bool(record.ok)
+        return 'BLOCKED', record.code or 'CLEANUP_PENDING', False
 
     def reconcile(self, job_id):
         """Retry owned container cleanup, then safely clean its workspace.

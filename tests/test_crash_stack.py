@@ -107,6 +107,23 @@ def valid_case(total_frames, *, frame_padding=''):
     return crash_stack, dynamic, artifacts
 
 
+def diagnostic_case(sanitizer, error_text, summary_text, frame='#0 task-0'):
+    """Build a one-frame case with caller-supplied diagnostic wording."""
+    crash_stack, dynamic, artifacts = valid_case(1)
+    lines = artifacts[SOURCE_REF].decode('utf-8').splitlines()
+    lines[1] = error_text
+    lines[2] = frame
+    lines[4] = summary_text
+    crash_stack.update({
+        'sanitizer': sanitizer,
+        'error_text': error_text,
+        'summary_text': summary_text,
+        'head_frames': [frame],
+    })
+    artifacts = {SOURCE_REF: ('\n'.join(lines) + '\n').encode('utf-8')}
+    return crash_stack, dynamic, artifacts
+
+
 def evidence_record(dynamic):
     return {
         'id': 'EVID-001',
@@ -469,6 +486,24 @@ class ContentMismatchTests(CrashStackContractCase):
                 mutate(dynamic['crash_stack'])
                 self.assertRejected(dynamic, artifacts)
 
+    def test_lone_cr_and_unicode_separators_cannot_sit_inside_one_line(self):
+        boundaries = ('\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\x85',
+                      '\u2028', '\u2029')
+        for boundary in boundaries:
+            with self.subTest(boundary=repr(boundary)):
+                self.assertEqual(
+                    len(('left' + boundary + 'right').splitlines()), 2)
+                for field in ('error_text', 'summary_text'):
+                    _, dynamic, artifacts = valid_case(40)
+                    crash_stack = dynamic['crash_stack']
+                    crash_stack[field] += boundary + 'injected'
+                    self.assertRejected(dynamic, artifacts)
+                for field in ('head_frames', 'tail_frames'):
+                    _, dynamic, artifacts = valid_case(40)
+                    crash_stack = dynamic['crash_stack']
+                    crash_stack[field][0] += boundary + 'injected'
+                    self.assertRejected(dynamic, artifacts)
+
 
 class FrameSequenceTests(CrashStackContractCase):
     def test_head_and_tail_numbers_must_be_consecutive(self):
@@ -499,6 +534,34 @@ class FrameSequenceTests(CrashStackContractCase):
         artifacts = _replace_source_line(
             artifacts, head['start_line'], malformed)
         self.assertRejected(dynamic, artifacts)
+
+    def test_frame_labels_are_exact_ascii_decimal_text(self):
+        def relabel(frame, old_number, label):
+            return frame.replace(f'#{old_number} ', f'#{label} ', 1)
+
+        for part, old_number in (('head', 0), ('tail', 30)):
+            for label in ('00', '٠', '９', '9' * 5000):
+                with self.subTest(part=part, label=label[:20]):
+                    _, dynamic, artifacts = valid_case(40)
+                    crash_stack = dynamic['crash_stack']
+                    span = _span_for(crash_stack, part)
+                    frames = crash_stack[part + '_frames']
+                    changed = relabel(
+                        frames[0], old_number, label)
+                    self.assertNotEqual(changed, frames[0])
+                    frames[0] = changed
+                    artifacts = _replace_source_line(
+                        artifacts, span['start_line'], changed)
+                    self.assertRejected(dynamic, artifacts)
+
+        for label in ('020', '٠', '9' * 5000):
+            with self.subTest(part='gap', label=label[:20]):
+                _, dynamic, artifacts = valid_case(40)
+                crash_stack = dynamic['crash_stack']
+                gap_line = _span_for(crash_stack, 'head')['end_line'] + 1
+                changed = relabel(frame_line(20), 20, label)
+                artifacts = _replace_source_line(artifacts, gap_line, changed)
+                self.assertRejected(dynamic, artifacts)
 
     def test_the_gap_must_contain_exactly_the_omitted_consecutive_frames(self):
         _, dynamic, artifacts = valid_case(40)
@@ -651,6 +714,76 @@ class DiagnosticTextTests(CrashStackContractCase):
             'AddressSanitizer: stack-overflow synthetic-target')
         self.assertRejected(dynamic, artifacts)
 
+    def test_ordinary_or_embedded_error_diagnostics_are_rejected(self):
+        rejected = (
+            ('parser', 'WARN ERROR: parser: unexpected token',
+             'SUMMARY: parser completed'),
+            ('AddressSanitizer',
+             'preamble ==4242==ERROR: AddressSanitizer: stack-overflow',
+             SUMMARY_TEXT),
+            ('AddressSanitizer',
+             ' ==4242==ERROR: AddressSanitizer: stack-overflow',
+             SUMMARY_TEXT),
+            ('AddressSanitizer',
+             'WARN ERROR: AddressSanitizer: stack-overflow',
+             SUMMARY_TEXT),
+            ('AddressSanitizer',
+             '==abc==ERROR: AddressSanitizer: stack-overflow',
+             SUMMARY_TEXT),
+        )
+        for sanitizer, error_text, summary_text in rejected:
+            with self.subTest(error_text=error_text):
+                _, dynamic, artifacts = diagnostic_case(
+                    sanitizer, error_text, summary_text)
+                self.assertRejected(dynamic, artifacts)
+
+    def test_sanitizer_name_must_be_an_exact_allowed_family(self):
+        for sanitizer in (
+                'NotAddressSanitizer', 'AddressSanitizerExtra',
+                'addresssanitizer', 'parser'):
+            with self.subTest(sanitizer=sanitizer):
+                crash_stack, dynamic, artifacts = diagnostic_case(
+                    sanitizer,
+                    f'==4242==ERROR: {sanitizer}: stack-overflow',
+                    f'SUMMARY: {sanitizer}: stack-overflow')
+                self.assertEqual(crash_stack['sanitizer'], sanitizer)
+                self.assertRejected(dynamic, artifacts)
+
+    def test_error_diagnostic_must_name_the_exact_sanitizer(self):
+        for error_text in (
+                '==4242==ERROR: AddressSanitizerExtra: stack-overflow',
+                '==4242==ERROR: NotAddressSanitizer: stack-overflow'):
+            with self.subTest(error_text=error_text):
+                _, dynamic, artifacts = diagnostic_case(
+                    'AddressSanitizer', error_text, SUMMARY_TEXT)
+                self.assertRejected(dynamic, artifacts)
+
+    def test_summary_must_start_with_the_exact_sanitizer_diagnostic(self):
+        for summary_text in (
+                'SUMMARY: NotAddressSanitizer: stack-overflow',
+                'SUMMARY: AddressSanitizerExtra: stack-overflow',
+                'SUMMARY:AddressSanitizer: stack-overflow',
+                'preamble SUMMARY: AddressSanitizer: stack-overflow'):
+            with self.subTest(summary_text=summary_text):
+                _, dynamic, artifacts = diagnostic_case(
+                    'AddressSanitizer', ERROR_TEXT, summary_text)
+                self.assertRejected(dynamic, artifacts)
+
+    def test_known_warning_family_and_unprefixed_error_are_allowed(self):
+        _, dynamic, artifacts = diagnostic_case(
+            'ThreadSanitizer',
+            '==4242==WARNING: ThreadSanitizer: data race',
+            'SUMMARY: ThreadSanitizer: data race')
+        self.assertIsNone(validate_record_crash_stack(
+            {'dynamic': dynamic}, artifacts))
+
+        _, dynamic, artifacts = diagnostic_case(
+            'AddressSanitizer',
+            'ERROR: AddressSanitizer: stack-overflow on address 0x0',
+            SUMMARY_TEXT)
+        self.assertIsNone(validate_record_crash_stack(
+            {'dynamic': dynamic}, artifacts))
+
     def test_sanitizer_name_must_be_nonempty_and_match_both_lines(self):
         for sanitizer in ('', '   ', 'MemorySanitizer'):
             with self.subTest(sanitizer=sanitizer):
@@ -673,6 +806,21 @@ class InvalidShapeTests(CrashStackContractCase):
         _, dynamic, artifacts = valid_case(40)
         dynamic['crash_stack']['extra'] = 1
         self.assertRejected(dynamic, artifacts)
+
+    def test_non_string_crash_stack_keys_raise_prefixed_value_error(self):
+        _, dynamic, artifacts = valid_case(40)
+        dynamic['crash_stack'][7] = 'not JSON'
+        with self.assertRaises(ValueError) as caught:
+            validate_record_crash_stack({'dynamic': dynamic}, artifacts)
+        self.assertTrue(
+            str(caught.exception).startswith('crash_stack provenance: '))
+
+        _, dynamic, artifacts = valid_case(40)
+        dynamic['crash_stack']['source_spans'][0][7] = 'not JSON'
+        with self.assertRaises(ValueError) as caught:
+            validate_record_crash_stack({'dynamic': dynamic}, artifacts)
+        self.assertTrue(
+            str(caught.exception).startswith('crash_stack provenance: '))
 
     def test_wrong_types_are_rejected_as_value_error(self):
         for value in (None, [], 'text', 7):
@@ -769,6 +917,16 @@ class NestedObservationTests(CrashStackContractCase):
         self.assertIsNone(validate_document('evidence',
                                             evidence_record(dynamic)))
 
+    def test_deeply_nested_observation_without_crash_stack_is_allowed(self):
+        _, dynamic, artifacts = valid_case(40)
+        child = nested_observation()
+        child['observations'] = [nested_observation()]
+        dynamic['observations'] = [child]
+        self.assertIsNone(
+            validate_record_crash_stack({'dynamic': dynamic}, artifacts))
+        self.assertIsNone(validate_document('evidence',
+                                            evidence_record(dynamic)))
+
     def test_nested_observation_crash_stack_is_rejected(self):
         _, dynamic, artifacts = valid_case(40)
         dynamic['observations'] = [
@@ -785,6 +943,20 @@ class NestedObservationTests(CrashStackContractCase):
         self.assertRejected(dynamic, artifacts)
         with self.assertRaises(ValidationError):
             validate_document('evidence', evidence_record(dynamic))
+
+    def test_deeply_nested_observation_crash_stack_is_rejected(self):
+        for keep_primary in (True, False):
+            with self.subTest(keep_primary=keep_primary):
+                _, dynamic, artifacts = valid_case(40)
+                child = nested_observation()
+                child['observations'] = [
+                    nested_observation(dynamic['crash_stack'])]
+                dynamic['observations'] = [nested_observation(), child]
+                if not keep_primary:
+                    del dynamic['crash_stack']
+                self.assertRejected(dynamic, artifacts)
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', evidence_record(dynamic))
 
 
 class ArchiveGateTests(unittest.TestCase):
@@ -834,6 +1006,19 @@ class ArchiveGateTests(unittest.TestCase):
             self.assertFalse((run_dir / 'evidence' / 'EVID-001').exists())
 
             del dynamic['observations'][0]['crash_stack']
+            dynamic['observations'][0]['observations'] = [
+                nested_observation(dynamic['crash_stack'])]
+            del dynamic['crash_stack']
+            (inputs / 'dynamic-EVID-001-deep.json').write_text(
+                json.dumps(evidence_record(dynamic), ensure_ascii=False),
+                encoding='utf-8')
+            rejected = call(
+                project, 'evidence', 'FIND-001', '--file',
+                'evidence-inputs/dynamic-EVID-001-deep.json', code=2, env=env)
+            self.assertEqual(rejected['errors'][0]['code'], 'BAD_ARGUMENTS')
+            self.assertFalse((run_dir / 'evidence' / 'EVID-001').exists())
+
+            del dynamic['observations'][0]['observations']
             (inputs / 'dynamic-EVID-001-clean.json').write_text(
                 json.dumps(evidence_record(dynamic), ensure_ascii=False),
                 encoding='utf-8')

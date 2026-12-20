@@ -13,8 +13,26 @@ _CRASH_STACK_KEYS = frozenset((
     'source_spans',
 ))
 _SPAN_KEYS = frozenset(('part', 'start_line', 'end_line'))
-_FRAME_RE = re.compile(r'^\s*#(\d+)\s')
+_FRAME_RE = re.compile(r'^\s*#([0-9]+)\s')
 _LINE_BOUNDARIES = frozenset('\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')
+_SANITIZER_FAMILIES = frozenset((
+    'AddressSanitizer',
+    'DataFlowSanitizer',
+    'HWAddressSanitizer',
+    'LeakSanitizer',
+    'MemorySanitizer',
+    'ThreadSanitizer',
+    'UndefinedBehaviorSanitizer',
+))
+_SANITIZER_ERROR_PATTERNS = {
+    name: re.compile(
+        r'^(?:==[0-9]+==)?(?:ERROR|WARNING): ' + re.escape(name) + r':')
+    for name in _SANITIZER_FAMILIES
+}
+_SANITIZER_SUMMARY_PATTERNS = {
+    name: re.compile(r'^SUMMARY: ' + re.escape(name) + r':')
+    for name in _SANITIZER_FAMILIES
+}
 
 
 def _error(message):
@@ -31,6 +49,32 @@ def _require_text(name, value):
     if any(character in _LINE_BOUNDARIES for character in value):
         raise _error(f'{name} must be a single source line')
     return value
+
+
+def _location(path):
+    return 'dynamic' + ''.join(
+        f'[{part}]' if isinstance(part, int) else f'.{part}'
+        for part in path)
+
+
+def _reject_nested_crash_stacks(dynamic):
+    """Reject crash_stack below the primary observation at any depth."""
+    pending = [((), dynamic)]
+    seen = set()
+    while pending:
+        path, value = pending.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, Mapping):
+            for key, child in value.items():
+                if key == 'crash_stack' and path:
+                    raise _error(
+                        _location(path) + ' must not carry crash_stack')
+                pending.append(((*path, key), child))
+        elif isinstance(value, (list, tuple)):
+            for index, child in enumerate(value):
+                pending.append(((*path, index), child))
 
 
 def frame_layout(total_frames):
@@ -52,15 +96,9 @@ def validate_record_crash_stack(record, artifacts):
     dynamic = record.get('dynamic')
     if not isinstance(dynamic, Mapping):
         return None
-    observations = dynamic.get('observations')
     # Only the primary dynamic observation may carry a crash stack; nested
-    # observations are control runs.
-    if isinstance(observations, list):
-        for index, observation in enumerate(observations):
-            if (isinstance(observation, Mapping)
-                    and 'crash_stack' in observation):
-                raise _error(
-                    f'nested observation {index} must not carry crash_stack')
+    # observations are control runs, at any depth.
+    _reject_nested_crash_stacks(dynamic)
     if 'crash_stack' not in dynamic:
         return None
     if dynamic.get('dynamic_verdict') != 'REPRODUCED':
@@ -71,6 +109,8 @@ def validate_record_crash_stack(record, artifacts):
     crash_stack = dynamic['crash_stack']
     if not isinstance(crash_stack, Mapping):
         raise _error('crash_stack must be an object')
+    if any(not isinstance(key, str) for key in crash_stack):
+        raise _error('crash_stack keys must be strings')
     missing = sorted(_CRASH_STACK_KEYS - set(crash_stack))
     if missing:
         raise _error('crash_stack is missing ' + ', '.join(missing))
@@ -81,6 +121,8 @@ def validate_record_crash_stack(record, artifacts):
     sanitizer = crash_stack['sanitizer']
     if not isinstance(sanitizer, str) or not sanitizer.strip():
         raise _error('sanitizer must be a nonempty string')
+    if sanitizer not in _SANITIZER_ERROR_PATTERNS:
+        raise _error('sanitizer must name a supported sanitizer family')
     error_text = _require_text('error_text', crash_stack['error_text'])
     summary_text = _require_text('summary_text', crash_stack['summary_text'])
 
@@ -149,6 +191,8 @@ def validate_record_crash_stack(record, artifacts):
             zip(source_spans, expected_parts)):
         if not isinstance(span, Mapping):
             raise _error('source_spans entries must be objects')
+        if any(not isinstance(key, str) for key in span):
+            raise _error('source_spans entries must have string keys')
         if set(span) != _SPAN_KEYS:
             raise _error(
                 'each source_spans entry must contain exactly part, '
@@ -216,11 +260,11 @@ def validate_record_crash_stack(record, artifacts):
     if total_frames != len(head_frames) + len(tail_frames) + omitted_frames:
         raise _error('total_frames does not equal the cited frame counts')
 
-    if f'ERROR: {sanitizer}:' not in error_text:
+    if _SANITIZER_ERROR_PATTERNS[sanitizer].match(error_text) is None:
         raise _error(
-            'error_text must contain the sanitizer ERROR diagnostic')
-    if (not summary_text.startswith('SUMMARY:')
-            or sanitizer not in summary_text):
+            'error_text must start with the sanitizer ERROR or WARNING '
+            'diagnostic')
+    if _SANITIZER_SUMMARY_PATTERNS[sanitizer].match(summary_text) is None:
         raise _error(
             'summary_text must begin with SUMMARY: and name the sanitizer')
 
@@ -229,7 +273,7 @@ def validate_record_crash_stack(record, artifacts):
         if match is None:
             raise _error(
                 f'head_frames[{index}] is not a numbered frame line')
-        if int(match.group(1)) != index:
+        if match.group(1) != str(index):
             raise _error(f'head_frames[{index}] must be numbered #{index}')
     tail_first_number = total_frames - len(tail_frames)
     for index, frame in enumerate(tail_frames):
@@ -238,7 +282,7 @@ def validate_record_crash_stack(record, artifacts):
             raise _error(
                 f'tail_frames[{index}] is not a numbered frame line')
         expected_number = tail_first_number + index
-        if int(match.group(1)) != expected_number:
+        if match.group(1) != str(expected_number):
             raise _error(
                 f'tail_frames[{index}] must be numbered #{expected_number}')
 
@@ -255,7 +299,7 @@ def validate_record_crash_stack(record, artifacts):
                 match = _FRAME_RE.match(line)
                 expected_number = len(head_frames) + offset
                 if (match is None
-                        or int(match.group(1)) != expected_number):
+                        or match.group(1) != str(expected_number)):
                     raise _error(
                         'lines between the head and tail spans are not the '
                         'omitted consecutive frame lines')

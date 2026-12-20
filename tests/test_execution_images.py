@@ -475,7 +475,8 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(
             stat.S_IMODE(os.lstat(destination / 'tools' / 'run.sh').st_mode), 0o555)
         self.assertEqual(
-            stat.S_IMODE(os.lstat(destination / 'snapshot.json').st_mode), 0o444)
+            stat.S_IMODE(os.lstat(destination / ss.SNAPSHOT_MANIFEST_NAME).st_mode),
+            0o444)
         self.assertEqual((destination / 'src' / 'main.c').read_bytes(),
                          b'int main(void) { return 0; }\n')
         self.assertEqual(os.readlink(destination / 'include' / 'alias.h'), 'real.h')
@@ -581,12 +582,13 @@ class SnapshotTests(unittest.TestCase):
         # Manifest edited (even to another structurally valid JSON).
         manifest = make_copy('manifest')
         os.chmod(manifest, 0o755)
-        os.chmod(manifest / 'snapshot.json', 0o644)
-        raw = json.loads((manifest / 'snapshot.json').read_text(encoding='utf-8'))
+        os.chmod(manifest / ss.SNAPSHOT_MANIFEST_NAME, 0o644)
+        raw = json.loads(
+            (manifest / ss.SNAPSHOT_MANIFEST_NAME).read_text(encoding='utf-8'))
         raw['entries'] = raw['entries'][:-1]
-        (manifest / 'snapshot.json').write_text(
+        (manifest / ss.SNAPSHOT_MANIFEST_NAME).write_text(
             json.dumps(raw, sort_keys=True, indent=2) + '\n', encoding='utf-8')
-        os.chmod(manifest / 'snapshot.json', 0o444)
+        os.chmod(manifest / ss.SNAPSHOT_MANIFEST_NAME, 0o444)
         os.chmod(manifest, 0o555)
         with self.assertRaises(ss.SnapshotError) as caught:
             ss.verify_snapshot(manifest)
@@ -610,6 +612,196 @@ class SnapshotTests(unittest.TestCase):
         with self.assertRaises(ss.SnapshotError) as caught:
             ss.verify_snapshot(self.root / 'no-such-artifact')
         self.assertEqual(caught.exception.code, 'SNAPSHOT_TAMPERED')
+
+    def test_root_snapshot_json_is_legitimate_source_not_artifact_manifest(self):
+        content = b'{"this": "is project source data, not the snapshot manifest"}\n'
+        write_file(self.project / 'snapshot.json', content, 0o644)
+        snapshot = self.snapshot()
+        by_path = {entry['path']: entry for entry in snapshot['entries']}
+        self.assertIn('snapshot.json', by_path)
+        self.assertEqual(by_path['snapshot.json']['type'], 'regular')
+        self.assertEqual(by_path['snapshot.json']['size'], len(content))
+        self.assertEqual(by_path['snapshot.json']['digest'],
+                         'sha256:' + sha256_hex(content))
+        self.assertNotEqual(ss.SNAPSHOT_MANIFEST_NAME, 'snapshot.json')
+        self.assertTrue(ss.SNAPSHOT_MANIFEST_NAME.startswith('.'))
+
+        destination = self.root / 'collision-artifact'
+        result = ss.persist_snapshot(
+            self.project, snapshot, destination, workspace_root=self.workspace)
+        self.assertTrue(result['verified'])
+        self.assertEqual(result['snapshot'], snapshot)
+        self.assertEqual(ss.load_snapshot(destination), snapshot)
+        self.assertEqual(ss.verify_snapshot(
+            destination, expected_source_sha256=snapshot['source_sha256']),
+            snapshot)
+        self.assertEqual((destination / 'snapshot.json').read_bytes(), content)
+        self.assertEqual(
+            stat.S_IMODE(os.lstat(destination / 'snapshot.json').st_mode), 0o444)
+        manifest_path = destination / ss.SNAPSHOT_MANIFEST_NAME
+        self.assertTrue(manifest_path.is_file())
+        self.assertEqual(stat.S_IMODE(os.lstat(manifest_path).st_mode), 0o444)
+        # The internal manifest is an artifact of the snapshot and never a
+        # source entry.
+        self.assertNotIn(ss.SNAPSHOT_MANIFEST_NAME, by_path)
+
+        # Tampering with the legitimate root source file is still detected.
+        os.chmod(destination, 0o755)
+        os.chmod(destination / 'snapshot.json', 0o644)
+        (destination / 'snapshot.json').write_bytes(b'{"tampered": true}\n')
+        os.chmod(destination / 'snapshot.json', 0o444)
+        os.chmod(destination, 0o555)
+        with self.assertRaises(ss.SnapshotError) as caught:
+            ss.verify_snapshot(destination)
+        self.assertEqual(caught.exception.code, 'SNAPSHOT_TAMPERED')
+
+    def test_internal_manifest_name_is_reserved_from_project_source_namespace(self):
+        self.assertNotEqual(ss.SNAPSHOT_MANIFEST_NAME, 'snapshot.json')
+        reserved = write_file(self.project / ss.SNAPSHOT_MANIFEST_NAME,
+                              b'{"looks": "like source"}\n')
+        with self.assertRaises(ss.SnapshotError) as caught:
+            self.snapshot()
+        self.assertEqual(caught.exception.code, 'SNAPSHOT_UNSAFE')
+        reserved.unlink()
+        self.assertIn('README.md', {entry['path'] for entry in self.snapshot()['entries']})
+        # A nested file with the same base name is harmless ordinary source.
+        write_file(self.project / 'src' / ss.SNAPSHOT_MANIFEST_NAME, b'nested\n')
+        nested = self.snapshot()
+        self.assertIn('src/' + ss.SNAPSHOT_MANIFEST_NAME,
+                      {entry['path'] for entry in nested['entries']})
+        nested_destination = self.root / 'nested-same-name-artifact'
+        self.assertTrue(ss.persist_snapshot(
+            self.project, nested, nested_destination,
+            workspace_root=self.workspace)['verified'])
+
+    def test_persist_rejects_oversized_manifest_before_publish(self):
+        snapshot = self.snapshot()
+        payload = ss._serialized_snapshot(snapshot)
+        self.assertGreater(len(payload), 64)
+        staging_parent = self.root / 'bounded-parent'
+        staging_parent.mkdir()
+        destination = staging_parent / 'artifact'
+        with mock.patch.object(ss, 'MANIFEST_LIMIT_BYTES', len(payload) - 1):
+            with self.assertRaises(ss.SnapshotError) as caught:
+                ss.persist_snapshot(
+                    self.project, snapshot, destination,
+                    workspace_root=self.workspace)
+        self.assertEqual(caught.exception.code, 'SNAPSHOT_TOO_LARGE')
+        self.assertFalse(os.path.lexists(destination))
+        self.assertEqual(list(staging_parent.iterdir()), [])
+        # The exact inclusive limit is publishable and verifiable.
+        with mock.patch.object(ss, 'MANIFEST_LIMIT_BYTES', len(payload)):
+            result = ss.persist_snapshot(
+                self.project, snapshot, destination,
+                workspace_root=self.workspace)
+        self.assertTrue(result['verified'])
+        self.assertEqual(ss.verify_snapshot(destination), snapshot)
+
+    def test_persist_rolls_back_published_artifact_on_postpublish_failure(self):
+        snapshot = self.snapshot()
+
+        def check_clean(parent):
+            self.assertEqual(list(parent.iterdir()), [])
+
+        # Directory fsync fails after the atomic rename.
+        parent_sync = self.root / 'sync-fail-parent'
+        parent_sync.mkdir()
+        destination = parent_sync / 'artifact'
+        with mock.patch.object(ss, '_fsync_directory',
+                               side_effect=OSError('simulated sync failure')):
+            with self.assertRaises(ss.SnapshotError) as caught:
+                ss.persist_snapshot(
+                    self.project, snapshot, destination,
+                    workspace_root=self.workspace)
+        self.assertEqual(caught.exception.code, 'SNAPSHOT_INVALID')
+        self.assertFalse(os.path.lexists(destination))
+        check_clean(parent_sync)
+
+        # Post-publish verification failure must not leave a published target.
+        parent_verify = self.root / 'verify-fail-parent'
+        parent_verify.mkdir()
+        destination = parent_verify / 'artifact'
+        with mock.patch.object(
+                ss, 'verify_snapshot',
+                side_effect=ss.SnapshotError('SNAPSHOT_TAMPERED',
+                                             'simulated verification failure')):
+            with self.assertRaises(ss.SnapshotError) as caught:
+                ss.persist_snapshot(
+                    self.project, snapshot, destination,
+                    workspace_root=self.workspace)
+        self.assertEqual(caught.exception.code, 'SNAPSHOT_TAMPERED')
+        self.assertFalse(os.path.lexists(destination))
+        check_clean(parent_verify)
+
+    def test_verify_requires_read_only_artifact_root_owned_by_verifier(self):
+        snapshot = self.snapshot()
+        destination = self.root / 'mode-artifact'
+        ss.persist_snapshot(
+            self.project, snapshot, destination, workspace_root=self.workspace)
+        # The published root is owned by the verifier and exactly 0555.
+        info = os.lstat(destination)
+        self.assertEqual(info.st_uid, os.geteuid())
+        self.assertEqual(stat.S_IMODE(info.st_mode), 0o555)
+        for mode in (0o755, 0o575, 0o557, 0o777, 0o500, 0o555 | 0o002):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(destination, mode)
+                try:
+                    for call in (ss.load_snapshot, ss.verify_snapshot):
+                        with self.assertRaises(ss.SnapshotError) as caught:
+                            call(destination)
+                        self.assertEqual(caught.exception.code, 'SNAPSHOT_TAMPERED')
+                finally:
+                    os.chmod(destination, 0o555)
+        self.assertEqual(ss.verify_snapshot(destination), snapshot)
+        # An artifact root owned by another principal is not trusted even
+        # when its permission bits happen to look read-only.
+        with mock.patch.object(ss.os, 'geteuid', return_value=os.geteuid() + 1):
+            for call in (ss.load_snapshot, ss.verify_snapshot):
+                with self.assertRaises(ss.SnapshotError) as caught:
+                    call(destination)
+                self.assertEqual(caught.exception.code, 'SNAPSHOT_TAMPERED')
+        self.assertEqual(ss.verify_snapshot(destination), snapshot)
+
+    def test_workspace_symlink_resolution_is_consistent_for_default_and_explicit(self):
+        def make_project(name):
+            project = self.root / name
+            project.mkdir()
+            write_file(project / 'main.c', b'int main(void) { return 0; }\n')
+            return project
+
+        # Default workspace symlink to an internal tool-state directory: the
+        # actual resolved directory is excluded, and the project entry that is
+        # a directory symlink is rejected just as with an explicit workspace.
+        internal = make_project('internal-link-project')
+        write_file(internal / 'tool-state' / 'state.json', b'{"tool": true}')
+        os.symlink('tool-state', internal / '.report-to-crash-verify')
+        for kwargs in ({}, {'workspace_root': internal / '.report-to-crash-verify'}):
+            with self.subTest(kind='internal', kwargs=kwargs):
+                with self.assertRaises(ss.SnapshotError) as caught:
+                    ss.create_snapshot(internal, **kwargs)
+                self.assertEqual(caught.exception.code, 'SNAPSHOT_UNSAFE')
+
+        # Default workspace symlink escaping the project is also rejected,
+        # never silently treated as an excluded lexical path.
+        external = make_project('external-link-project')
+        outside = self.root / 'linked-tool-state'
+        write_file(outside / 'secret-state.json', b'{"tool": true}')
+        os.symlink(outside, external / '.report-to-crash-verify')
+        for kwargs in ({}, {'workspace_root': external / '.report-to-crash-verify'}):
+            with self.subTest(kind='external', kwargs=kwargs):
+                with self.assertRaises(ss.SnapshotError) as caught:
+                    ss.create_snapshot(external, **kwargs)
+                self.assertEqual(caught.exception.code, 'SNAPSHOT_UNSAFE')
+
+        # An ordinary real directory continues to work for both spellings.
+        regular = make_project('regular-workspace-project')
+        workspace = regular / '.report-to-crash-verify'
+        write_file(workspace / 'state.json', b'{"tool": true}')
+        default_snapshot = ss.create_snapshot(regular)
+        explicit_snapshot = ss.create_snapshot(regular, workspace_root=workspace)
+        self.assertEqual(default_snapshot, explicit_snapshot)
+        self.assertEqual([entry['path'] for entry in default_snapshot['entries']],
+                         ['main.c'])
 
 
 def canonical_digest(value):
@@ -663,6 +855,7 @@ class CacheIdentityKeyTests(unittest.TestCase):
             'platform': PLATFORM_AMD64, 'toolchain': TOOLCHAIN,
             'lock_digest': LOCK_DIGEST, 'recipe_id': RECIPE_ID,
             'recipe_version': 1,
+            'dependencies': [],
         }
         self.assertEqual(first.image_key, canonical_digest(image_body))
         build_body = {
@@ -816,6 +1009,94 @@ class CacheIdentityKeyTests(unittest.TestCase):
         self.assertEqual(final.as_dict()['build_key'], final.build_key)
         self.assertEqual(final.as_dict()['test_key'], final.test_key)
         self.assertEqual(final.as_dict()['unavailable'], [])
+
+    def test_dependency_pins_are_bound_into_image_identity_and_cache_chain(self):
+        pins = [
+            {'id': 'cmake', 'version': '3.28.3', 'digest': 'sha256:' + 'a' * 64},
+            {'id': 'ninja', 'version': '1.11.1', 'digest': 'sha256:' + 'b' * 64},
+        ]
+        first = im.derive_keys(**key_inputs(dependencies=pins))
+        self.assertTrue(is_sha256_digest(first.image_key))
+        self.assertTrue(is_sha256_digest(first.build_key))
+        self.assertTrue(is_sha256_digest(first.test_key))
+        variants = [
+            [dict(pins[0], version='3.29.1'), pins[1]],
+            [dict(pins[0], digest='sha256:' + 'c' * 64), pins[1]],
+            [dict(pins[0], id='cmake-ng'), pins[1]],
+            pins + [{'id': 'ninja-extra', 'version': '1.12.0',
+                     'digest': 'sha256:' + 'd' * 64}],
+            [pins[1]],
+        ]
+        for changed in variants:
+            with self.subTest(changed=changed):
+                other = im.derive_keys(**key_inputs(dependencies=changed))
+                self.assertNotEqual(other.image_key, first.image_key)
+                self.assertNotEqual(other.build_key, first.build_key)
+                self.assertNotEqual(other.test_key, first.test_key)
+        # Pin order is canonicalized by dependency id.
+        self.assertEqual(
+            im.derive_keys(**key_inputs(dependencies=list(reversed(pins)))),
+            first)
+        for invalid in (
+                'unbound', [None], [{'id': 'cmake'}],
+                [{'id': 'cmake', 'version': '', 'digest': 'sha256:' + 'a' * 64}],
+                [{'id': 'cmake', 'version': '1.0', 'digest': 'latest'}],
+                [dict(pins[0]), dict(pins[0])],
+                [dict(pins[0], extra=True)]):
+            with self.subTest(invalid=invalid):
+                keys = im.derive_keys(**key_inputs(dependencies=invalid))
+                self.assertIsNone(keys.image_key)
+                self.assertIsNone(keys.build_key)
+                self.assertIsNone(keys.test_key)
+                self.assertIn('IMAGE_DEPENDENCIES_UNKNOWN', keys.unavailable)
+
+    def test_optional_key_metadata_and_toolchain_reject_placeholders(self):
+        placeholder_lists = [
+            '', '   ', 'unbound', 'UNBOUND', 'unknown', [], {},
+            ['unbound'], ['unknown'], [''], ['ok', 'unknown'], {'asan': ''},
+            {'asan': 'unbound'}, {'asan': None}, {'': 'asan'},
+        ]
+        for field, reason in (
+                ('detectors', 'TEST_DETECTORS_UNKNOWN'),
+                ('environment', 'TEST_ENVIRONMENT_UNKNOWN'),
+                ('collectors', 'TEST_COLLECTORS_UNKNOWN')):
+            for value in placeholder_lists:
+                with self.subTest(field=field, value=value):
+                    keys = im.derive_keys(**key_inputs(**{field: value}))
+                    self.assertTrue(is_sha256_digest(keys.image_key))
+                    self.assertTrue(is_sha256_digest(keys.build_key))
+                    self.assertIsNone(keys.test_key)
+                    self.assertIn(reason, keys.unavailable)
+        for value in (False, True, 0, '', '   ', 'unbound', 'unknown', {}, [],
+                      {'generator': ''}, {'generator': 'unbound'},
+                      {'generator': None}, ['Ninja']):
+            with self.subTest(build_config=value):
+                keys = im.derive_keys(**key_inputs(build_config=value))
+                self.assertTrue(is_sha256_digest(keys.image_key))
+                self.assertIsNone(keys.build_key)
+                self.assertIsNone(keys.test_key)
+                self.assertIn('BUILD_CONFIG_UNKNOWN', keys.unavailable)
+        for value in (
+                {'name': 'gcc'}, {'version': '13.2.0'}, {},
+                {'name': 'gcc', 'version': ''},
+                {'name': 'gcc', 'version': 'unbound'},
+                {'name': 'unbound', 'version': '13.2.0'},
+                {'name': 'gcc', 'version': '13.2.0', 'extra': True},
+                ['gcc', '13.2.0'], 'gcc', 'unbound', False):
+            with self.subTest(toolchain=value):
+                keys = im.derive_keys(**key_inputs(toolchain=value))
+                self.assertIsNone(keys.image_key)
+                self.assertIsNone(keys.build_key)
+                self.assertIsNone(keys.test_key)
+                self.assertIn('IMAGE_TOOLCHAIN_UNKNOWN', keys.unavailable)
+        # Legitimate non-placeholder metadata values remain cacheable.
+        valid = im.derive_keys(**key_inputs(
+            detectors={'asan': '18.1.0', 'ubsan': True},
+            environment={'image': 'debian-12', 'network': 'none'},
+            collectors={'coverage': {'tool': 'lcov', 'version': '2.0'}},
+            build_config={'generator': 'Ninja', 'config': 'Release'},
+            toolchain={'name': 'gcc', 'version': '13.2.0'}))
+        self.assertTrue(is_sha256_digest(valid.test_key))
 
 
 BASE_ID = 'rtc-cpp-base-v1-amd64'
@@ -984,6 +1265,7 @@ class ImageCatalogAndPreparationTests(unittest.TestCase):
             base_digest=base['digest'], platform=base['platform'],
             toolchain=base['toolchain'], lock_digest=recipe['lock_digest'],
             recipe_id=RECIPE_ID, recipe_version=recipe['version'],
+            dependencies=recipe['dependencies'],
             project_id=PROJECT_ID, source_sha256=SOURCE_SHA256,
             build_config={'generator': 'Ninja'},
             test_ids=['example-unit'], profiles=['standard'],
@@ -995,6 +1277,7 @@ class ImageCatalogAndPreparationTests(unittest.TestCase):
             base_digest=base['digest'], platform=base['platform'],
             toolchain=base['toolchain'], lock_digest=recipe['lock_digest'],
             recipe_id=RECIPE_ID, recipe_version=recipe['version'],
+            dependencies=recipe['dependencies'],
             project_id='b' * 64, source_sha256=SOURCE_SHA256_B,
             build_config={'generator': 'Unix Makefiles'},
             test_ids=['example-integration'], profiles=['deep'],
@@ -1260,7 +1543,11 @@ class ImageCatalogAndPreparationTests(unittest.TestCase):
             platform=self.request['platform'],
             toolchain=self.request['toolchain'],
             lock_digest=self.request['lock_digest'], recipe_id=RECIPE_ID,
-            recipe_version=1, project_id=PROJECT_ID,
+            recipe_version=1,
+            dependencies=im.resolve_recipe(
+                self.catalog, recipe_id=RECIPE_ID,
+                platform=PLATFORM_AMD64)['dependencies'],
+            project_id=PROJECT_ID,
             source_sha256=SOURCE_SHA256, build_config={'generator': 'Ninja'},
             test_ids=['example-unit'], profiles=['standard'],
             detectors=['asan'], environment={'network': 'none'},
@@ -1270,7 +1557,11 @@ class ImageCatalogAndPreparationTests(unittest.TestCase):
             platform=self.request['platform'],
             toolchain=self.request['toolchain'],
             lock_digest=self.request['lock_digest'], recipe_id=RECIPE_ID,
-            recipe_version=1, project_id='b' * 64,
+            recipe_version=1,
+            dependencies=im.resolve_recipe(
+                self.catalog, recipe_id=RECIPE_ID,
+                platform=PLATFORM_AMD64)['dependencies'],
+            project_id='b' * 64,
             source_sha256=SOURCE_SHA256_B, build_config={'generator': 'Ninja'},
             test_ids=['example-unit', 'example-integration'],
             profiles=['deep'], detectors=['asan'],
@@ -1288,6 +1579,180 @@ class ImageCatalogAndPreparationTests(unittest.TestCase):
         self.assertEqual(fresh['digest'], result['digest'])
         self.assertNotEqual(tree_state(self.store.root), {})
         self.assertIn('images', {part.name for part in self.store.root.iterdir()})
+
+    def test_catalog_dependency_pin_change_builds_new_image_and_records_full_pins(self):
+        self.install_base()
+        old = im.prepare_image(
+            self.request, catalog=self.catalog, store=self.store,
+            builder=FakeBuilder(b'original-pinned-layer-v1'))
+        self.assertEqual(old['status'], 'PREPARED')
+        original_resolved = im.resolve_recipe(
+            self.catalog, recipe_id=RECIPE_ID, platform=PLATFORM_AMD64)
+        self.assertEqual(old['record']['dependencies'],
+                         original_resolved['dependencies'])
+        self.assertEqual(
+            {dep['id']: dep for dep in old['record']['dependencies']},
+            {'cmake': {'id': 'cmake', 'version': '3.28.3',
+                       'digest': 'sha256:e07b6a4a930cf64532e7ecd4021b2dcaf'
+                                 '8dcc3f6a6e1b40a516ace01deffcac5'},
+             'ninja': {'id': 'ninja', 'version': '1.11.1',
+                       'digest': 'sha256:11eaebdf0a26efbf77d3fb355e0b8ec6'
+                                 '702c6764b5df83ee9afabbfe53a0cb33'}})
+
+        def amd64_recipe(catalog):
+            return next(item for item in catalog['recipes']
+                        if item['id'] == RECIPE_ID
+                        and item['platform'] == PLATFORM_AMD64)
+
+        def changed_version(c):
+            amd64_recipe(c)['dependencies'][0]['version'] = '3.29.1'
+
+        def changed_digest(c):
+            amd64_recipe(c)['dependencies'][0]['digest'] = 'sha256:' + 'f' * 64
+
+        def changed_id(c):
+            amd64_recipe(c)['dependencies'][0]['id'] = 'cmake-ng'
+
+        def added_pin(c):
+            amd64_recipe(c)['dependencies'].append({
+                'id': 'pkg-config', 'version': '1.8.1',
+                'digest': 'sha256:' + 'e' * 64,
+            })
+
+        for mutate in (changed_version, changed_digest, changed_id, added_pin):
+            with self.subTest(mutation=mutate.__name__):
+                changed_catalog = copy.deepcopy(self.catalog)
+                mutate(changed_catalog)
+                changed_catalog = im.validate_catalog(changed_catalog)
+                changed_resolved = im.resolve_recipe(
+                    changed_catalog, recipe_id=RECIPE_ID,
+                    platform=PLATFORM_AMD64)
+                # The catalog's lock digest is unchanged; the full pin set
+                # itself must still change image identity.
+                self.assertEqual(changed_resolved['lock_digest'],
+                                 original_resolved['lock_digest'])
+                self.assertNotEqual(changed_resolved['image_key'],
+                                    original_resolved['image_key'])
+                self.assertNotEqual(changed_resolved['dependencies'],
+                                    original_resolved['dependencies'])
+                changed_request = im.build_prepare_request(
+                    changed_catalog, recipe_id=RECIPE_ID,
+                    platform=PLATFORM_AMD64)
+                self.assertNotEqual(changed_request['image_key'],
+                                    self.request['image_key'])
+                # An old request or image identity is stale under new pins.
+                with self.assertRaises(im.ImageError) as caught:
+                    im.validate_prepare_request(
+                        self.request, catalog=changed_catalog)
+                self.assertEqual(caught.exception.code, 'IMAGE_REQUEST_STALE')
+                builder = FakeBuilder(b'changed-pins-layer')
+                result = im.prepare_image(
+                    changed_request, catalog=changed_catalog, store=self.store,
+                    builder=builder)
+                self.assertEqual(result['status'], 'PREPARED')
+                self.assertTrue(result['built'])
+                self.assertTrue(result['cache_written'])
+                self.assertEqual(len(builder.calls), 1)
+                self.assertEqual(result['image_key'],
+                                 changed_resolved['image_key'])
+                self.assertNotEqual(result['digest'], old['digest'])
+                self.assertEqual(result['record']['dependencies'],
+                                 changed_resolved['dependencies'])
+                self.assertEqual(result['record']['image_key'],
+                                 changed_resolved['image_key'])
+                # The pinned record passes verification only under the new
+                # catalog; the old catalog still serves the old image.
+                self.assertEqual(
+                    self.store.lookup_recipe(
+                        changed_catalog, recipe_id=RECIPE_ID,
+                        platform=PLATFORM_AMD64)['digest'],
+                    result['digest'])
+                self.assertEqual(
+                    self.store.lookup_recipe(
+                        self.catalog, recipe_id=RECIPE_ID,
+                        platform=PLATFORM_AMD64)['digest'],
+                    old['digest'])
+                # A tampered stored pin set invalidates the record even if
+                # an adversary recomputes record_digest.
+                record_path = (self.store.images_dir / result['digest'][7:]
+                               / 'record.json')
+                saved_record = record_path.read_bytes()
+                try:
+                    tampered = json.loads(saved_record.decode('utf-8'))
+                    tampered['dependencies'][0]['version'] = '0.0.0'
+                    body = dict(tampered)
+                    body.pop('record_digest')
+                    tampered['record_digest'] = canonical_digest(body)
+                    record_path.write_text(
+                        json.dumps(tampered, sort_keys=True, indent=2) + '\n',
+                        encoding='utf-8')
+                    self.assertEqual(
+                        self.store.lookup_recipe(
+                            changed_catalog, recipe_id=RECIPE_ID,
+                            platform=PLATFORM_AMD64)['status'],
+                        'CACHE_CORRUPT')
+                finally:
+                    record_path.write_bytes(saved_record)
+                self.assertEqual(
+                    self.store.lookup_recipe(
+                        changed_catalog, recipe_id=RECIPE_ID,
+                        platform=PLATFORM_AMD64)['digest'],
+                    result['digest'])
+        # The original image record remains intact and usable.
+        lookup_old = self.store.lookup_recipe(
+            self.catalog, recipe_id=RECIPE_ID, platform=PLATFORM_AMD64)
+        self.assertEqual(lookup_old['status'], 'AVAILABLE')
+        self.assertEqual(lookup_old['digest'], old['digest'])
+        self.assertEqual(lookup_old['record'], old['record'])
+
+    def test_publish_fsync_failure_rolls_back_and_reports_failure(self):
+        self.install_base()
+        before = tree_state(self.store.root)
+        real_fsync = im._fsync_directory
+        seen = []
+
+        def fail_filesystem_sync(directory):
+            seen.append(Path(directory))
+            if Path(directory) == self.store.images_dir:
+                raise OSError('simulated directory fsync failure')
+            return real_fsync(directory)
+
+        with mock.patch.object(im, '_fsync_directory',
+                               side_effect=fail_filesystem_sync):
+            result = im.prepare_image(
+                self.request, catalog=self.catalog, store=self.store,
+                builder=FakeBuilder(b'never-durable-layer'))
+        self.assertIn(self.store.images_dir, seen)
+        self.assertEqual(result['status'], 'CACHE_WRITE_FAILED')
+        self.assertIsNone(result['digest'])
+        self.assertIsNone(result['record'])
+        self.assertFalse(result['built'])
+        self.assertFalse(result['cache_written'])
+        self.assertEqual(result['reason'], 'IMAGE_STORE_WRITE_FAILED')
+        # Nothing remains usable as a cache hit after the reported failure.
+        self.assertEqual(tree_state(self.store.root), before)
+        lookup = self.store.lookup_recipe(
+            self.catalog, recipe_id=RECIPE_ID, platform=PLATFORM_AMD64)
+        self.assertEqual(lookup['status'], 'UNAVAILABLE')
+        self.assertIsNone(lookup['digest'])
+
+        # Base installation also reports a stable ImageError and rolls back
+        # an unfsynced publish instead of leaving a target behind.
+        fresh = self.make_store('sync-failure-base-store')
+
+        def fail_base_sync(directory):
+            if Path(directory) == fresh.images_dir:
+                raise OSError('simulated directory fsync failure')
+            return real_fsync(directory)
+
+        with mock.patch.object(im, '_fsync_directory',
+                               side_effect=fail_base_sync):
+            with self.assertRaises(im.ImageError) as caught:
+                fresh.install_base(self.catalog, BASE_ID)
+        self.assertEqual(caught.exception.code, 'IMAGE_STORE_WRITE_FAILED')
+        self.assertEqual(list(fresh.images_dir.iterdir()), [])
+        self.assertEqual(fresh.lookup_base(self.catalog, BASE_ID)['status'],
+                         'UNAVAILABLE')
 
     def test_prepare_failures_never_overwrite_old_image_or_fake_digest(self):
         self.install_base()
@@ -1522,6 +1987,7 @@ class ImageCatalogAndPreparationTests(unittest.TestCase):
             lock_digest=resolved['lock_digest'],
             recipe_id=resolved['recipe_id'],
             recipe_version=resolved['recipe_version'],
+            dependencies=resolved['dependencies'],
             project_id=plan['project_id'], source_sha256=plan['source_sha256'],
             build_config={'generator': 'Ninja', 'config': 'Release'},
             test_ids=plan['test_ids'], profiles=plan['profiles'],
@@ -1537,6 +2003,7 @@ class ImageCatalogAndPreparationTests(unittest.TestCase):
             lock_digest=resolved['lock_digest'],
             recipe_id=resolved['recipe_id'],
             recipe_version=resolved['recipe_version'],
+            dependencies=resolved['dependencies'],
             project_id=plan['project_id'], source_sha256=None,
             build_config={'generator': 'Ninja'}, test_ids=plan['test_ids'],
             profiles=plan['profiles'], detectors=['asan'],

@@ -21,8 +21,11 @@ Public API
     (:func:`execution_plan._canonical_bytes`):
 
     * image key = canonical digest of base image digest, platform,
-      toolchain, locked dependency digest, recipe id/version.  It excludes
-      all project source and test information.
+      validated toolchain, locked dependency digest, recipe id/version and the
+      complete normalized dependency pin set (``id``/``version``/``digest``).
+      Changing any catalog pin therefore changes image identity even when the
+      catalog's ``lock_digest`` string is left unchanged.  It excludes all
+      project source and test information.
     * build key = canonical digest of image key, project identity, source
       snapshot digest and build configuration.
     * test key = canonical digest of build key, sorted test ID set, selected
@@ -76,11 +79,19 @@ max_layer_bytes=MAX_LAYER_BYTES) -> dict``
     project extension).  A verified cached extension is ``REUSED`` without
     invoking the builder.  Otherwise the injected ``builder`` (implementing
     ``build_extension(*, request, recipe, base) -> bytes``) is called; no
-    real builder is shipped.  Success publishes a new atomic record and
-    returns ``PREPARED`` with the verified simulated digest.  Failures return
+    real builder is shipped.  Success publishes a new atomic record (including
+    the complete approved dependency pin set and ``image_key``) and returns
+    ``PREPARED`` with the verified simulated digest.  Image identity and cache
+    reuse are deliberately keyed by the full reviewed recipe/pin set, not by a
+    request's narrower ``sources``/``dependencies`` subset: a verified image
+    built for the same full recipe and pins may be shared even when a later
+    request selects fewer sources or dependencies, while that subset still
+    bounds what an actual preparation invocation or approval may request.
+    Failures return
     ``EGRESS_DENIED``, ``BUILD_FAILED``, ``BACKEND_UNAVAILABLE``,
     ``BASE_UNAVAILABLE``, ``CACHE_CORRUPT`` or ``CACHE_WRITE_FAILED`` with
-    ``digest: None`` and leave the store byte-for-byte untouched.
+    ``digest: None`` and leave the store byte-for-byte untouched; an image
+    publish whose directory fsync fails is rolled back when possible.
 
 Offline-model limitations
 -------------------------
@@ -136,6 +147,9 @@ _IDENTIFIER_RE = re.compile(r'[a-z0-9][a-z0-9._-]{0,127}\Z')
 _HEX64_RE = re.compile(r'[0-9a-f]{64}\Z')
 _NETWORK_RE = re.compile(r'[a-z0-9][a-z0-9.-]{0,253}(?::[0-9]{1,5})?\Z')
 _VERSION_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z')
+_PLACEHOLDER_METADATA = frozenset({
+    'unbound', 'unknown', 'latest', 'placeholder', 'tbd', 'n/a', 'na', 'null',
+})
 _PLATFORMS = (('linux', 'amd64'), ('linux', 'arm64'))
 _PROFILE_NAMES = _execution_plan.PROFILE_NAMES
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
@@ -168,7 +182,7 @@ _BASE_RECORD_KEYS = frozenset({
 _EXTENSION_RECORD_KEYS = frozenset({
     'schema_version', 'kind', 'role', 'recipe_id', 'recipe_version',
     'base_id', 'base_digest', 'image_key', 'digest', 'platform', 'toolchain',
-    'lock_digest', 'layers', 'record_digest',
+    'lock_digest', 'dependencies', 'layers', 'record_digest',
 })
 _BASE_LAYER_KEYS = frozenset({'kind', 'base_id', 'digest'})
 _EXTENSION_LAYER_KEYS = frozenset({
@@ -227,28 +241,53 @@ def _normalize_platform(value):
     return {'os': pair[0], 'architecture': pair[1]}
 
 
-def _normalize_toolchain(value):
+def _valid_metadata_value(value):
+    """Reject empty containers, blank strings and obvious placeholders."""
     if value is None:
+        return False
+    if isinstance(value, bool) or isinstance(value, (int, float)):
+        return True
+    if isinstance(value, str):
+        stripped = value.strip()
+        return (bool(stripped)
+                and stripped.lower() not in _PLACEHOLDER_METADATA)
+    if isinstance(value, list):
+        return bool(value) and all(_valid_metadata_value(item) for item in value)
+    if isinstance(value, dict):
+        return bool(value) and all(
+            isinstance(key, str) and _valid_metadata_value(key)
+            and _valid_metadata_value(item)
+            for key, item in value.items())
+    return False
+
+
+def _normalize_toolchain(value):
+    """Require a complete, pinned ``{name, version}`` toolchain identity."""
+    if not isinstance(value, Mapping):
         return False, None
     ok, copied = _safe_copy(value)
-    if not ok:
+    if not ok or not isinstance(copied, dict) or set(copied) != _TOOLCHAIN_KEYS:
         return False, None
-    if isinstance(copied, str):
-        if not copied.strip():
-            return False, None
-        return True, copied
-    if isinstance(copied, (dict, list)):
-        if not copied:
-            return False, None
-        return True, copied
-    return False, None
+    name = copied['name']
+    version = copied['version']
+    if (not isinstance(name, str)
+            or _IDENTIFIER_RE.fullmatch(name) is None
+            or not _valid_metadata_value(name)):
+        return False, None
+    if (not isinstance(version, str)
+            or _VERSION_RE.fullmatch(version) is None
+            or not _valid_metadata_value(version)):
+        return False, None
+    return True, {'name': name, 'version': version}
 
 
 def _normalize_recipe_id(value):
     """``None`` is an explicitly absent optional recipe id."""
     if value is None:
         return True, None
-    if isinstance(value, str) and _IDENTIFIER_RE.fullmatch(value) is not None:
+    if (isinstance(value, str)
+            and _IDENTIFIER_RE.fullmatch(value) is not None
+            and _valid_metadata_value(value)):
         return True, value
     return False, None
 
@@ -258,9 +297,45 @@ def _normalize_recipe_version(value):
         if value >= 1:
             return True, value
         return False, None
-    if isinstance(value, str) and value.strip() and len(value) <= 128:
+    if (isinstance(value, str) and len(value) <= 128
+            and _valid_metadata_value(value)):
         return True, value
     return False, None
+
+
+def _normalize_dependency_pins(value):
+    """Validate full recipe dependency pins; ``None`` means legacy no pins."""
+    if value is None:
+        return True, []
+    if (not isinstance(value, (list, tuple))
+            or isinstance(value, (str, bytes, bytearray))):
+        return False, None
+    pins = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, Mapping):
+            return False, None
+        ok, copied = _safe_copy(item)
+        if not ok or not isinstance(copied, dict) or set(copied) != _DEPENDENCY_KEYS:
+            return False, None
+        dep_id = copied['id']
+        version = copied['version']
+        digest = copied['digest']
+        if (not isinstance(dep_id, str)
+                or _IDENTIFIER_RE.fullmatch(dep_id) is None
+                or not _valid_metadata_value(dep_id)
+                or dep_id in seen):
+            return False, None
+        if (not isinstance(version, str)
+                or _VERSION_RE.fullmatch(version) is None
+                or not _valid_metadata_value(version)):
+            return False, None
+        if not _is_digest(digest):
+            return False, None
+        seen.add(dep_id)
+        pins.append({'id': dep_id, 'version': version, 'digest': digest})
+    pins.sort(key=lambda dep: dep['id'])
+    return True, pins
 
 
 def _normalize_test_ids(value):
@@ -327,6 +402,7 @@ class CacheKeys:
 
 def derive_keys(*, base_digest=None, platform=None, toolchain=None,
                 lock_digest=None, recipe_version=None, recipe_id=None,
+                dependencies=None,
                 project_id=None, source_sha256=None, build_config=None,
                 test_ids=None, profiles=None, detectors=None, environment=None,
                 collectors=None):
@@ -350,6 +426,9 @@ def derive_keys(*, base_digest=None, platform=None, toolchain=None,
     version_ok, normalized_version = _normalize_recipe_version(recipe_version)
     if not version_ok:
         reasons.append('IMAGE_RECIPE_VERSION_UNKNOWN')
+    pins_ok, normalized_dependencies = _normalize_dependency_pins(dependencies)
+    if not pins_ok:
+        reasons.append('IMAGE_DEPENDENCIES_UNKNOWN')
     if reasons:
         return CacheKeys(None, None, None, tuple(reasons))
     image_body = {
@@ -361,6 +440,7 @@ def derive_keys(*, base_digest=None, platform=None, toolchain=None,
         'lock_digest': lock_digest,
         'recipe_id': normalized_recipe_id,
         'recipe_version': normalized_version,
+        'dependencies': normalized_dependencies,
     }
     image_key = _canonical_digest(image_body)
 
@@ -370,13 +450,16 @@ def derive_keys(*, base_digest=None, platform=None, toolchain=None,
         reasons.append('BUILD_SOURCE_DIGEST_UNKNOWN')
     config_ok, normalized_config = (False, None)
     if build_config is not None:
-        config_ok, normalized_config = _safe_copy(build_config)
-        if config_ok:
+        copied_ok, copied_config = _safe_copy(build_config)
+        if (copied_ok and isinstance(copied_config, dict)
+                and _valid_metadata_value(copied_config)):
             # Verify it is canonicalizable as part of a key body.
             try:
-                _execution_plan._canonical_bytes(normalized_config)
+                _execution_plan._canonical_bytes(copied_config)
             except Exception:
-                config_ok, normalized_config = False, None
+                pass
+            else:
+                config_ok, normalized_config = True, copied_config
     if not config_ok:
         reasons.append('BUILD_CONFIG_UNKNOWN')
     if reasons:
@@ -406,6 +489,9 @@ def derive_keys(*, base_digest=None, platform=None, toolchain=None,
             reasons.append(reason)
             continue
         ok, copied = _safe_copy(value)
+        if not (ok and isinstance(copied, (dict, list, str))
+                and _valid_metadata_value(copied)):
+            ok = False
         if ok:
             try:
                 _execution_plan._canonical_bytes(copied)
@@ -458,6 +544,8 @@ def _catalog_toolchain(value):
         raise _bad_catalog('catalog toolchain name is invalid')
     if not isinstance(version, str) or _VERSION_RE.fullmatch(version) is None:
         raise _bad_catalog('catalog toolchain version is invalid')
+    if not _valid_metadata_value(name) or not _valid_metadata_value(version):
+        raise _bad_catalog('catalog toolchain identity is incomplete')
     return {'name': name, 'version': version}
 
 
@@ -494,7 +582,9 @@ def validate_catalog(value):
         if not ok or set(copied) != _BASE_KEYS:
             raise _bad_catalog('base image entry has missing or unknown fields')
         base_id = copied['id']
-        if not isinstance(base_id, str) or _IDENTIFIER_RE.fullmatch(base_id) is None:
+        if (not isinstance(base_id, str)
+                or _IDENTIFIER_RE.fullmatch(base_id) is None
+                or not _valid_metadata_value(base_id)):
             raise _bad_catalog('base image id is invalid')
         if base_id in bases:
             raise _bad_catalog('base image ids must be unique')
@@ -528,7 +618,9 @@ def validate_catalog(value):
         if not ok or set(copied) != _RECIPE_KEYS:
             raise _bad_catalog('recipe entry has missing or unknown fields')
         recipe_id = copied['id']
-        if not isinstance(recipe_id, str) or _IDENTIFIER_RE.fullmatch(recipe_id) is None:
+        if (not isinstance(recipe_id, str)
+                or _IDENTIFIER_RE.fullmatch(recipe_id) is None
+                or not _valid_metadata_value(recipe_id)):
             raise _bad_catalog('recipe id is invalid')
         version_ok, version = _normalize_recipe_version(copied['version'])
         if not version_ok:
@@ -564,14 +656,17 @@ def validate_catalog(value):
             if not dep_ok or set(dep) != _DEPENDENCY_KEYS:
                 raise _bad_catalog('recipe dependency has missing or unknown fields')
             dep_id = dep['id']
-            if not isinstance(dep_id, str) or _IDENTIFIER_RE.fullmatch(dep_id) is None:
+            if (not isinstance(dep_id, str)
+                    or _IDENTIFIER_RE.fullmatch(dep_id) is None
+                    or not _valid_metadata_value(dep_id)):
                 raise _bad_catalog('recipe dependency id is invalid')
             if dep_id in dependency_ids:
                 raise _bad_catalog('recipe dependency ids must be unique')
             dependency_ids.add(dep_id)
             dep_version = dep['version']
             if (not isinstance(dep_version, str)
-                    or _VERSION_RE.fullmatch(dep_version) is None):
+                    or _VERSION_RE.fullmatch(dep_version) is None
+                    or not _valid_metadata_value(dep_version)):
                 raise _bad_catalog('recipe dependency version is invalid')
             dep_digest = dep['digest']
             if not _is_digest(dep_digest):
@@ -702,7 +797,8 @@ def resolve_recipe(catalog, *, recipe_id, platform=None):
     keys = derive_keys(
         base_digest=base['digest'], platform=recipe['platform'],
         toolchain=base['toolchain'], lock_digest=recipe['lock_digest'],
-        recipe_id=recipe['id'], recipe_version=recipe['version'])
+        recipe_id=recipe['id'], recipe_version=recipe['version'],
+        dependencies=recipe['dependencies'])
     if keys.image_key is None:
         raise ImageError('IMAGE_RECIPE_UNAVAILABLE',
                          'approved image recipe has no usable identity')
@@ -803,13 +899,17 @@ def validate_prepare_request(value, *, catalog=None):
     if raw['level'] != 'L2':
         raise _bad_request('image preparation is an L2 action')
     recipe_id = raw['recipe_id']
-    if not isinstance(recipe_id, str) or _IDENTIFIER_RE.fullmatch(recipe_id) is None:
+    if (not isinstance(recipe_id, str)
+            or _IDENTIFIER_RE.fullmatch(recipe_id) is None
+            or not _valid_metadata_value(recipe_id)):
         raise _bad_request('prepare request recipe_id is invalid')
     version_ok, recipe_version = _normalize_recipe_version(raw['recipe_version'])
     if not version_ok:
         raise _bad_request('prepare request recipe_version is invalid')
     base_id = raw['base_id']
-    if not isinstance(base_id, str) or _IDENTIFIER_RE.fullmatch(base_id) is None:
+    if (not isinstance(base_id, str)
+            or _IDENTIFIER_RE.fullmatch(base_id) is None
+            or not _valid_metadata_value(base_id)):
         raise _bad_request('prepare request base_id is invalid')
     for field in ('base_digest', 'lock_digest', 'image_key'):
         if not _is_digest(raw[field]):
@@ -967,6 +1067,7 @@ def _extension_record(request, resolved, layer_digest):
         'platform': copy.deepcopy(resolved['platform']),
         'toolchain': copy.deepcopy(resolved['toolchain']),
         'lock_digest': resolved['lock_digest'],
+        'dependencies': copy.deepcopy(resolved['dependencies']),
         'layers': [
             {
                 'kind': 'base', 'base_id': resolved['base_id'],
@@ -1058,10 +1159,15 @@ def _validate_record(value, expected_hex, directory):
             or _IDENTIFIER_RE.fullmatch(recipe_id) is None
             or not _is_digest(image_key)):
         return None
+    raw_pins = record.get('dependencies')
+    pins_ok, normalized_pins = _normalize_dependency_pins(raw_pins)
+    if (not pins_ok or not isinstance(raw_pins, list) or not normalized_pins
+            or normalized_pins != raw_pins):
+        return None
     keys = derive_keys(
         base_digest=base_digest, platform=platform, toolchain=toolchain,
         lock_digest=lock_digest, recipe_id=recipe_id,
-        recipe_version=recipe_version)
+        recipe_version=recipe_version, dependencies=normalized_pins)
     if keys.image_key != image_key:
         return None
     if not isinstance(layers, list) or len(layers) != 2:
@@ -1082,10 +1188,14 @@ def _validate_record(value, expected_hex, directory):
     if (extension_layer.get('recipe_id') != recipe_id
             or extension_layer.get('recipe_version') != recipe_version):
         return None
-    if (_normalize_record_list(extension_layer.get('dependencies'),
-                               _IDENTIFIER_RE) is None
+    requested_dependencies = _normalize_record_list(
+        extension_layer.get('dependencies'), _IDENTIFIER_RE)
+    if (requested_dependencies is None
             or _normalize_record_list(extension_layer.get('sources'),
                                       _NETWORK_RE) is None):
+        return None
+    if not set(requested_dependencies) <= {
+            pin['id'] for pin in normalized_pins}:
         return None
     blob_path = (Path(directory) / 'layers'
                  / (layer_digest[7:] + '.layer'))
@@ -1222,12 +1332,18 @@ class LocalImageStore:
         }
 
     def lookup(self, *, base_digest=None, platform=None, toolchain=None,
-               lock_digest=None, recipe_version=None, recipe_id=None):
-        """Look up a prepared extension image by its image identity fields."""
+               lock_digest=None, recipe_version=None, recipe_id=None,
+               dependencies=None):
+        """Look up a prepared extension image by its image identity fields.
+
+        Callers must pass the complete approved dependency pin set as
+        ``dependencies`` (the same pins used to build the record); omitting
+        them looks up a legacy no-pin identity and never reuses a pinned image.
+        """
         keys = derive_keys(
             base_digest=base_digest, platform=platform, toolchain=toolchain,
             lock_digest=lock_digest, recipe_version=recipe_version,
-            recipe_id=recipe_id)
+            recipe_id=recipe_id, dependencies=dependencies)
         if keys.image_key is None:
             return {
                 'status': 'UNAVAILABLE', 'role': 'extension', 'digest': None,
@@ -1281,35 +1397,68 @@ class LocalImageStore:
             raise ImageError('IMAGE_STORE_INVALID',
                              'local image store is unavailable') from None
         published = False
+        staging_info = None
         try:
-            payload = (json.dumps(record, ensure_ascii=False, allow_nan=False,
-                                  sort_keys=True, indent=2) + '\n').encode('utf-8')
-            record_path = staging / 'record.json'
-            with open(record_path, 'xb') as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(record_path, 0o600)
-            if layer_bytes is not None:
-                layers = staging / 'layers'
-                layers.mkdir(mode=0o700)
-                blob = layers / (layer_digest[7:] + '.layer')
-                with open(blob, 'xb') as handle:
-                    handle.write(layer_bytes)
+            try:
+                payload = (json.dumps(record, ensure_ascii=False, allow_nan=False,
+                                      sort_keys=True, indent=2) + '\n').encode('utf-8')
+                record_path = staging / 'record.json'
+                with open(record_path, 'xb') as handle:
+                    handle.write(payload)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.chmod(blob, 0o600)
-            _fsync_directory(staging)
-            if os.path.lexists(target):
-                raise ImageError('IMAGE_STORE_CONFLICT',
-                                 'existing local image differs or is corrupt')
-            os.rename(staging, target)
-            published = True
-            _fsync_directory(images_dir)
+                os.chmod(record_path, 0o600)
+                if layer_bytes is not None:
+                    layers = staging / 'layers'
+                    layers.mkdir(mode=0o700)
+                    blob = layers / (layer_digest[7:] + '.layer')
+                    with open(blob, 'xb') as handle:
+                        handle.write(layer_bytes)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(blob, 0o600)
+                _fsync_directory(staging)
+                if os.path.lexists(target):
+                    raise ImageError('IMAGE_STORE_CONFLICT',
+                                     'existing local image differs or is corrupt')
+                try:
+                    staging_info = os.lstat(staging)
+                except OSError:
+                    raise ImageError('IMAGE_STORE_WRITE_FAILED',
+                                     'local image store cannot be written') from None
+                try:
+                    os.rename(staging, target)
+                except OSError:
+                    raise ImageError('IMAGE_STORE_CONFLICT',
+                                     'existing local image differs or is corrupt') from None
+                published = True
+                _fsync_directory(images_dir)
+            except ImageError:
+                raise
+            except OSError:
+                raise ImageError('IMAGE_STORE_WRITE_FAILED',
+                                 'local image store cannot be written') from None
         except BaseException:
-            if not published:
+            if published:
+                self._remove_published_if_same(target, staging_info)
+            else:
                 shutil.rmtree(staging, ignore_errors=True)
             raise
+
+    @staticmethod
+    def _remove_published_if_same(target, expected_info):
+        """Best-effort rollback of a target this call just renamed into place."""
+        if expected_info is None:
+            return
+        try:
+            current = os.lstat(target)
+        except OSError:
+            return
+        if (not stat.S_ISDIR(current.st_mode)
+                or (current.st_dev, current.st_ino)
+                != (expected_info.st_dev, expected_info.st_ino)):
+            return
+        shutil.rmtree(target, ignore_errors=True)
 
     def install_base(self, catalog, base_id):
         """Install one catalog-pinned base fixture into the trusted store.

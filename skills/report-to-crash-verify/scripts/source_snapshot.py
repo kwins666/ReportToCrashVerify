@@ -10,8 +10,10 @@ that manifest as a new read-only artifact below a caller-chosen directory
 What is allowed
 ---------------
 The actual resolved tool workspace root (``workspace_root``; by default the
-project-local ``.report-to-crash-verify`` directory) is the only path excluded
-by name convention.  A source directory that merely happens to be called
+resolved project-local ``.report-to-crash-verify`` directory) is the only path
+excluded by name convention.  Resolving the default too means a symlink at that
+location is never silently skipped while its target is scanned as source.  A
+source directory that merely happens to be called
 ``.report-to-crash-verify`` deeper in the project is ordinary source, as is a
 sibling sharing a prefix with a custom workspace root.  Callers may also pass
 ``exclude_paths`` for explicitly unauthorized project material and/or
@@ -79,13 +81,22 @@ exclude_paths=(), include_paths=None, limits...) -> dict``
     a new read-only artifact atomically (staging in the destination's parent,
     no-clobber): regular files are ``0444 | exec_bits``, directories and the
     manifest are ``0555``/``0444``, and safe relative file symlinks are
-    recreated.  An existing destination is never replaced.  On any error the
-    staging directory is removed and no target appears.
+    recreated.  An existing destination is never replaced.  The canonical
+    manifest is stored under the hidden internal name
+    ``SNAPSHOT_MANIFEST_NAME`` (``.rtc-snapshot-manifest.json``) so a project's
+    own root-level ``snapshot.json`` remains ordinary source; the internal
+    name is reserved and rejected in project source.  A manifest larger than
+    ``MANIFEST_LIMIT_BYTES`` is rejected with ``SNAPSHOT_TOO_LARGE`` before
+    anything is published.  On any error, including failures after the atomic
+    rename while syncing or verifying, the staging directory or newly
+    published target is removed and no target appears.
 ``verify_snapshot(artifact_dir, *, expected_source_sha256=None) -> dict``
     Re-read the artifact without following links, verify the canonical
     manifest, exact entry set/order/types/digests, read-only modes and that
     every symlink stays inside the artifact and targets an included regular
-    file.  Returns the validated manifest or raises ``SNAPSHOT_TAMPERED``.
+    file.  The artifact root and every entry must be owned by the verifying
+    effective user and the root must be exactly mode ``0555``.  Returns the
+    validated manifest or raises ``SNAPSHOT_TAMPERED``.
 ``load_snapshot(artifact_dir) -> dict``
     Read and structurally validate just the canonical read-only manifest.
 ``verify_project_unchanged(project_root, snapshot, *, workspace_root=None,
@@ -115,7 +126,7 @@ import state as _state
 
 SNAPSHOT_SCHEMA_VERSION = 1
 SNAPSHOT_KIND = 'rtc-source-snapshot'
-SNAPSHOT_MANIFEST_NAME = 'snapshot.json'
+SNAPSHOT_MANIFEST_NAME = '.rtc-snapshot-manifest.json'
 DEFAULT_WORKSPACE_DIRNAME = '.report-to-crash-verify'
 MAX_FILE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
@@ -292,7 +303,10 @@ def validate_snapshot(value):
         else:
             raise _invalid('snapshot entry type is unsupported')
         path = item['path']
-        _proper_relative_parts(path, message='snapshot entry path is invalid')
+        path_parts = _proper_relative_parts(
+            path, message='snapshot entry path is invalid')
+        if path_parts[0] == SNAPSHOT_MANIFEST_NAME:
+            raise _invalid('snapshot entry path uses a reserved internal name')
         if path in seen:
             raise _invalid('snapshot entry paths must be unique')
         if previous is not None and path <= previous:
@@ -369,7 +383,7 @@ def _resolve_project(project_root):
 def _workspace_prefix(root, workspace_root):
     try:
         if workspace_root is None:
-            workspace = root / DEFAULT_WORKSPACE_DIRNAME
+            workspace = (root / DEFAULT_WORKSPACE_DIRNAME).resolve(strict=False)
         else:
             workspace = Path(workspace_root).resolve(strict=False)
     except (OSError, RuntimeError, TypeError, ValueError):
@@ -507,6 +521,7 @@ def _read_regular_at(parent_fd, name, info, display_parts, ctx, rel,
             raise _unstable('project file type changed during read') from None
         raise _unstable('project file changed during read') from None
     stage_handle = None
+    active_exception = None
     try:
         try:
             before = os.fstat(descriptor)
@@ -555,23 +570,30 @@ def _read_regular_at(parent_fd, name, info, display_parts, ctx, rel,
                 or total != after.st_size
                 or not stat.S_ISREG(after.st_mode)):
             raise _unstable('project file changed during read')
+    except BaseException as exc:
+        active_exception = exc
+        raise
     finally:
+        finalize_error = None
         if stage_handle is not None:
             try:
                 stage_handle.flush()
                 os.fsync(stage_handle.fileno())
             except OSError:
+                finalize_error = _unreadable(
+                    'snapshot staging file cannot be written')
+            try:
                 stage_handle.close()
-                try:
-                    os.close(descriptor)
-                except OSError:
-                    pass
-                raise _unreadable('snapshot staging file cannot be written') from None
-            stage_handle.close()
+            except OSError:
+                if finalize_error is None:
+                    finalize_error = _unreadable(
+                        'snapshot staging file cannot be written')
         try:
             os.close(descriptor)
         except OSError:
             pass
+        if finalize_error is not None and active_exception is None:
+            raise finalize_error
     try:
         current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except FileNotFoundError:
@@ -632,6 +654,8 @@ def _scan_directory(dir_fd, prefix_parts, ctx):
         mode = _include_mode(parts, ctx)
         if mode == 'skip':
             continue
+        if not prefix_parts and name == SNAPSHOT_MANIFEST_NAME:
+            raise _unsafe('project contains a reserved snapshot metadata name')
         info = _lstat_at(dir_fd, name, rel)
         file_mode = info.st_mode
         if stat.S_ISDIR(file_mode):
@@ -815,6 +839,9 @@ def persist_snapshot(project_root, snapshot, destination, *, workspace_root=None
     # Validate arguments before creating any parent or staging directory.
     _check_options(project_root, workspace_root, exclude_paths, include_paths,
                    max_file_bytes, max_total_bytes, max_files)
+    payload = _serialized_snapshot(normalized)
+    if len(payload) > MANIFEST_LIMIT_BYTES:
+        raise _too_large('snapshot manifest exceeds the size limit')
     try:
         target = Path(destination)
     except TypeError:
@@ -829,6 +856,7 @@ def persist_snapshot(project_root, snapshot, destination, *, workspace_root=None
     except OSError:
         raise _invalid('snapshot destination is unavailable') from None
     published = False
+    staging_info = None
     try:
         actual = _collect(
             project_root, workspace_root, exclude_paths, include_paths,
@@ -844,7 +872,6 @@ def persist_snapshot(project_root, snapshot, destination, *, workspace_root=None
                 except OSError:
                     raise _unreadable('snapshot staging file cannot be protected') from None
         manifest_path = staging / SNAPSHOT_MANIFEST_NAME
-        payload = _serialized_snapshot(normalized)
         try:
             with open(manifest_path, 'wb') as handle:
                 handle.write(payload)
@@ -863,6 +890,10 @@ def persist_snapshot(project_root, snapshot, destination, *, workspace_root=None
             raise SnapshotError('SNAPSHOT_CONFLICT',
                                 'snapshot destination already exists')
         try:
+            staging_info = os.lstat(staging)
+        except OSError:
+            raise _unreadable('snapshot staging directory is unavailable') from None
+        try:
             os.rename(staging, target)
         except OSError:
             raise SnapshotError('SNAPSHOT_CONFLICT',
@@ -872,19 +903,42 @@ def persist_snapshot(project_root, snapshot, destination, *, workspace_root=None
             _fsync_directory(target.parent)
         except OSError:
             raise _invalid('snapshot destination cannot be synced') from None
+        verified = verify_snapshot(
+            target, expected_source_sha256=normalized['source_sha256'])
+        if verified != normalized:
+            raise _tampered('snapshot artifact verification failed')
+        return {
+            'snapshot_path': str(target),
+            'source_sha256': normalized['source_sha256'],
+            'snapshot': verified,
+            'created': True,
+            'verified': True,
+        }
     except BaseException:
-        if not published:
+        if published:
+            _remove_published_if_same(target, staging_info)
+        else:
             _force_remove(staging)
         raise
-    verified = verify_snapshot(
-        target, expected_source_sha256=normalized['source_sha256'])
-    return {
-        'snapshot_path': str(target),
-        'source_sha256': normalized['source_sha256'],
-        'snapshot': verified,
-        'created': True,
-        'verified': True,
-    }
+
+
+def _remove_published_if_same(target, expected_info):
+    """Best-effort rollback of a target this call just renamed into place."""
+    if expected_info is None:
+        return
+    try:
+        current = os.lstat(target)
+    except OSError:
+        return
+    if (not stat.S_ISDIR(current.st_mode)
+            or (current.st_dev, current.st_ino)
+            != (expected_info.st_dev, expected_info.st_ino)):
+        return
+    _force_remove(target)
+    try:
+        _fsync_directory(target.parent)
+    except OSError:
+        pass
 
 
 def _read_small_regular(parent_fd, name, limit, message):
@@ -928,6 +982,11 @@ def _read_small_regular(parent_fd, name, limit, message):
     return info, b''.join(chunks)
 
 
+def _owned_read_only_directory(info):
+    return (stat.S_IMODE(info.st_mode) == 0o555
+            and info.st_uid == os.geteuid())
+
+
 def load_snapshot(artifact_dir):
     """Read and validate only the read-only canonical snapshot manifest."""
     try:
@@ -936,11 +995,21 @@ def load_snapshot(artifact_dir):
     except (OSError, TypeError, ValueError):
         raise _tampered('snapshot artifact is unavailable or unsafe') from None
     try:
+        try:
+            root_info = os.fstat(root_fd)
+        except OSError:
+            raise _tampered('snapshot artifact root is unreadable') from None
+        if (not stat.S_ISDIR(root_info.st_mode)
+                or not _owned_read_only_directory(root_info)):
+            raise _tampered(
+                'snapshot artifact root is not read-only or not owned by verifier')
         info, raw = _read_small_regular(
             root_fd, SNAPSHOT_MANIFEST_NAME, MANIFEST_LIMIT_BYTES,
             'snapshot manifest is unavailable or unsafe')
         if stat.S_IMODE(info.st_mode) != 0o444:
             raise _tampered('snapshot manifest is not read-only')
+        if info.st_uid != os.geteuid():
+            raise _tampered('snapshot manifest is not owned by the verifier')
     finally:
         os.close(root_fd)
     parsed = _strict_json(raw)
@@ -981,6 +1050,9 @@ def _scan_artifact_directory(dir_fd, prefix_parts, scan):
         raise _tampered('snapshot artifact directory is unreadable') from None
     if not stat.S_ISDIR(before.st_mode):
         raise _tampered('snapshot artifact entry is not a directory')
+    if not _owned_read_only_directory(before):
+        raise _tampered(
+            'snapshot artifact directory is not read-only or not owned by verifier')
     for name in _artifact_dir_listing(dir_fd):
         parts = prefix_parts + (name,)
         rel = '/'.join(parts)
@@ -990,6 +1062,8 @@ def _scan_artifact_directory(dir_fd, prefix_parts, scan):
             info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         except OSError:
             raise _tampered('snapshot artifact entry is unavailable') from None
+        if info.st_uid != os.geteuid():
+            raise _tampered('snapshot artifact entry is not owned by the verifier')
         if stat.S_ISDIR(info.st_mode):
             scan.directories[rel] = stat.S_IMODE(info.st_mode)
             try:

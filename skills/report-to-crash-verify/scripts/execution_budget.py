@@ -80,19 +80,30 @@ now) -> BudgetLedger``
     tighter than both the plan limits and the lease's granted ``scope.budget``
     (adaptive shrink); any larger value raises ``REAPPROVAL_REQUIRED``.
     The snapshot is written to ``run_store.execution_ledger_path(run_dir)``
-    (``<run>/execution/ledger.json``, mode 0600, strict closed JSON, atomic
-    replace under ``run_store.workspace_lock(workspace_root)``).  Reopening
+    (``<run>/execution/ledger.json``, mode 0600 in a 0700 execution directory
+    owned by the current account, strict closed JSON, atomic replace under
+    ``run_store.workspace_lock(workspace_root)``).  Every read/write checks
+    the existing directory and ledger ownership and exact private modes;
+    preexisting 0755 directories, 0666 ledgers or foreign-owned entries fail
+    closed with ``LEDGER_UNSAFE`` and are never silently accepted or
+    rewritten (``state.save`` preserves an existing file's mode).  Reopening
     the same plan/lease after a restart is idempotent: it never moves
     ``first_started_at``/``deadline_at`` or clears attempts/retries/usage; it
     records the trusted clock and at most shrinks limits.  A different
     plan/lease on the same run is ``LEDGER_CONFLICT``; a terminal ledger is
     never reopened.  An ACTIVE lease that has passed ``expires_at`` raises
     ``LEASE_EXPIRED`` (after persisting the later trusted reading).
+    A *missing* ledger on a later call cannot be distinguished from a first
+    start: if the file was deleted by the same OS account (or workspace
+    tampering removed it), ``open_lease`` starts a fresh snapshot for the
+    still-active lease.  This reset-by-deletion limitation is acknowledged;
+    anchoring the ledger in a trusted controller is later work.
 ``BudgetLedger.load(run_dir, *, workspace_root) -> BudgetLedger``
     Open an existing snapshot after revalidating every field and invariant.
-    Missing/corrupt/tampered/symlinked snapshots fail closed with
-    ``LEDGER_NOT_FOUND``/``LEDGER_INVALID``/``LEDGER_UNSAFE``; they are never
-    replaced by a fresh budget.
+    Missing/corrupt/tampered/symlinked snapshots or an existing execution
+    directory/ledger with loosened permissions or wrong ownership fail closed
+    with ``LEDGER_NOT_FOUND``/``LEDGER_INVALID``/``LEDGER_UNSAFE``; they are
+    never replaced by a fresh budget or silently repaired.
 ``ledger.snapshot() -> dict``
     Independent copy of the persisted snapshot: schema version, run/plan/
     lease identity, profile, effective limits, status (``ACTIVE``,
@@ -113,8 +124,12 @@ now) -> BudgetLedger``
     A rollback ``now < last_trusted_at`` increments
     ``clock_rollback_events``/sets ``clock_rollback_detected`` and uses the
     high-water time: it never extends the absolute deadline or refunds time.
-    Denied attempts and failed reopens still persist the later trusted time,
-    so rolling the clock back afterwards cannot reopen an exhausted budget.
+    Denied attempts in this ledger and failed same-lease reopens of an ACTIVE
+    ledger (expired, not yet valid, widening limits, or narrowing retry limits
+    below already consumed retries) still persist the later trusted time and
+    rollback observation, so rolling the clock back afterwards cannot reopen
+    an exhausted budget.  Reopens conflicting on plan/lease identity fail
+    before touching the snapshot, and terminal ledgers are not advanced.
 ``ledger.reserve_attempt(kind, now) -> dict`` / ``ledger.finish_attempt(kind,
 now, *, outcome='COMPLETED', cpu_seconds=0, memory_byte_seconds=0) -> dict``
     Atomically reserve/finish one ``build`` or ``test`` attempt under the
@@ -137,8 +152,12 @@ now, *, outcome='COMPLETED', cpu_seconds=0, memory_byte_seconds=0) -> dict``
 ``ledger.narrow_limits(proposed, now) -> Limits``
     Persist adaptive shrink of effective limits.  Lowering
     ``max_duration_seconds`` moves the absolute deadline earlier (never
-    later); widening raises ``REAPPROVAL_REQUIRED`` and leaves the snapshot
-    unchanged; a closed lease raises ``LEASE_CLOSED``.
+    later); widening raises ``REAPPROVAL_REQUIRED`` without changing limits
+    or accounting; a closed lease raises ``LEASE_CLOSED``.  A retry allowance
+    below retries already consumed raises ``RETRY_LIMIT_EXHAUSTED`` without
+    changing the stored limits, attempts or retries (an allowance equal to
+    the consumed retries is allowed).  Denied narrowing/widening still
+    persists the trusted clock high-water/rollback observation.
 ``ledger.finish_lease(now, *, status='FINISHED')`` / ``ledger.cancel_lease(now)``
     Close an idle active lease as ``FINISHED`` or ``CANCELED``.  Closing is
     idempotent for the same terminal status, never refunds elapsed time,
@@ -152,8 +171,12 @@ is an accounting gate in the run workspace, not an approval authority: it
 does not authenticate that a supplied lease came from the controller store
 (pure policy records are self-digested, HMAC lives in the controller backend)
 and it is not tamper-proof against the same OS account that can rewrite the
-workspace.  Project-wide single-run-slot scheduling and syncing/revoking the
-ledger from the trusted controller remain later controller tasks.
+workspace.  That account can delete the ledger so a later ``open_lease``
+looks like a fresh start, restore or forge an older snapshot, or change
+ledger contents directly; the owner/mode checks below only reject loosened
+or foreign-owned entries and are not a monotonic anchor.  Project-wide
+single-run-slot scheduling and syncing, revoking and anchoring the ledger
+from the trusted controller remain later controller tasks.
 """
 
 from __future__ import annotations
@@ -180,6 +203,8 @@ TIER_NAMES = ('quick', 'standard', 'deep')
 DEFAULT_CONFIG_PATH = (
     Path(__file__).resolve().parent.parent / 'config' / 'execution.yaml')
 LEDGER_MAX_BYTES = 1024 * 1024
+LEDGER_DIR_MODE = 0o700
+LEDGER_FILE_MODE = 0o600
 _MAX_INT = 2 ** 63 - 1
 _SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
 _RUN_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
@@ -790,6 +815,12 @@ def _fsync_directory(directory):
         _fail('LEDGER_IO', 'execution ledger directory could not be synced')
 
 
+def _check_private_entry(info, mode, message):
+    """Require an entry owned by this account with the exact private mode."""
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != mode:
+        _fail('LEDGER_UNSAFE', message)
+
+
 def _new_snapshot(plan, digest, lease, limits, issued, expires, now):
     if now + limits.max_duration_seconds > _MAX_INT:
         _fail('INVALID_TIME', 'execution deadline exceeds the integer range')
@@ -850,6 +881,16 @@ class BudgetLedger:
     written with ``state.save`` (same-directory temp file, fsync, atomic
     replace, directory fsync); corruption, extra fields or symlinked targets
     fail closed with ``LEDGER_INVALID``/``LEDGER_UNSAFE`` and are never reset.
+    New entries are created as a 0700 execution directory and 0600 ledger;
+    because ``state.save`` preserves an existing regular file's mode, every
+    read and write revalidates that the existing directory and ledger are
+    owned by the current effective UID with those exact private modes.  A
+    preexisting 0755 directory or 0666 ledger is rejected as ``LEDGER_UNSAFE``
+    rather than used, repaired or rewritten.  These checks protect against
+    accidental/other-account exposure while permissions hold, but the ledger
+    is still workspace-local: the same OS account can delete it (causing a
+    later ``open_lease`` to start fresh) or replace it with an older valid
+    snapshot.  A trusted controller-side anchor is acknowledged as later work.
 
     Trusted callers must first obtain/recheck an ACTIVE task lease through
     :mod:`execution_policy`/the approval authority.  This class checks the
@@ -897,6 +938,9 @@ class BudgetLedger:
             _fail('LEDGER_UNSAFE', 'execution directory is unsafe')
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             _fail('LEDGER_UNSAFE', 'execution directory is unsafe')
+        _check_private_entry(
+            info, LEDGER_DIR_MODE,
+            'execution directory must be owned and private (0700)')
         try:
             resolved = execution.resolve(strict=True)
         except (OSError, RuntimeError):
@@ -918,6 +962,9 @@ class BudgetLedger:
             _fail('LEDGER_UNSAFE', 'execution ledger snapshot is unsafe')
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             _fail('LEDGER_UNSAFE', 'execution ledger snapshot is unsafe')
+        _check_private_entry(
+            info, LEDGER_FILE_MODE,
+            'execution ledger snapshot must be owned and private (0600)')
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
         try:
             descriptor = os.open(target, flags)
@@ -931,6 +978,9 @@ class BudgetLedger:
                     opened.st_dev, opened.st_ino) != (
                     info.st_dev, info.st_ino):
                 _fail('LEDGER_UNSAFE', 'execution ledger snapshot is unsafe')
+            _check_private_entry(
+                opened, LEDGER_FILE_MODE,
+                'execution ledger snapshot must be owned and private (0600)')
             chunks = []
             total = 0
             while True:
@@ -972,10 +1022,23 @@ class BudgetLedger:
         if info is not None and (
                 stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
             _fail('LEDGER_UNSAFE', 'execution ledger snapshot is unsafe')
+        if info is not None:
+            _check_private_entry(
+                info, LEDGER_FILE_MODE,
+                'execution ledger snapshot must be owned and private (0600)')
         try:
             state.save(target, snapshot)
         except (OSError, ValueError, TypeError):
             _fail('LEDGER_IO', 'execution ledger could not be saved')
+        try:
+            saved = os.lstat(target)
+        except OSError:
+            _fail('LEDGER_UNSAFE', 'execution ledger snapshot is unsafe')
+        if stat.S_ISLNK(saved.st_mode) or not stat.S_ISREG(saved.st_mode):
+            _fail('LEDGER_UNSAFE', 'execution ledger snapshot is unsafe')
+        _check_private_entry(
+            saved, LEDGER_FILE_MODE,
+            'execution ledger snapshot must be owned and private (0600)')
         _fsync_directory(execution)
 
     def _read_snapshot(self):
@@ -1088,6 +1151,12 @@ class BudgetLedger:
         rollback is flagged, not refunded) and may apply narrower limits.
         Another plan/lease on the same run ledger is a conflict; wider limits
         raise ``REAPPROVAL_REQUIRED``; a terminal ledger is never reopened.
+        A failed widening or impossible retry shrink on an ACTIVE ledger
+        persists the later trusted clock reading before raising.  Only an
+        already-present snapshot is reopened: a missing ledger looks like a
+        first start, so same-account deletion or workspace tampering that
+        removes it resets the budget for the still-active lease.  That
+        limitation is acknowledged until a trusted controller anchor exists.
         """
         normalized_plan, normalized_lease, digest, issued, expires, now = (
             cls._validated_lease_inputs(plan, lease, limits, now))
@@ -1113,29 +1182,43 @@ class BudgetLedger:
                 _fail('LEDGER_CONFLICT',
                       'execution ledger is bound to another plan or lease')
             stored = Limits(profile=existing['profile'], **existing['limits'])
-            for key in ALL_LIMIT_KEYS:
-                if limits[key] > getattr(stored, key):
+            widening = any(
+                limits[key] > getattr(stored, key)
+                for key in ALL_LIMIT_KEYS)
+            if existing['status'] != LEDGER_ACTIVE:
+                if widening:
                     _fail('REAPPROVAL_REQUIRED',
                           'widening execution limits requires new approval')
-            if existing['status'] != LEDGER_ACTIVE:
                 return ledger
             candidate = copy.deepcopy(existing)
             effective, changed = _apply_clock(candidate, now)
+
+            def deny(code, message):
+                # Persist the trusted later reading before refusing, so a
+                # rolled-back clock cannot revive an exhausted budget.
+                if changed:
+                    _validate_snapshot(candidate)
+                    ledger._write_snapshot_locked(candidate)
+                _fail(code, message)
+
+            if widening:
+                deny('REAPPROVAL_REQUIRED',
+                     'widening execution limits requires new approval')
             if effective >= candidate['lease_expires_at']:
                 # An expired authorization cannot be reopened.  Still store
                 # the trusted later reading first so a subsequent rollback
                 # cannot turn back the clock and revive the lease.
-                if changed:
-                    _validate_snapshot(candidate)
-                    ledger._write_snapshot_locked(candidate)
-                _fail('LEASE_EXPIRED', 'execution lease has expired')
+                deny('LEASE_EXPIRED', 'execution lease has expired')
             if effective < candidate['lease_issued_at']:
-                if changed:
-                    _validate_snapshot(candidate)
-                    ledger._write_snapshot_locked(candidate)
-                _fail('LEASE_NOT_YET_VALID',
-                      'execution lease is not yet valid')
+                deny('LEASE_NOT_YET_VALID',
+                     'execution lease is not yet valid')
             narrowed = narrow_limits(stored, limits)
+            for kind in ATTEMPT_KINDS:
+                if candidate['retries'][kind] > getattr(
+                        narrowed, kind + '_retries'):
+                    deny('RETRY_LIMIT_EXHAUSTED',
+                         'narrowed retry limit is below already consumed '
+                         'retries')
             if narrowed.as_dict() != candidate['limits']:
                 candidate['limits'] = narrowed.as_dict()
                 candidate['deadline_at'] = (
@@ -1301,12 +1384,23 @@ class BudgetLedger:
         return self._transaction(now, action)
 
     def narrow_limits(self, proposed, now):
-        """Shrink persisted effective limits; widening needs a new approval."""
+        """Shrink persisted effective limits; widening needs a new approval.
+
+        A proposal below already consumed retries is denied with
+        ``RETRY_LIMIT_EXHAUSTED`` without changing limits or accounting;
+        the trusted clock high-water/rollback observation is still persisted.
+        """
         def action(snapshot, effective):
             if snapshot['status'] != LEDGER_ACTIVE:
                 _fail('LEASE_CLOSED', 'execution lease is already closed')
             current = Limits(profile=snapshot['profile'], **snapshot['limits'])
             narrowed = narrow_limits(current, proposed)
+            for kind in ATTEMPT_KINDS:
+                if snapshot['retries'][kind] > getattr(
+                        narrowed, kind + '_retries'):
+                    _fail('RETRY_LIMIT_EXHAUSTED',
+                          'narrowed retry limit is below already consumed '
+                          'retries')
             snapshot['limits'] = narrowed.as_dict()
             snapshot['deadline_at'] = (
                 snapshot['first_started_at'] + narrowed.max_duration_seconds)

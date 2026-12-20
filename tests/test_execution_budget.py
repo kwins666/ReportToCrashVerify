@@ -561,8 +561,15 @@ class LedgerOpeningTests(unittest.TestCase):
         with self.assertRaises(eb.ExecutionBudgetError) as caught:
             open_ledger(run_dir, workspace, limits=wider, now=NOW + 20)
         self.assertEqual(caught.exception.code, 'REAPPROVAL_REQUIRED')
-        self.assertEqual(run_store.execution_ledger_path(run_dir).read_bytes(),
-                         before)
+        original = json.loads(before)
+        rejected = json.loads(
+            run_store.execution_ledger_path(run_dir).read_text('utf-8'))
+        self.assertEqual(rejected['limits'], original['limits'])
+        self.assertEqual(rejected['deadline_at'], original['deadline_at'])
+        self.assertEqual(rejected['attempts'], original['attempts'])
+        self.assertEqual(rejected['retries'], original['retries'])
+        self.assertEqual(rejected['last_trusted_at'], NOW + 20)
+        self.assertEqual(rejected['elapsed_seconds'], 20)
 
     def test_open_enforces_active_valid_lease_plan_and_scope_budget(self):
         cases = []
@@ -908,6 +915,104 @@ class LedgerRetryUsageTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'INVALID_STATUS')
 
 
+class LedgerPrivacyTests(unittest.TestCase):
+    def test_reserve_rejects_world_writable_existing_ledger_without_rewrite(self):
+        _, workspace, run_dir = make_run(self)
+        ledger = open_ledger(run_dir, workspace, now=NOW)
+        execution = run_dir / 'execution'
+        path = run_store.execution_ledger_path(run_dir)
+        self.assertEqual(stat.S_IMODE(execution.lstat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o600)
+        before = path.read_bytes()
+        os.chmod(path, 0o666)
+        try:
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                ledger.reserve_attempt('build', NOW + 1)
+            self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o666)
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                ledger.snapshot()
+            self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                ledger.remaining(NOW + 1)
+            self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                eb.BudgetLedger.load(run_dir, workspace_root=workspace)
+            self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                open_ledger(run_dir, workspace, now=NOW + 2)
+            self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+            self.assertEqual(path.read_bytes(), before)
+        finally:
+            os.chmod(path, 0o600)
+        snapshot = eb.BudgetLedger.load(
+            run_dir, workspace_root=workspace).snapshot()
+        self.assertEqual(snapshot['attempts']['total'], 0)
+        self.assertEqual(snapshot['last_trusted_at'], NOW)
+
+    def test_precreated_open_execution_directory_is_rejected(self):
+        _, workspace, run_dir = make_run(self)
+        execution = run_dir / 'execution'
+        execution.mkdir()
+        os.chmod(execution, 0o755)
+        path = run_store.execution_ledger_path(run_dir)
+        with self.assertRaises(eb.ExecutionBudgetError) as caught:
+            open_ledger(run_dir, workspace, now=NOW)
+        self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+        self.assertEqual(stat.S_IMODE(execution.lstat().st_mode), 0o755)
+        self.assertFalse(path.exists())
+
+    def test_reserve_rejects_loosened_execution_directory_without_rewrite(self):
+        _, workspace, run_dir = make_run(self)
+        ledger = open_ledger(run_dir, workspace, now=NOW)
+        execution = run_dir / 'execution'
+        path = run_store.execution_ledger_path(run_dir)
+        before = path.read_bytes()
+        os.chmod(execution, 0o755)
+        try:
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                ledger.reserve_attempt('build', NOW + 1)
+            self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(stat.S_IMODE(execution.lstat().st_mode), 0o755)
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                open_ledger(run_dir, workspace, now=NOW + 2)
+            self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+            self.assertEqual(path.read_bytes(), before)
+        finally:
+            os.chmod(execution, 0o700)
+
+    def test_foreign_owned_directory_or_ledger_is_rejected(self):
+        _, workspace, run_dir = make_run(self)
+        ledger = open_ledger(run_dir, workspace, now=NOW)
+        path = run_store.execution_ledger_path(run_dir)
+        real_euid = os.geteuid()
+        with mock.patch.object(eb.os, 'geteuid', return_value=real_euid + 1):
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                ledger.reserve_attempt('build', NOW + 1)
+        self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+        self.assertEqual(ledger.snapshot()['attempts']['total'], 0)
+
+        real_lstat = os.lstat
+        resolved_path = str(path.resolve())
+
+        def foreign_ledger_lstat(target, *args, **kwargs):
+            info = real_lstat(target, *args, **kwargs)
+            if os.fspath(target) == resolved_path:
+                return os.stat_result((
+                    info.st_mode, info.st_ino, info.st_dev, info.st_nlink,
+                    real_euid + 1, info.st_gid, info.st_size,
+                    info.st_atime, info.st_mtime, info.st_ctime))
+            return info
+
+        with mock.patch.object(eb.os, 'lstat', side_effect=foreign_ledger_lstat):
+            with self.assertRaises(eb.ExecutionBudgetError) as caught:
+                ledger.reserve_attempt('build', NOW + 1)
+        self.assertEqual(caught.exception.code, 'LEDGER_UNSAFE')
+        self.assertEqual(ledger.snapshot()['attempts']['total'], 0)
+
+
 class LedgerTimeConcurrencyTests(unittest.TestCase):
     def test_restart_reload_keeps_accumulated_duration_retries_and_usage(self):
         _, workspace, run_dir = make_run(self)
@@ -1192,6 +1297,91 @@ class LedgerTimeConcurrencyTests(unittest.TestCase):
                      run_store.execution_ledger_path(run_dir).parent.iterdir()
                      if item.name.endswith('.tmp')]
         self.assertEqual(leftovers, [])
+
+    def test_narrowing_below_consumed_retries_is_denied_and_advances_clock(self):
+        _, workspace, run_dir = make_run(self)
+        ledger = open_ledger(run_dir, workspace, now=NOW)
+        ledger.reserve_attempt('build', NOW)
+        ledger.finish_attempt('build', NOW + 10,
+                              outcome=eb.OUTCOME_INFRASTRUCTURE_ERROR)
+        ledger.reserve_attempt('build', NOW + 11)
+        ledger.finish_attempt('build', NOW + 20,
+                              outcome=eb.OUTCOME_COMPLETED)
+        self.assertEqual(ledger.snapshot()['retries']['build'], 1)
+        with self.assertRaises(eb.ExecutionBudgetError) as caught:
+            ledger.narrow_limits({'build_retries': 0}, NOW + 100)
+        self.assertEqual(caught.exception.code, 'RETRY_LIMIT_EXHAUSTED')
+        snapshot = ledger.snapshot()
+        self.assertEqual(snapshot['limits']['build_retries'], 2)
+        self.assertEqual(snapshot['attempts'],
+                         {'total': 2, 'build': 2, 'test': 0})
+        self.assertEqual(snapshot['retries'], {'build': 1, 'test': 0})
+        self.assertEqual(snapshot['last_trusted_at'], NOW + 100)
+        self.assertEqual(snapshot['elapsed_seconds'], 100)
+        # A limit equal to already consumed retries is still a valid shrink.
+        narrowed = ledger.narrow_limits({'build_retries': 1}, NOW + 110)
+        self.assertEqual(narrowed.build_retries, 1)
+        snapshot = ledger.snapshot()
+        self.assertEqual(snapshot['limits']['build_retries'], 1)
+        self.assertEqual(snapshot['retries'], {'build': 1, 'test': 0})
+        self.assertEqual(snapshot['last_trusted_at'], NOW + 110)
+
+    def test_reopen_narrowing_below_consumed_retries_is_stable_denial(self):
+        _, workspace, run_dir = make_run(self)
+        ledger = open_ledger(run_dir, workspace, now=NOW)
+        ledger.reserve_attempt('build', NOW)
+        ledger.finish_attempt('build', NOW + 10,
+                              outcome=eb.OUTCOME_INFRASTRUCTURE_ERROR)
+        ledger.reserve_attempt('build', NOW + 11)
+        ledger.finish_attempt('build', NOW + 20,
+                              outcome=eb.OUTCOME_COMPLETED)
+        too_tight = resolved('standard', user_hard_caps={'build_retries': 0})
+        with self.assertRaises(eb.ExecutionBudgetError) as caught:
+            open_ledger(run_dir, workspace, limits=too_tight, now=NOW + 200)
+        self.assertEqual(caught.exception.code, 'RETRY_LIMIT_EXHAUSTED')
+        snapshot = ledger.snapshot()
+        self.assertEqual(snapshot['limits']['build_retries'], 2)
+        self.assertEqual(snapshot['attempts'],
+                         {'total': 2, 'build': 2, 'test': 0})
+        self.assertEqual(snapshot['retries'], {'build': 1, 'test': 0})
+        self.assertEqual(snapshot['last_trusted_at'], NOW + 200)
+        self.assertEqual(snapshot['elapsed_seconds'], 200)
+        enough = resolved('standard', user_hard_caps={'build_retries': 1})
+        reopened = open_ledger(run_dir, workspace, limits=enough,
+                               now=NOW + 210)
+        snapshot = reopened.snapshot()
+        self.assertEqual(snapshot['limits']['build_retries'], 1)
+        self.assertEqual(snapshot['retries'], {'build': 1, 'test': 0})
+        self.assertEqual(snapshot['last_trusted_at'], NOW + 210)
+
+    def test_failed_widening_reopen_advances_persisted_clock_high_water(self):
+        _, workspace, run_dir = make_run(self)
+        narrow = resolved('standard', user_seconds=100,
+                          user_hard_caps={'cpu_count': 2})
+        ledger = open_ledger(run_dir, workspace, limits=narrow, now=NOW)
+        ledger.reserve_attempt('build', NOW)
+        ledger.finish_attempt('build', NOW + 10,
+                              outcome=eb.OUTCOME_COMPLETED)
+        with self.assertRaises(eb.ExecutionBudgetError) as caught:
+            open_ledger(run_dir, workspace, limits=resolved('standard'),
+                        now=NOW + 150)
+        self.assertEqual(caught.exception.code, 'REAPPROVAL_REQUIRED')
+        snapshot = ledger.snapshot()
+        self.assertEqual(snapshot['limits']['cpu_count'], 2)
+        self.assertEqual(snapshot['limits']['max_duration_seconds'], 100)
+        self.assertEqual(snapshot['deadline_at'], NOW + 100)
+        self.assertEqual(snapshot['last_trusted_at'], NOW + 150)
+        self.assertEqual(snapshot['elapsed_seconds'], 150)
+        self.assertEqual(snapshot['attempts']['build'], 1)
+        # A clock rollback after the refused widening cannot revive budget.
+        self.assertEqual(ledger.remaining(now=NOW + 1), 0)
+        self.assertFalse(ledger.can_start(NOW + 1))
+        with self.assertRaises(eb.ExecutionBudgetError) as caught:
+            ledger.reserve_attempt('build', NOW + 2)
+        self.assertEqual(caught.exception.code, 'BUDGET_EXHAUSTED')
+        snapshot = ledger.snapshot()
+        self.assertEqual(snapshot['last_trusted_at'], NOW + 150)
+        self.assertGreaterEqual(snapshot['clock_rollback_events'], 1)
 
 
     def test_reopen_after_authorization_expiry_records_high_water_then_denies(self):

@@ -1,0 +1,1546 @@
+"""Approved project jobs shared by multiple Findings within one run (v0.3 Task 6).
+
+This is a trusted, controller-side library.  It is intentionally **not**
+wired to an ``rtc`` CLI command: no approval server, authenticated Unix
+socket controller, or persisted recovery journal exists in Task 6.  The
+offline suite drives it with the real in-memory ``ApprovalAuthority``, a fake
+clock and in-process fake executors; real Docker and real CMake/CTest are
+NOT_RUN.
+
+A project job is keyed by ``run_id`` + the immutable Task-1 plan digest + the
+Task-4 image/build/test cache keys derived by ``tools.controller.images``.
+Within one run two Findings requesting the same approved recipe, source
+snapshot, build configuration and profile attach to the same project job:
+the build runs once and the selected approved test runs once.  Each Finding
+gets its own independent association record; no Finding verdict, dynamic
+verdict or report conclusion is produced, stored or shared here.  A changed
+source snapshot, build/test configuration, recipe, image or profile derives a
+different job identity.  The job registry is in-memory and per-run; only the
+trusted image store from :mod:`tools.controller.images` is a cross-run
+concept, so a different run can never hit this run's job result.
+
+Execution uses the existing trusted layers directly: Task-1 plan resolution,
+Task-2 ``ApprovalAuthority.authorize`` (single-use grant -> lease, then
+same-lease action/retry rechecks), Task-3 ``BudgetLedger`` attempt reservation
+and finite limits, Task-4 cache identities, and the Task-5 executor contract
+``probe / prepare / run / cancel / reconcile``.  Build and test are separate
+attempts under one active lease and ledger.  A failed build is terminal for
+that job and never starts a test.  Only recoverable infrastructure failures
+(``CREATE_FAILED`` / ``START_FAILED`` / ``WAIT_FAILED`` with clean cleanup and
+remaining Task-3 retry allowance) are retried; assertion failures, timeouts,
+cancellations and policy blocks are terminal.
+
+Raw executor/authority diagnostics are never echoed.  ``ok`` describes the
+represented lifecycle only.  Fake or synthetic executor results are
+``simulated: True`` and ``executed``/``executed_real`` remain false.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import threading
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+import execution_budget as _budget
+import execution_plan as _plan
+import execution_policy as _policy
+import policy as _legacy_policy
+import source_snapshot as _snapshot
+from tools.controller import images as _images
+from tools.controller import recipes as _recipes
+from tools.controller.executor import (
+    ExecutorError, ExecutionPlan, PreparedJob, SYNTHETIC_ENFORCEMENT,
+    NOT_VERIFIED_ENFORCEMENT,
+)
+
+JOBS_SCHEMA_VERSION = 1
+JOB_CONTROLLER_NAME = 'rtc-recipe-jobs-library'
+_DOCKER_ENFORCEMENT = 'DOCKER_DAEMON_AND_CONTAINER_CONFIG'
+_CODE_RE = re.compile(r'[A-Z][A-Z0-9_]{0,127}\Z')
+_PLAN_ID_RE = re.compile(r'[0-9a-f]{64}\Z')
+_LEASE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+_FINDING_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+_RESOURCE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z')
+_CLEANUP_STATES = frozenset({'CLEAN', 'CLEANUP_PENDING', 'NOT_APPLICABLE'})
+_TERMINAL_STATUSES = frozenset({
+    'COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED', 'TIMEOUT', 'CANCELLED',
+    'BLOCKED', 'NO_TEST_AVAILABLE', 'CLEANUP_PENDING', 'NEED_AUTHORIZATION',
+})
+_CONTEXT_KEYS = frozenset({
+    'build_config', 'detectors', 'environment', 'collectors',
+})
+_ACTION_BUILD = 'build'
+_ACTION_TEST = 'test'
+
+
+class JobsError(ValueError):
+    """Stable jobs configuration/lifecycle error (fixed short message)."""
+
+    def __init__(self, code: str, message: str):
+        if (_CODE_RE.fullmatch(code) is None or not isinstance(message, str)
+                or not message or len(message) > 200
+                or '\n' in message or '\r' in message):
+            raise ValueError('invalid JobsError definition')
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+
+def _safe_code(value, default):
+    if isinstance(value, str) and _CODE_RE.fullmatch(value) is not None:
+        return value
+    return default
+
+
+def _strict_positive_int(value):
+    return type(value) is int and value > 0
+
+
+def _canonical_bytes(value):
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+        separators=(',', ':')).encode('utf-8')
+
+
+def _json_safe_copy(value):
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return None
+
+
+def _path_arg(value, label):
+    if not isinstance(value, (str, os.PathLike)):
+        raise JobsError('INVALID_CONFIGURATION', label + ' path is invalid')
+    try:
+        raw = os.fspath(value)
+        if not isinstance(raw, str) or not raw or '\x00' in raw:
+            raise ValueError
+        return Path(raw)
+    except (TypeError, ValueError, OSError):
+        raise JobsError('INVALID_CONFIGURATION', label + ' path is invalid') from None
+
+
+@dataclass(frozen=True)
+class FindingAssociation:
+    """One Finding's independent link to a shared project job result.
+
+    These records deliberately contain no verdict/dynamic-verdict field: a
+    passing project test is engineering evidence for a Finding's reviewer,
+    never an automatic Finding conclusion.
+    """
+
+    schema_version: int
+    association_id: str
+    finding_id: str
+    job_id: str
+    run_id: str
+    project_id: str
+    plan_id: str
+    recipe_id: str
+    build_key: str
+    test_key: str
+    status: str
+    code: str | None
+    exit_code: int | None
+    build_status: str | None
+    test_status: str | None
+    synthetic: bool
+    simulated: bool
+    executed_real: bool
+
+    def as_dict(self):
+        return {
+            'schema_version': self.schema_version,
+            'association_id': self.association_id,
+            'finding_id': self.finding_id,
+            'job_id': self.job_id,
+            'run_id': self.run_id,
+            'project_id': self.project_id,
+            'plan_id': self.plan_id,
+            'recipe_id': self.recipe_id,
+            'build_key': self.build_key,
+            'test_key': self.test_key,
+            'status': self.status,
+            'code': self.code,
+            'exit_code': self.exit_code,
+            'build_status': self.build_status,
+            'test_status': self.test_status,
+            'synthetic': self.synthetic,
+            'simulated': self.simulated,
+            'executed_real': self.executed_real,
+        }
+
+    to_dict = as_dict
+
+
+@dataclass(frozen=True)
+class Job:
+    """Immutable structured snapshot of one project job or denial."""
+
+    schema_version: int
+    controller: str
+    job_id: str | None
+    run_id: str | None
+    project_id: str | None
+    plan_id: str | None
+    recipe_id: str | None
+    status: str
+    code: str | None
+    ok: bool
+    executed: bool
+    executed_real: bool
+    simulated: bool
+    synthetic: bool
+    backend: str | None
+    build_key: str | None
+    test_key: str | None
+    build: dict | None
+    test: dict | None
+    attempts: dict | None
+    budget: dict | None
+    lease_id: str | None
+    finding_ids: tuple
+    associations: tuple
+    gaps: tuple
+
+    def as_dict(self):
+        return {
+            'schema_version': self.schema_version,
+            'controller': self.controller,
+            'job_id': self.job_id,
+            'run_id': self.run_id,
+            'project_id': self.project_id,
+            'plan_id': self.plan_id,
+            'recipe_id': self.recipe_id,
+            'status': self.status,
+            'code': self.code,
+            'ok': self.ok,
+            'executed': self.executed,
+            'executed_real': self.executed_real,
+            'simulated': self.simulated,
+            'synthetic': self.synthetic,
+            'backend': self.backend,
+            'build_key': self.build_key,
+            'test_key': self.test_key,
+            'build': _plain(self.build),
+            'test': _plain(self.test),
+            'attempts': _plain(self.attempts),
+            'budget': _plain(self.budget),
+            'lease_id': self.lease_id,
+            'finding_ids': list(self.finding_ids),
+            'associations': [item.as_dict() for item in self.associations],
+            'gaps': _plain(list(self.gaps)),
+        }
+
+    to_dict = as_dict
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+
+def _plain(value):
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return copy.deepcopy(value)
+
+
+class _JobRecord:
+    """Mutable controller-side state; exposed only through frozen snapshots."""
+
+    def __init__(self, *, job_id, run_id, project_id, plan_id, recipe_id,
+                 build_key, test_key, lease_id, finding_ids):
+        self.job_id = job_id
+        self.run_id = run_id
+        self.project_id = project_id
+        self.plan_id = plan_id
+        self.recipe_id = recipe_id
+        self.build_key = build_key
+        self.test_key = test_key
+        self.lease_id = lease_id
+        self.finding_ids = set(finding_ids)
+        self.status = 'PLANNED'
+        self.code = None
+        self.ok = False
+        self.executed = False
+        self.executed_real = False
+        self.simulated = False
+        self.synthetic = False
+        self.backend = None
+        self.build = None
+        self.test = None
+        self.attempts = None
+        self.budget = None
+        self.gaps = []
+        self.cancel_requested = False
+        self.current_executor = None
+        self.current_prepared_id = None
+        self.current_phase = None
+        self.ledger = None
+        self.terminal = False
+
+    def add_findings(self, finding_ids):
+        self.finding_ids.update(finding_ids)
+
+
+class ExecutionJobs:
+    """Trusted per-run project-job orchestrator (offline library, no CLI)."""
+
+    def __init__(self, *, run_dir, workspace_root, authority, executor=None,
+                 build_executor=None, test_executor=None, catalog=None,
+                 approved_tests=None, recipes_registry=None, image_catalog=None,
+                 admin_max=None, host_capacity=None, user_hard_caps=None,
+                 user_seconds=None, budget_config=None, snapshot_root=None,
+                 clock=None):
+        for name in ('authorize', 'get_lease', 'cancel_lease', 'finish_lease'):
+            if not callable(getattr(authority, name, None)):
+                raise JobsError('INVALID_CONFIGURATION',
+                                'approval authority interface is incomplete')
+        self._authority = authority
+        if build_executor is None:
+            build_executor = executor
+        if test_executor is None:
+            test_executor = executor
+        for label, candidate in (('build', build_executor),
+                                 ('test', test_executor)):
+            if candidate is None or any(
+                    not callable(getattr(candidate, name, None))
+                    for name in ('probe', 'prepare', 'run', 'cancel',
+                                 'reconcile')):
+                raise JobsError('INVALID_CONFIGURATION',
+                                label + ' executor interface is incomplete')
+        self._build_executor = build_executor
+        self._test_executor = test_executor
+        self._run_dir = _path_arg(run_dir, 'run')
+        self._workspace_root = _path_arg(workspace_root, 'workspace')
+        try:
+            registry = _recipes._validated_registry(recipes_registry)
+        except _recipes.RecipeError as exc:
+            raise JobsError('INVALID_CONFIGURATION', exc.message) from None
+        self._recipes = registry
+        if catalog is not None and not isinstance(catalog, Mapping):
+            raise JobsError('INVALID_CONFIGURATION',
+                            'approved test catalog must be a mapping')
+        try:
+            self._catalog = copy.deepcopy(dict(catalog)) if catalog is not None else None
+        except Exception:
+            raise JobsError('INVALID_CONFIGURATION',
+                            'approved test catalog cannot be copied') from None
+        self._approved_tests = None
+        if approved_tests is not None:
+            if not isinstance(approved_tests, Mapping):
+                raise JobsError('INVALID_CONFIGURATION',
+                                'approved_tests must be a mapping')
+            try:
+                self._approved_tests = copy.deepcopy(dict(approved_tests))
+            except Exception:
+                raise JobsError('INVALID_CONFIGURATION',
+                                'approved_tests cannot be copied') from None
+        try:
+            if image_catalog is None:
+                self._image_catalog = _images.load_catalog()
+            else:
+                self._image_catalog = _images.validate_catalog(
+                    copy.deepcopy(image_catalog))
+        except Exception:
+            raise JobsError('INVALID_CONFIGURATION',
+                            'trusted image catalog is unavailable') from None
+        if clock is not None and not callable(clock):
+            raise JobsError('INVALID_CONFIGURATION',
+                            'clock must be callable or omitted')
+        self._clock = clock
+        try:
+            self._admin_max = copy.deepcopy(admin_max)
+            self._host_capacity = copy.deepcopy(host_capacity)
+            self._user_hard_caps = copy.deepcopy(user_hard_caps)
+            self._budget_config = copy.deepcopy(budget_config)
+        except Exception:
+            raise JobsError('INVALID_CONFIGURATION',
+                            'budget configuration cannot be copied') from None
+        self._user_seconds = user_seconds
+        if snapshot_root is None:
+            self._snapshot_root = self._run_dir / 'execution' / 'snapshots'
+        else:
+            self._snapshot_root = _path_arg(snapshot_root, 'snapshot')
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
+        self._jobs = {}
+
+    # ------------------------------------------------------------------
+    # Read-only public helpers
+    # ------------------------------------------------------------------
+    @property
+    def jobs(self):
+        with self._condition:
+            return tuple(self._snapshot(record)
+                         for record in sorted(
+                             self._jobs.values(), key=lambda item: item.job_id))
+
+    def get(self, job_id):
+        with self._condition:
+            record = self._jobs.get(job_id)
+            return None if record is None else self._snapshot(record)
+
+    def job_id_for(self, plan_id, *, context=None):
+        """Return the deterministic job id for a valid approved request.
+
+        Returns ``None`` when the plan, recipe, catalog or cache identity is
+        unavailable; performs no authorization, budget, executor or file
+        mutation.
+        """
+        try:
+            frozen, plan_dict = self._resolve_plan(plan_id)
+            catalog_for_recipe = self._catalog
+            if catalog_for_recipe is None and self._approved_tests is not None:
+                catalog_for_recipe = self._approved_tests
+            recipe = _recipes.resolve_for_plan(
+                plan_dict, catalog=catalog_for_recipe, recipes=self._recipes)
+            normalized = self._normalize_context(recipe, context)
+            job_id, _identity = self._derive_identity(frozen, plan_dict, normalized)
+            return job_id
+        except Exception:
+            return None
+
+    # ------------------------------------------------------------------
+    # Identity / configuration helpers
+    # ------------------------------------------------------------------
+    def _resolve_plan(self, plan_id):
+        if not isinstance(plan_id, str) or _PLAN_ID_RE.fullmatch(plan_id) is None:
+            raise JobsError('INVALID_REQUEST', 'plan identifier is invalid')
+        try:
+            path = _plan.plan_path(self._run_dir, plan_id)
+            stored = _plan.load_plan(path)
+            computed = _plan.plan_id(stored)
+            if computed != plan_id:
+                raise JobsError('PLAN_INVALID', 'stored plan digest does not match')
+            frozen = ExecutionPlan.from_plan(stored)
+        except JobsError:
+            raise
+        except Exception as exc:
+            code = getattr(exc, 'code', None)
+            if code == 'MISSING_MATERIAL':
+                raise JobsError('PLAN_NOT_FOUND', 'stored plan was not found') from None
+            raise JobsError('PLAN_INVALID', 'stored plan is invalid') from None
+        if frozen.plan_id != plan_id:
+            raise JobsError('PLAN_INVALID', 'stored plan digest does not match')
+        return frozen, frozen.as_plan()
+
+    def _normalize_context(self, recipe, context):
+        normalized = recipe.cache_context()
+        if context is None:
+            return normalized
+        if not isinstance(context, Mapping) or set(context) - _CONTEXT_KEYS:
+            raise JobsError('INVALID_CACHE_CONTEXT',
+                            'job cache context contains unknown fields')
+        try:
+            for key, value in context.items():
+                normalized[key] = copy.deepcopy(value)
+            _canonical_bytes(normalized)
+        except Exception:
+            raise JobsError('INVALID_CACHE_CONTEXT',
+                            'job cache context is not JSON-safe data') from None
+        return normalized
+
+    def _derive_identity(self, frozen, plan_dict, normalized_context):
+        try:
+            resolved = _images.resolve_recipe(
+                self._image_catalog, recipe_id=plan_dict['recipe_id'],
+                platform=plan_dict['platform'])
+        except Exception:
+            raise JobsError('IMAGE_RECIPE_UNAVAILABLE',
+                            'approved image recipe is unavailable') from None
+        try:
+            keys = _images.derive_keys(
+                base_digest=resolved['base_digest'],
+                platform=resolved['platform'],
+                toolchain=resolved['toolchain'],
+                lock_digest=resolved['lock_digest'],
+                recipe_id=resolved['recipe_id'],
+                recipe_version=resolved['recipe_version'],
+                dependencies=resolved['dependencies'],
+                project_id=plan_dict['project_id'],
+                source_sha256=plan_dict['source_sha256'],
+                build_config=normalized_context['build_config'],
+                test_ids=plan_dict['test_ids'],
+                profiles=plan_dict['profiles'],
+                detectors=normalized_context['detectors'],
+                environment=normalized_context['environment'],
+                collectors=normalized_context['collectors'])
+        except Exception:
+            raise JobsError('CACHE_KEY_UNAVAILABLE',
+                            'build/test cache identity is unavailable') from None
+        if not keys.build_available or not keys.test_available:
+            raise JobsError('CACHE_KEY_UNAVAILABLE',
+                            'build/test cache identity is incomplete')
+        material = {
+            'schema_version': JOBS_SCHEMA_VERSION,
+            'kind': 'rtc-project-job',
+            'run_id': plan_dict['run_id'],
+            'project_id': plan_dict['project_id'],
+            'plan_id': frozen.plan_id,
+            'recipe_id': plan_dict['recipe_id'],
+            'image_key': resolved['image_key'],
+            'build_key': keys.build_key,
+            'test_key': keys.test_key,
+        }
+        digest = hashlib.sha256(_canonical_bytes(material)).hexdigest()
+        job_id = 'job-' + digest[:32]
+        return job_id, {
+            'image_key': resolved['image_key'],
+            'build_key': keys.build_key,
+            'test_key': keys.test_key,
+        }
+
+    def _read_clock(self, fallback):
+        if self._clock is None:
+            return fallback
+        try:
+            reading = self._clock()
+        except Exception:
+            return fallback
+        if type(reading) is not int or reading < 0:
+            return fallback
+        return reading
+
+    def _normalize_findings(self, finding_ids):
+        if (isinstance(finding_ids, (str, bytes, bytearray))
+                or not isinstance(finding_ids, (list, tuple, set, frozenset))):
+            return None
+        result = []
+        for item in finding_ids:
+            if (not isinstance(item, str)
+                    or _FINDING_ID_RE.fullmatch(item) is None):
+                return None
+            if item not in result:
+                result.append(item)
+        if not result:
+            return None
+        return tuple(sorted(result))
+
+    # ------------------------------------------------------------------
+    # Snapshot construction
+    # ------------------------------------------------------------------
+    def _base_fields(self):
+        return {
+            'schema_version': JOBS_SCHEMA_VERSION,
+            'controller': JOB_CONTROLLER_NAME,
+        }
+
+    def _denial(self, status, code, *, plan_id=None, run_id=None,
+                project_id=None, recipe_id=None, finding_ids=(),
+                build_key=None, test_key=None, gaps=()):
+        return Job(
+            **self._base_fields(), job_id=None, run_id=run_id,
+            project_id=project_id, plan_id=plan_id, recipe_id=recipe_id,
+            status=status, code=code, ok=False, executed=False,
+            executed_real=False, simulated=True, synthetic=False, backend=None,
+            build_key=build_key, test_key=test_key, build=None, test=None,
+            attempts=None, budget=None, lease_id=None,
+            finding_ids=tuple(finding_ids), associations=(),
+            gaps=tuple(copy.deepcopy(list(gaps))))
+
+    def _snapshot(self, record):
+        results = [item for item in (record.build, record.test)
+                   if isinstance(item, Mapping)]
+        synthetic = bool(results) and all(
+            item.get('synthetic') is True for item in results)
+        simulated = bool(results) and all(
+            item.get('simulated') is True or item.get('synthetic') is True
+            for item in results)
+        executed_real = any(item.get('executed_real') is True
+                            for item in results)
+        backend = record.backend
+        if backend is None and results:
+            backend = results[0].get('backend')
+        build_status = (record.build.get('status')
+                        if isinstance(record.build, Mapping) else None)
+        test_status = (record.test.get('status')
+                       if isinstance(record.test, Mapping) else None)
+        exit_code = None
+        if isinstance(record.test, Mapping) and type(record.test.get('exit_code')) is int:
+            exit_code = record.test.get('exit_code')
+        associations = []
+        for finding_id in sorted(record.finding_ids):
+            material = {
+                'schema_version': JOBS_SCHEMA_VERSION,
+                'kind': 'rtc-finding-job-association',
+                'run_id': record.run_id,
+                'job_id': record.job_id,
+                'finding_id': finding_id,
+            }
+            digest = hashlib.sha256(_canonical_bytes(material)).hexdigest()
+            associations.append(FindingAssociation(
+                schema_version=JOBS_SCHEMA_VERSION,
+                association_id='assoc-' + digest[:32],
+                finding_id=finding_id,
+                job_id=record.job_id,
+                run_id=record.run_id,
+                project_id=record.project_id,
+                plan_id=record.plan_id,
+                recipe_id=record.recipe_id,
+                build_key=record.build_key,
+                test_key=record.test_key,
+                status=record.status,
+                code=record.code,
+                exit_code=exit_code,
+                build_status=build_status,
+                test_status=test_status,
+                synthetic=synthetic,
+                simulated=simulated,
+                executed_real=executed_real,
+            ))
+        return Job(
+            **self._base_fields(), job_id=record.job_id, run_id=record.run_id,
+            project_id=record.project_id, plan_id=record.plan_id,
+            recipe_id=record.recipe_id, status=record.status,
+            code=record.code, ok=bool(record.ok),
+            executed=bool(executed_real), executed_real=bool(executed_real),
+            simulated=simulated, synthetic=synthetic, backend=backend,
+            build_key=record.build_key, test_key=record.test_key,
+            build=_plain(record.build), test=_plain(record.test),
+            attempts=_plain(record.attempts), budget=_plain(record.budget),
+            lease_id=record.lease_id,
+            finding_ids=tuple(sorted(record.finding_ids)),
+            associations=tuple(associations),
+            gaps=tuple(_plain(list(record.gaps))))
+
+    # ------------------------------------------------------------------
+    # Authorization, budget, executor helpers
+    # ------------------------------------------------------------------
+    def _authorize(self, plan_dict, action, principal, now, mode, gate_request,
+                   lease_id=None):
+        """Return ``(lease, None, None)`` or ``(None, status, code)``."""
+        try:
+            decision = self._authority.authorize(
+                plan_dict, action, principal, now, mode=mode,
+                gate_request=gate_request, lease_id=lease_id)
+        except Exception:
+            return None, 'BLOCKED', 'APPROVAL_UNAVAILABLE'
+        if not isinstance(decision, Mapping):
+            return None, 'BLOCKED', 'APPROVAL_UNAVAILABLE'
+        verdict = decision.get('decision')
+        reason = _safe_code(decision.get('reason'), 'APPROVAL_DENIED')
+        if verdict != _legacy_policy.ALLOW:
+            if verdict == _policy.NEED_AUTHORIZATION:
+                status = 'NEED_AUTHORIZATION'
+            elif verdict == _legacy_policy.NO_TEST_AVAILABLE:
+                status = 'NO_TEST_AVAILABLE'
+            else:
+                status = 'BLOCKED'
+            return None, status, reason
+        new_lease_id = decision.get('lease_id')
+        if (not isinstance(new_lease_id, str)
+                or _LEASE_ID_RE.fullmatch(new_lease_id) is None):
+            return None, 'BLOCKED', 'LEASE_INVALID'
+        try:
+            lease = self._authority.get_lease(new_lease_id)
+        except Exception:
+            return None, 'BLOCKED', 'APPROVAL_UNAVAILABLE'
+        plan_digest = _plan.plan_id(plan_dict)
+        if (not isinstance(lease, Mapping)
+                or lease.get('lease_id') != new_lease_id
+                or lease.get('plan_digest') != plan_digest
+                or lease.get('status') != _policy.LEASE_ACTIVE):
+            return None, 'NEED_AUTHORIZATION', 'LEASE_NOT_ACTIVE'
+        return lease, None, None
+
+    def _cancel_lease(self, lease_id):
+        if not isinstance(lease_id, str):
+            return False
+        try:
+            return self._authority.cancel_lease(lease_id) is True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _cancel_idle_ledger(ledger, now):
+        if ledger is None:
+            return
+        try:
+            snapshot = ledger.snapshot()
+            if (snapshot.get('status') == _budget.LEDGER_ACTIVE
+                    and snapshot.get('active_attempt') is None):
+                ledger.cancel_lease(now)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _ledger_has_active_attempt(ledger):
+        if ledger is None:
+            return False
+        try:
+            snapshot = ledger.snapshot()
+            return (isinstance(snapshot, Mapping)
+                    and snapshot.get('active_attempt') is not None)
+        except Exception:
+            return True
+
+    @staticmethod
+    def _retry_available(ledger, attempt_kind, now):
+        try:
+            snapshot = ledger.snapshot()
+            if (not isinstance(snapshot, Mapping)
+                    or snapshot.get('status') != _budget.LEDGER_ACTIVE
+                    or snapshot.get('active_attempt') is not None):
+                return False
+            outcomes = snapshot.get('last_outcomes')
+            retries = snapshot.get('retries')
+            limits = snapshot.get('limits')
+            if (not isinstance(outcomes, Mapping) or not isinstance(retries, Mapping)
+                    or not isinstance(limits, Mapping)):
+                return False
+            if outcomes.get(attempt_kind) not in _budget.RECOVERABLE_OUTCOMES:
+                return False
+            used = retries.get(attempt_kind)
+            allowed = limits.get(attempt_kind + '_retries')
+            if type(used) is not int or type(allowed) is not int or used >= allowed:
+                return False
+            return ledger.can_start(now) is True
+        except Exception:
+            return False
+
+    def _abort_before_run(self, ledger, lease_id, now):
+        if self._ledger_has_active_attempt(ledger):
+            return False
+        finish_now = self._read_clock(now)
+        self._cancel_idle_ledger(ledger, finish_now)
+        return self._cancel_lease(lease_id)
+
+    def _abort_reserved_attempt(self, ledger, lease_id, kind, now):
+        finish_now = self._read_clock(now)
+        finalized = False
+        try:
+            ledger.finish_attempt(kind, finish_now,
+                                  outcome=_budget.OUTCOME_ABNORMAL)
+            finalized = True
+        except Exception:
+            finalized = False
+        if finalized:
+            try:
+                snapshot = ledger.snapshot()
+                if snapshot.get('status') == _budget.LEDGER_ACTIVE:
+                    ledger.finish_lease(finish_now,
+                                        status=_budget.LEDGER_CANCELED)
+            except Exception:
+                pass
+        closed = self._cancel_lease(lease_id)
+        return finalized, closed
+
+    def _budget_outcome(self, outcome, primary_code):
+        if outcome == 'COMPLETED':
+            return _budget.OUTCOME_COMPLETED
+        if outcome == 'EXECUTION_FAILED':
+            if primary_code == 'WAIT_FAILED':
+                return _budget.OUTCOME_INFRASTRUCTURE_ERROR
+            return 'TEST_FAILED'
+        if outcome in ('CREATE_FAILED', 'START_FAILED'):
+            if primary_code != outcome:
+                return _budget.OUTCOME_ABNORMAL
+            return _budget.OUTCOME_INFRASTRUCTURE_ERROR
+        if outcome == 'TIMEOUT':
+            return _budget.OUTCOME_TIMED_OUT
+        if outcome == 'CANCELED':
+            return _budget.OUTCOME_CANCELED
+        if outcome == 'BLOCKED':
+            return _budget.OUTCOME_POLICY_DENIED
+        return _budget.OUTCOME_ABNORMAL
+
+    def _probe(self, executor, plan):
+        try:
+            probe = executor.probe()
+        except Exception:
+            return None, 'BLOCKED', 'ENVIRONMENT_UNAVAILABLE'
+        if (not isinstance(probe, Mapping) or probe.get('ok') is not True
+                or probe.get('status') != 'READY'):
+            code = _safe_code(
+                probe.get('code') if isinstance(probe, Mapping) else None,
+                'ENVIRONMENT_UNAVAILABLE')
+            return None, 'BLOCKED', code
+        if (probe.get('backend') != executor.backend
+                or probe.get('synthetic') is not bool(executor.synthetic)):
+            return None, 'BLOCKED', 'ENVIRONMENT_UNVERIFIED'
+        observed = None
+        if not executor.synthetic:
+            capabilities = probe.get('capabilities')
+            if (not isinstance(capabilities, Mapping)
+                    or capabilities.get('verified') is not True):
+                return None, 'BLOCKED', 'ENVIRONMENT_UNVERIFIED'
+            if (capabilities.get('os') != plan.platform_os
+                    or capabilities.get('architecture') != plan.platform_architecture):
+                return None, 'BLOCKED', 'PLATFORM_MISMATCH'
+            observed = capabilities.get('observed_capacity')
+            if (not isinstance(observed, Mapping)
+                    or not _strict_positive_int(observed.get('cpu_count'))
+                    or not _strict_positive_int(observed.get('memory_bytes'))):
+                return None, 'BLOCKED', 'HOST_CAPACITY_UNVERIFIED'
+        return {'observed': observed}, None, None
+
+    def _resolve_limits(self, plan, observed):
+        effective_host = copy.deepcopy(self._host_capacity)
+        if (observed is not None and isinstance(effective_host, Mapping)
+                and effective_host.get('verified') is True):
+            for key in ('cpu_count', 'memory_bytes'):
+                existing = effective_host.get(key)
+                if _strict_positive_int(existing):
+                    effective_host[key] = min(existing, observed[key])
+        try:
+            resolved = _budget.check_limits(
+                plan.profiles[0], admin_max=self._admin_max,
+                host_capacity=effective_host,
+                user_hard_caps=self._user_hard_caps,
+                user_seconds=self._user_seconds, config=self._budget_config)
+        except _budget.ExecutionBudgetError as exc:
+            return None, 'BLOCKED', _safe_code(exc.code, 'LIMITS_INVALID'), []
+        except Exception:
+            return None, 'BLOCKED', 'LIMITS_INVALID', []
+        if not isinstance(resolved, Mapping) or resolved.get('status') != _budget.STATUS_READY:
+            gaps = []
+            for gap in (resolved.get('gaps', []) if isinstance(resolved, Mapping) else []):
+                if isinstance(gap, Mapping):
+                    gaps.append({
+                        'code': _safe_code(gap.get('code'), 'LIMIT_BLOCKED'),
+                        'field': (gap.get('field') if isinstance(gap.get('field'), str)
+                                  and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', gap.get('field'))
+                                  else 'limit'),
+                    })
+            return None, 'BLOCKED', 'LIMITS_BLOCKED', gaps
+        limits = resolved.get('limits')
+        if type(limits) is not _budget.Limits:
+            return None, 'BLOCKED', 'LIMITS_INVALID', []
+        return limits, None, None, []
+
+    def _verify_snapshot_and_tests(self, plan, recipe):
+        digest_hex = plan.source_sha256.split(':', 1)[1]
+        path = self._snapshot_root / digest_hex
+        try:
+            manifest = _snapshot.verify_snapshot(
+                path, expected_source_sha256=plan.source_sha256)
+        except _snapshot.SnapshotError as exc:
+            return _safe_code(getattr(exc, 'code', None), 'SNAPSHOT_INVALID'), None
+        except Exception:
+            return 'SNAPSHOT_INVALID', None
+        if (not isinstance(manifest, Mapping)
+                or manifest.get('source_sha256') != plan.source_sha256):
+            return 'SNAPSHOT_INVALID', None
+        entries = manifest.get('entries')
+        if not isinstance(entries, list):
+            return 'SNAPSHOT_INVALID', None
+        by_path = {}
+        for entry in entries:
+            if isinstance(entry, Mapping) and isinstance(entry.get('path'), str):
+                by_path[entry['path']] = entry
+        for test_id in plan.test_ids:
+            approved_path = recipe.test_paths.get(test_id)
+            if approved_path is None:
+                return 'TEST_NOT_APPROVED', None
+            entry = by_path.get(approved_path)
+            if not isinstance(entry, Mapping) or entry.get('type') != 'regular':
+                return 'TEST_FILE_NOT_IN_SNAPSHOT', None
+        if 'CMakeLists.txt' not in by_path:
+            return 'RECIPE_PROJECT_FILE_NOT_IN_SNAPSHOT', None
+        return None, path
+
+    def _sanitize_run_result(self, raw, prepared):
+        """Project raw executor output onto fixed JSON-safe fields only."""
+        fallback = {
+            'ok': False, 'status': 'EXECUTION_FAILED',
+            'code': 'EXECUTOR_PROTOCOL_ERROR', 'outcome': 'EXECUTION_FAILED',
+            'outcome_code': 'EXECUTOR_PROTOCOL_ERROR', 'exit_code': None,
+            'started': False, 'job_id': prepared.job_id,
+            'cleanup': 'CLEANUP_PENDING', 'resource_ids': [],
+            'remaining_resource_ids': [], 'missing': [],
+            'synthetic': prepared.synthetic, 'simulated': True,
+            'executed_real': False, 'backend': prepared.backend,
+            'enforcement': (
+                SYNTHETIC_ENFORCEMENT if prepared.synthetic
+                else NOT_VERIFIED_ENFORCEMENT),
+        }
+        if not isinstance(raw, Mapping):
+            return fallback
+        if (raw.get('synthetic') is not bool(prepared.synthetic)
+                or raw.get('job_id') not in (None, prepared.job_id)):
+            return fallback
+        status = _safe_code(raw.get('status'), 'EXECUTION_FAILED')
+        outcome = _safe_code(raw.get('outcome'), status)
+        raw_code = raw.get('code')
+        code = None if raw_code is None else _safe_code(raw_code, 'EXECUTOR_ERROR')
+        raw_outcome_code = raw.get('outcome_code')
+        outcome_code = (None if raw_outcome_code is None else
+                        _safe_code(raw_outcome_code, 'EXECUTOR_ERROR'))
+        if (outcome_code is None
+                and code in ('CREATE_FAILED', 'START_FAILED', 'WAIT_FAILED')):
+            outcome_code = code
+        exit_code = raw.get('exit_code')
+        if type(exit_code) is not int or exit_code < 0:
+            exit_code = None
+        cleanup = raw.get('cleanup')
+        if cleanup not in _CLEANUP_STATES:
+            cleanup = 'CLEANUP_PENDING'
+
+        def ids(value):
+            if not isinstance(value, (list, tuple)):
+                return []
+            return [item for item in value
+                    if isinstance(item, str) and _RESOURCE_ID_RE.fullmatch(item)]
+
+        missing = raw.get('missing')
+        if not isinstance(missing, (list, tuple)):
+            missing = []
+        missing = [item for item in missing
+                   if isinstance(item, str)
+                   and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', item)]
+        simulated = raw.get('simulated')
+        if type(simulated) is not bool:
+            simulated = bool(prepared.synthetic)
+        if prepared.synthetic:
+            simulated = True
+        executed_real = raw.get('executed_real') is True
+        if prepared.synthetic:
+            executed_real = False
+        if prepared.synthetic:
+            enforcement = SYNTHETIC_ENFORCEMENT
+        else:
+            enforcement = (NOT_VERIFIED_ENFORCEMENT
+                           if raw.get('enforcement') != _DOCKER_ENFORCEMENT
+                           else _DOCKER_ENFORCEMENT)
+        return {
+            'ok': raw.get('ok') is True,
+            'status': status,
+            'code': code,
+            'outcome': outcome,
+            'outcome_code': outcome_code,
+            'exit_code': exit_code,
+            'started': raw.get('started') is True,
+            'job_id': prepared.job_id,
+            'cleanup': cleanup,
+            'resource_ids': ids(raw.get('resource_ids')),
+            'remaining_resource_ids': ids(raw.get('remaining_resource_ids')),
+            'missing': missing,
+            'synthetic': bool(prepared.synthetic),
+            'simulated': simulated,
+            'executed_real': executed_real,
+            'backend': prepared.backend,
+            'enforcement': enforcement,
+        }
+
+    def _close_final_ledger_and_lease(self, ledger, lease_id, finish_now,
+                                      closing_status):
+        ledger_code = None
+        if ledger is not None:
+            try:
+                snapshot = ledger.snapshot()
+                if snapshot.get('status') == _budget.LEDGER_ACTIVE:
+                    ledger.finish_lease(finish_now, status=closing_status)
+            except Exception:
+                ledger_code = 'BUDGET_CLOSE_FAILED'
+        if closing_status == _budget.LEDGER_FINISHED:
+            try:
+                lease_closed = self._authority.finish_lease(lease_id) is True
+            except Exception:
+                lease_closed = False
+        else:
+            lease_closed = self._cancel_lease(lease_id)
+        return lease_closed, ledger_code
+
+    def _capture_budget(self, record, ledger):
+        if ledger is None:
+            record.attempts = None
+            record.budget = None
+            return
+        try:
+            snapshot = ledger.snapshot()
+        except Exception:
+            return
+        record.attempts = _plain(snapshot.get('attempts'))
+        record.budget = {
+            'status': snapshot.get('status'),
+            'attempts': _plain(snapshot.get('attempts')),
+            'retries': _plain(snapshot.get('retries')),
+            'limits': _plain(snapshot.get('limits')),
+            'usage': _plain(snapshot.get('usage')),
+        }
+
+    # ------------------------------------------------------------------
+    # One phase (build or test): authorize, probe, prepare, reserve, run
+    # ------------------------------------------------------------------
+    def _run_phase(self, record, phase, executor, plan, plan_dict,
+                   snapshot_path, limits, ledger, lease, lease_id,
+                   principal, now, mode, gate_request):
+        kind = 'build' if phase == 'build' else 'test'
+        while True:
+            current_now = self._read_clock(now)
+            checked, status, code = self._authorize(
+                plan_dict, kind, principal, current_now, mode, gate_request,
+                lease_id=lease_id)
+            if checked is None:
+                finish_now = self._read_clock(now)
+                self._cancel_idle_ledger(ledger, finish_now)
+                self._cancel_lease(lease_id)
+                return {'kind': 'denied', 'status': status, 'code': code,
+                        'result': None}
+            lease = checked
+            probe, status, code = self._probe(executor, plan)
+            if probe is None:
+                finish_now = self._read_clock(now)
+                self._cancel_idle_ledger(ledger, finish_now)
+                self._cancel_lease(lease_id)
+                return {'kind': 'blocked', 'status': status, 'code': code,
+                        'result': None}
+            try:
+                prepared = executor.prepare(
+                    plan, snapshot_dir=str(snapshot_path), limits=limits)
+            except ExecutorError as exc:
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': _safe_code(exc.code, 'PREPARATION_FAILED'),
+                        'result': None}
+            except Exception:
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'PREPARATION_FAILED', 'result': None}
+            if (type(prepared) is not PreparedJob
+                    or prepared.backend != executor.backend
+                    or prepared.synthetic is not bool(executor.synthetic)
+                    or prepared.plan_id != plan.plan_id):
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'PREPARATION_FAILED', 'result': None}
+            if phase == 'build':
+                record.status = 'BUILDING'
+            else:
+                record.status = 'TESTING'
+            current_now = self._read_clock(now)
+            try:
+                reservation = ledger.reserve_attempt(kind, current_now)
+            except _budget.ExecutionBudgetError as exc:
+                code = _safe_code(exc.code, 'BUDGET_BLOCKED')
+                if code == 'ATTEMPT_IN_PROGRESS':
+                    return {'kind': 'blocked', 'status': 'BLOCKED',
+                            'code': code, 'result': None,
+                            'keep_active': True}
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': code, 'result': None}
+            except Exception:
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'BUDGET_UNAVAILABLE', 'result': None}
+            lease_expires = lease.get('expires_at')
+            try:
+                remaining = ledger.remaining(current_now)
+                if type(remaining) is not int:
+                    raise TypeError('remaining budget must be an integer')
+                lease_remaining = (lease_expires - current_now
+                                   if type(lease_expires) is int and type(current_now) is int
+                                   else 0)
+                timeout = min(remaining, limits.step_timeout_seconds, lease_remaining)
+                if type(timeout) is not int:
+                    raise TypeError('execution timeout must be an integer')
+            except Exception:
+                finalized, _closed = self._abort_reserved_attempt(
+                    ledger, lease_id, kind, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'BUDGET_UNAVAILABLE', 'result': None,
+                        'budget': {'attempt_number': reservation.get('number')
+                                   if type(reservation.get('number')) is int else None,
+                                   'retry': bool(reservation.get('retry')),
+                                   'outcome': _budget.OUTCOME_ABNORMAL,
+                                   'finalized': finalized,
+                                   'limits': limits.as_dict()}}
+            if timeout < 1:
+                if remaining < 1:
+                    code = 'BUDGET_EXHAUSTED'
+                elif lease_remaining < 1:
+                    code = 'LEASE_EXPIRED'
+                else:
+                    code = 'INVALID_TIMEOUT'
+                finalized, _closed = self._abort_reserved_attempt(
+                    ledger, lease_id, kind, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED', 'code': code,
+                        'result': None,
+                        'budget': {'attempt_number': reservation.get('number')
+                                   if type(reservation.get('number')) is int else None,
+                                   'retry': bool(reservation.get('retry')),
+                                   'outcome': _budget.OUTCOME_ABNORMAL,
+                                   'finalized': finalized,
+                                   'limits': limits.as_dict()}}
+            with self._condition:
+                record.current_executor = executor
+                record.current_prepared_id = prepared.job_id
+                record.current_phase = phase
+                already_canceled = record.cancel_requested
+            if already_canceled:
+                try:
+                    executor.cancel(prepared.job_id)
+                except Exception:
+                    pass
+                raw_run = {
+                    'ok': True, 'status': 'CANCELED', 'code': 'CANCELED',
+                    'outcome': 'CANCELED', 'outcome_code': 'CANCELED',
+                    'exit_code': None, 'started': False,
+                    'job_id': prepared.job_id, 'cleanup': 'CLEAN',
+                    'resource_ids': [], 'remaining_resource_ids': [],
+                    'missing': [], 'synthetic': prepared.synthetic,
+                    'simulated': True, 'executed_real': False,
+                    'backend': prepared.backend,
+                }
+            else:
+                try:
+                    raw_run = executor.run(prepared, timeout_seconds=timeout)
+                except Exception:
+                    try:
+                        reconciled = executor.reconcile(prepared.job_id)
+                    except Exception:
+                        reconciled = None
+                    cleanup = 'CLEANUP_PENDING'
+                    resource_ids = [prepared.job_id]
+                    remaining_ids = [prepared.job_id]
+                    if isinstance(reconciled, Mapping):
+                        cleanup = reconciled.get('cleanup')
+                        resource_ids = reconciled.get('resource_ids')
+                        remaining_ids = reconciled.get('remaining_resource_ids')
+                        if cleanup not in _CLEANUP_STATES:
+                            cleanup = 'CLEANUP_PENDING'
+                    raw_run = {
+                        'ok': False, 'status': 'EXECUTION_FAILED',
+                        'code': 'EXECUTOR_ERROR', 'outcome': 'EXECUTION_FAILED',
+                        'outcome_code': 'EXECUTOR_ERROR', 'exit_code': None,
+                        'started': False, 'job_id': prepared.job_id,
+                        'cleanup': cleanup, 'resource_ids': resource_ids,
+                        'remaining_resource_ids': remaining_ids,
+                        'synthetic': prepared.synthetic,
+                        'simulated': True, 'executed_real': False,
+                    }
+            with self._condition:
+                record.current_executor = None
+                record.current_prepared_id = None
+                record.current_phase = None
+                cancel_requested_during_run = record.cancel_requested
+            run_result = self._sanitize_run_result(raw_run, prepared)
+            status_res = run_result['status']
+            outcome = run_result['outcome']
+            primary_code = run_result['outcome_code']
+            cleanup = run_result['cleanup']
+            # A cancellation accepted while the attempt was in flight is
+            # terminal even if a racing backend reported a clean completion.
+            if (cancel_requested_during_run and cleanup == 'CLEAN'
+                    and status_res not in ('CANCELED', 'TIMEOUT')):
+                run_result['ok'] = False
+                run_result['status'] = 'CANCELED'
+                run_result['code'] = 'CANCELED'
+                run_result['outcome'] = 'CANCELED'
+                run_result['outcome_code'] = 'CANCELED'
+                status_res = 'CANCELED'
+                outcome = 'CANCELED'
+                primary_code = 'CANCELED'
+            budget_outcome = self._budget_outcome(outcome, primary_code)
+            finish_now = self._read_clock(now)
+            finalized = False
+            finish_code = None
+            try:
+                ledger.finish_attempt(kind, finish_now, outcome=budget_outcome)
+                finalized = True
+            except _budget.ExecutionBudgetError as exc:
+                finish_code = _safe_code(exc.code, 'BUDGET_FINALIZATION_FAILED')
+            except Exception:
+                finish_code = 'BUDGET_FINALIZATION_FAILED'
+            retryable = bool(
+                budget_outcome == _budget.OUTCOME_INFRASTRUCTURE_ERROR
+                and primary_code in ('CREATE_FAILED', 'START_FAILED', 'WAIT_FAILED')
+                and cleanup in ('CLEAN', 'NOT_APPLICABLE')
+                and run_result['remaining_resource_ids'] == []
+                and finalized
+                and self._retry_available(ledger, kind, finish_now))
+            budget_info = {
+                'attempt_number': reservation.get('number')
+                if type(reservation.get('number')) is int else None,
+                'retry': bool(reservation.get('retry')),
+                'outcome': budget_outcome,
+                'finalized': finalized,
+                'limits': limits.as_dict(),
+            }
+            if finish_code is not None:
+                budget_info['code'] = finish_code
+            result = dict(run_result)
+            result['budget'] = budget_info
+            with self._condition:
+                if phase == 'build':
+                    record.build = result
+                else:
+                    record.test = result
+                record.backend = prepared.backend
+            success = (status_res == 'COMPLETED' and run_result['ok'] is True
+                       and cleanup == 'CLEAN'
+                       and budget_outcome == _budget.OUTCOME_COMPLETED)
+            if retryable:
+                # Same active lease and ledger; the next loop iteration
+                # rechecks action authorization and consumes one retry.
+                continue
+            if success:
+                # Keep ledger and lease ACTIVE for the next phase/final close.
+                return {'kind': 'success', 'result': result,
+                        'budget_outcome': budget_outcome}
+            closing_status = (
+                _budget.LEDGER_FINISHED
+                if (cleanup == 'CLEAN'
+                    and budget_outcome in (_budget.OUTCOME_COMPLETED, 'TEST_FAILED'))
+                else _budget.LEDGER_CANCELED)
+            _lease_closed, ledger_code = self._close_final_ledger_and_lease(
+                ledger, lease_id, finish_now, closing_status)
+            if ledger_code is not None:
+                result['budget']['close_code'] = ledger_code
+                if phase == 'build':
+                    record.build = result
+                else:
+                    record.test = result
+            return {'kind': 'terminal', 'result': result,
+                    'status': status_res, 'code': primary_code,
+                    'cleanup': cleanup, 'budget_outcome': budget_outcome}
+
+    def _map_build_failure(self, outcome):
+        if outcome['kind'] in ('denied', 'blocked'):
+            return outcome['status'], outcome['code']
+        result = outcome.get('result') or {}
+        raw_status = result.get('status')
+        cleanup = result.get('cleanup')
+        if cleanup == 'CLEANUP_PENDING' or raw_status == 'CLEANUP_PENDING':
+            return 'CLEANUP_PENDING', _safe_code(
+                result.get('code'), 'CLEANUP_FAILED')
+        if raw_status == 'TIMEOUT':
+            return 'TIMEOUT', 'TIMEOUT'
+        if raw_status == 'CANCELED':
+            return 'CANCELLED', 'CANCELED'
+        if raw_status == 'BLOCKED':
+            return 'BLOCKED', _safe_code(result.get('code'), 'BLOCKED')
+        if raw_status == 'EXECUTION_FAILED':
+            return 'BUILD_FAILED', 'BUILD_FAILED'
+        return 'EXECUTION_FAILED', _safe_code(
+            result.get('code'), 'EXECUTION_FAILED')
+
+    def _map_test_failure(self, outcome):
+        if outcome['kind'] in ('denied', 'blocked'):
+            return outcome['status'], outcome['code']
+        result = outcome.get('result') or {}
+        raw_status = result.get('status')
+        cleanup = result.get('cleanup')
+        if cleanup == 'CLEANUP_PENDING' or raw_status == 'CLEANUP_PENDING':
+            return 'CLEANUP_PENDING', _safe_code(
+                result.get('code'), 'CLEANUP_FAILED')
+        if raw_status == 'TIMEOUT':
+            return 'TIMEOUT', 'TIMEOUT'
+        if raw_status == 'CANCELED':
+            return 'CANCELLED', 'CANCELED'
+        if raw_status == 'BLOCKED':
+            return 'BLOCKED', _safe_code(result.get('code'), 'BLOCKED')
+        if raw_status == 'EXECUTION_FAILED':
+            return 'EXECUTION_FAILED', _safe_code(
+                result.get('code'), 'EXECUTION_FAILED')
+        return 'EXECUTION_FAILED', _safe_code(
+            result.get('code'), 'EXECUTION_FAILED')
+
+    def _finalize_record(self, record, status, code, ok, ledger):
+        with self._condition:
+            record.status = status
+            record.code = code
+            record.ok = bool(ok)
+            record.terminal = True
+            self._capture_budget(record, ledger)
+            self._condition.notify_all()
+
+    # ------------------------------------------------------------------
+    # Public submit / execute
+    # ------------------------------------------------------------------
+    def submit(self, plan_id, finding_ids, *, principal, now, mode='auto',
+               gate_request=None, context=None):
+        """Attach Finding(s) to one shared project job and execute if new."""
+        normalized_findings = self._normalize_findings(finding_ids)
+        if normalized_findings is None:
+            return self._denial('REJECTED', 'INVALID_REQUEST')
+        try:
+            frozen, plan_dict = self._resolve_plan(plan_id)
+        except JobsError as exc:
+            return self._denial('BLOCKED', exc.code, plan_id=plan_id,
+                                finding_ids=normalized_findings)
+        plan_id = frozen.plan_id
+        catalog_for_recipe = self._catalog
+        if catalog_for_recipe is None and self._approved_tests is not None:
+            catalog_for_recipe = self._approved_tests
+        try:
+            recipe = _recipes.resolve_for_plan(
+                plan_dict, catalog=catalog_for_recipe, recipes=self._recipes)
+        except _recipes.RecipeError as exc:
+            return self._no_test_available(
+                exc.code, exc.message, plan_id=plan_id, run_id=frozen.run_id,
+                project_id=frozen.project_id, recipe_id=frozen.recipe_id,
+                finding_ids=normalized_findings)
+        if self._approved_tests is not None:
+            for test_id in frozen.test_ids:
+                approved_path = recipe.test_paths.get(test_id)
+                if test_id not in self._approved_tests:
+                    return self._no_test_available(
+                        'TEST_NOT_APPROVED',
+                        'test id is not present in the trusted approved catalog',
+                        plan_id=plan_id, run_id=frozen.run_id,
+                        project_id=frozen.project_id, recipe_id=frozen.recipe_id,
+                        finding_ids=normalized_findings)
+                if self._approved_tests.get(test_id) != approved_path:
+                    return self._no_test_available(
+                        'TEST_PATH_NOT_APPROVED',
+                        'test path does not match the trusted approved catalog',
+                        plan_id=plan_id, run_id=frozen.run_id,
+                        project_id=frozen.project_id, recipe_id=frozen.recipe_id,
+                        finding_ids=normalized_findings)
+        try:
+            normalized_context = self._normalize_context(recipe, context)
+        except JobsError as exc:
+            return self._denial('BLOCKED', exc.code, plan_id=plan_id,
+                                run_id=frozen.run_id,
+                                project_id=frozen.project_id,
+                                recipe_id=frozen.recipe_id,
+                                finding_ids=normalized_findings)
+        try:
+            job_id, identity = self._derive_identity(
+                frozen, plan_dict, normalized_context)
+        except JobsError as exc:
+            if exc.code in ('IMAGE_RECIPE_UNAVAILABLE', 'CACHE_KEY_UNAVAILABLE'):
+                return self._no_test_available(
+                    exc.code, exc.message, plan_id=plan_id, run_id=frozen.run_id,
+                    project_id=frozen.project_id, recipe_id=frozen.recipe_id,
+                    finding_ids=normalized_findings)
+            return self._denial('BLOCKED', exc.code, plan_id=plan_id,
+                                run_id=frozen.run_id,
+                                project_id=frozen.project_id,
+                                recipe_id=frozen.recipe_id,
+                                finding_ids=normalized_findings)
+        # Existing job for this run + cache identity: attach without any
+        # additional authorization, probe, prepare, reserve or execution.
+        with self._condition:
+            existing = self._jobs.get(job_id)
+            if existing is not None:
+                while self._jobs.get(job_id) is existing and not existing.terminal:
+                    self._condition.wait(timeout=5)
+                existing = self._jobs.get(job_id)
+                if existing is not None:
+                    existing.add_findings(normalized_findings)
+                    return self._snapshot(existing)
+            record = _JobRecord(
+                job_id=job_id, run_id=frozen.run_id,
+                project_id=frozen.project_id, plan_id=plan_id,
+                recipe_id=frozen.recipe_id,
+                build_key=identity['build_key'], test_key=identity['test_key'],
+                lease_id=None, finding_ids=normalized_findings)
+            record.status = 'AWAITING_APPROVAL'
+            self._jobs[job_id] = record
+        try:
+            return self._execute_new_job(
+                record, frozen, plan_dict, recipe, normalized_findings,
+                principal=principal, now=now, mode=mode,
+                gate_request=gate_request)
+        except Exception:
+            with self._condition:
+                if self._jobs.get(job_id) is record and not record.terminal:
+                    # Unexpected internal failure: fail closed, never leave a
+                    # placeholder that a later Finding could mistake as done.
+                    finish_now = self._read_clock(now)
+                    if not self._ledger_has_active_attempt(record.ledger):
+                        self._cancel_idle_ledger(record.ledger, finish_now)
+                        if record.lease_id is not None:
+                            self._cancel_lease(record.lease_id)
+                    del self._jobs[job_id]
+                    record.status = 'BLOCKED'
+                    record.code = 'INTERNAL_ERROR'
+                    record.terminal = True
+                    self._condition.notify_all()
+            return self._denial('BLOCKED', 'INTERNAL_ERROR', plan_id=plan_id,
+                                run_id=frozen.run_id,
+                                project_id=frozen.project_id,
+                                recipe_id=frozen.recipe_id,
+                                finding_ids=normalized_findings)
+
+    execute = submit
+
+    def _no_test_available(self, code, message, *, plan_id, run_id,
+                           project_id, recipe_id, finding_ids):
+        return self._denial(
+            'NO_TEST_AVAILABLE', code, plan_id=plan_id, run_id=run_id,
+            project_id=project_id, recipe_id=recipe_id,
+            finding_ids=finding_ids,
+            gaps=({
+                'code': code,
+                'message': message,
+                'next_action': (
+                    'provide an approved controller recipe and a trusted test '
+                    'catalog authorizing the exact test ids and paths'),
+            },))
+
+    def _discard_placeholder(self, record):
+        with self._condition:
+            if self._jobs.get(record.job_id) is record and not record.terminal:
+                del self._jobs[record.job_id]
+                self._condition.notify_all()
+
+    def _execute_new_job(self, record, frozen, plan_dict, recipe,
+                         finding_ids, *, principal, now, mode, gate_request):
+        plan_id = frozen.plan_id
+        run_id = frozen.run_id
+        project_id = frozen.project_id
+        recipe_id = frozen.recipe_id
+        # 1. Independent approval authority + legacy gate, single-use grant.
+        lease, status, code = self._authorize(
+            plan_dict, _ACTION_BUILD, principal, now, mode, gate_request)
+        if lease is None:
+            self._discard_placeholder(record)
+            return self._denial(status, code, plan_id=plan_id, run_id=run_id,
+                                project_id=project_id, recipe_id=recipe_id,
+                                finding_ids=finding_ids,
+                                build_key=record.build_key,
+                                test_key=record.test_key)
+        lease_id = lease['lease_id']
+        record.lease_id = lease_id
+        actions = lease.get('actions')
+        if (not isinstance(actions, (list, tuple))
+                or _ACTION_BUILD not in actions or _ACTION_TEST not in actions):
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            return self._denial(
+                'NEED_AUTHORIZATION', 'ACTION_NOT_AUTHORIZED', plan_id=plan_id,
+                run_id=run_id, project_id=project_id, recipe_id=recipe_id,
+                finding_ids=finding_ids, build_key=record.build_key,
+                test_key=record.test_key)
+        # 2. Verified source snapshot + approved test regular files.
+        snapshot_code, snapshot_path = self._verify_snapshot_and_tests(
+            frozen, recipe)
+        if snapshot_code is not None:
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            return self._denial('BLOCKED', snapshot_code, plan_id=plan_id,
+                                run_id=run_id, project_id=project_id,
+                                recipe_id=recipe_id, finding_ids=finding_ids,
+                                build_key=record.build_key,
+                                test_key=record.test_key)
+        # 3. Probe/limits/ledger before any prepare or run side effect.
+        probe, status, code = self._probe(self._build_executor, frozen)
+        if probe is None:
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            return self._denial(status, code, plan_id=plan_id, run_id=run_id,
+                                project_id=project_id, recipe_id=recipe_id,
+                                finding_ids=finding_ids,
+                                build_key=record.build_key,
+                                test_key=record.test_key)
+        limits, status, code, gaps = self._resolve_limits(
+            frozen, probe['observed'])
+        if limits is None:
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            denied = self._denial(status, code, plan_id=plan_id, run_id=run_id,
+                                  project_id=project_id, recipe_id=recipe_id,
+                                  finding_ids=finding_ids,
+                                  build_key=record.build_key,
+                                  test_key=record.test_key, gaps=gaps)
+            return denied
+        try:
+            ledger = _budget.BudgetLedger.open_lease(
+                self._run_dir, workspace_root=self._workspace_root,
+                plan=plan_dict, lease=lease, limits=limits, now=now)
+        except _budget.ExecutionBudgetError as exc:
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            return self._denial('BLOCKED', _safe_code(exc.code, 'BUDGET_BLOCKED'),
+                                plan_id=plan_id, run_id=run_id,
+                                project_id=project_id, recipe_id=recipe_id,
+                                finding_ids=finding_ids,
+                                build_key=record.build_key,
+                                test_key=record.test_key)
+        except Exception:
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            return self._denial('BLOCKED', 'BUDGET_UNAVAILABLE', plan_id=plan_id,
+                                run_id=run_id, project_id=project_id,
+                                recipe_id=recipe_id, finding_ids=finding_ids,
+                                build_key=record.build_key,
+                                test_key=record.test_key)
+        record.ledger = ledger
+        with self._condition:
+            record.status = 'PREPARING'
+        # 4. Build phase.
+        phase = self._run_phase(
+            record, 'build', self._build_executor, frozen, plan_dict,
+            snapshot_path, limits, ledger, lease, lease_id, principal, now,
+            mode, gate_request)
+        if phase['kind'] != 'success':
+            status, code = self._map_build_failure(phase)
+            self._finalize_record(record, status, code, False, ledger)
+            return self._snapshot(record)
+        # Cancellation requested between phases closes without a test.
+        with self._condition:
+            canceled_between = record.cancel_requested
+        if canceled_between:
+            finish_now = self._read_clock(now)
+            self._close_final_ledger_and_lease(
+                ledger, lease_id, finish_now, _budget.LEDGER_CANCELED)
+            self._finalize_record(record, 'CANCELLED', 'CANCELED', False,
+                                  ledger)
+            return self._snapshot(record)
+        # 5. Test phase; authorization is independently rechecked for the
+        # 'test' action on the same active lease by _run_phase.
+        phase = self._run_phase(
+            record, 'test', self._test_executor, frozen, plan_dict,
+            snapshot_path, limits, ledger, lease, lease_id, principal, now,
+            mode, gate_request)
+        if phase['kind'] == 'success':
+            finish_now = self._read_clock(now)
+            self._close_final_ledger_and_lease(
+                ledger, lease_id, finish_now, _budget.LEDGER_FINISHED)
+            self._finalize_record(record, 'COMPLETED', None, True, ledger)
+            return self._snapshot(record)
+        status, code = self._map_test_failure(phase)
+        self._finalize_record(record, status, code, False, ledger)
+        return self._snapshot(record)
+
+    # ------------------------------------------------------------------
+    # Cancellation
+    # ------------------------------------------------------------------
+    def cancel(self, job_id, *, now=None):
+        """Cancel one owned project job; idempotent for terminal jobs.
+
+        Only the executor's owned prepared job id is delegated for cleanup;
+        unknown ids issue no executor or authority side effects.  A cancel
+        during an active attempt lets the running phase observe the request
+        and finalize the ledger/lease once; a cancel between phases closes
+        the active ledger/lease without starting the next phase.
+        """
+        if not isinstance(job_id, str) or not job_id:
+            return self._denial('REJECTED', 'INVALID_REQUEST')
+        with self._condition:
+            record = self._jobs.get(job_id)
+            if record is None:
+                return self._denial('NOT_FOUND', 'UNKNOWN_JOB')
+            if record.terminal:
+                return self._snapshot(record)
+            record.cancel_requested = True
+            executor = record.current_executor
+            prepared_id = record.current_prepared_id
+            phase = record.current_phase
+        if executor is not None and prepared_id is not None:
+            try:
+                canceled = executor.cancel(prepared_id)
+            except Exception:
+                canceled = None
+            with self._condition:
+                record.gaps = [] if isinstance(canceled, Mapping) else list(record.gaps)
+        return self._snapshot(record)
+
+
+__all__ = [
+    'ExecutionJobs', 'FindingAssociation', 'Job', 'JobsError',
+    'JOB_CONTROLLER_NAME', 'JOBS_SCHEMA_VERSION',
+]

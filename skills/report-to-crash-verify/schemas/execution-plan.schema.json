@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:report-to-crash-verify:execution-plan:v1",
+  "title": "Immutable engineering test plan",
+  "description": "Data-only plan describing an authorized, bounded, isolated engineering test proposal. It contains no commands, argv, scripts, credentials, or approval grants.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_id",
+    "run_id",
+    "source_sha256",
+    "image_digest",
+    "platform",
+    "recipe_id",
+    "test_ids",
+    "profiles",
+    "limits",
+    "policy_version"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "project_id": {"$ref": "#/$defs/projectId"},
+    "run_id": {"$ref": "#/$defs/runId"},
+    "source_sha256": {"$ref": "#/$defs/digest"},
+    "image_digest": {"$ref": "#/$defs/digest"},
+    "platform": {"$ref": "#/$defs/platform"},
+    "recipe_id": {"$ref": "#/$defs/identifier"},
+    "test_ids": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/identifier"}
+    },
+    "profiles": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "enum": ["quick", "standard", "deep"]}
+    },
+    "limits": {"$ref": "#/$defs/limits"},
+    "policy_version": {"$ref": "#/$defs/identifier"}
+  },
+  "$defs": {
+    "projectId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "runId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}$"
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "architecture"],
+      "properties": {
+        "os": {"enum": ["linux"]},
+        "architecture": {"enum": ["amd64", "arm64"]}
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu_count",
+        "memory_bytes",
+        "max_duration_seconds",
+        "build_retries",
+        "test_retries"
+      ],
+      "properties": {
+        "cpu_count": {"type": "integer", "minimum": 1},
+        "memory_bytes": {"type": "integer", "minimum": 1},
+        "max_duration_seconds": {"type": "integer", "minimum": 1},
+        "build_retries": {"type": "integer", "minimum": 0},
+        "test_retries": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}

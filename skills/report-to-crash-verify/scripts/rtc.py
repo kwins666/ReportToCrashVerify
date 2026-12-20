@@ -50,6 +50,14 @@ projection live in ``cli_reports``.  ``validate`` maps an integrity failure to
 ``success: false`` with exit 3 while keeping the structured checks/errors in
 ``data``.  Optional real-baseline collection/binding lives in
 ``cli_fingerprints``; the CLI never fabricates a source/build fingerprint.
+
+v0.3 Task 1 registers ``plan``.  ``execution_plan`` validates the closed,
+data-only plan contract against a trusted versioned execution config and test
+catalog in the run workspace, derives a canonical content ID and atomically
+persists ``<run>/execution/plans/<id>.json``.  It records a proposal only:
+no process/Docker execution, approval or dynamic evidence is produced.  A
+missing config/catalog is a failed envelope with ``MISSING_MATERIAL`` (exit
+3) and structured ``data.gaps``; nothing is written in that case.
 """
 
 from __future__ import annotations
@@ -303,6 +311,23 @@ def _fingerprint_handler(args):
     return response(data, run_id=data.get('run_id'))
 
 
+def _plan_handler(args):
+    from execution_plan import plan_run
+
+    data = plan_run(
+        project=args.project, output=args.output, run_id=args.run,
+        profile=args.profile)
+    if data.get('status') != 'PLANNED':
+        # Missing trusted execution inputs are a structured gap, not a plan.
+        # Return a failed envelope with the same stable exit code as other
+        # missing material while keeping the gap details in ``data``.
+        errors = [error_item(
+            'MISSING_MATERIAL',
+            'engineering test plan is blocked by missing inputs')]
+        return response(data, run_id=data.get('run_id'), errors=errors)
+    return response(data, run_id=data.get('run_id'))
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -484,6 +509,24 @@ def build_parser() -> RtcArgumentParser:
         choices=('show', 'bind', 'refresh'),
         help='show (default), bind or refresh the run baseline')
     fingerprint_parser.set_defaults(handler=_fingerprint_handler)
+
+    plan_parser = commands.add_parser(
+        'plan',
+        help='validate and persist an immutable data-only engineering test plan',
+        description=(
+            'Build a closed, versioned plan from the trusted test catalog and '
+            'execution configuration in the run workspace, then atomically '
+            'persist it below <run>/execution/plans/<plan-id>.json. Requires '
+            'an explicit existing --run and matching --project (or cwd) '
+            'identity. This command only records a proposal: it starts no '
+            'program or container and grants no approval. Missing config or '
+            'catalog returns structured gaps without writing a plan.'))
+    add_common_arguments(plan_parser)
+    plan_parser.add_argument(
+        '--profile', metavar='PROFILE', required=True,
+        choices=('quick', 'standard', 'deep'),
+        help='approved resource/test tier: quick, standard or deep')
+    plan_parser.set_defaults(handler=_plan_handler)
     return parser
 
 

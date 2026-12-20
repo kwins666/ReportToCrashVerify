@@ -1,10 +1,11 @@
 # Execution approval trust boundary (v0.3 Task 2)
 
-Status: **offline checkpoint implemented and tested with synthetic records and
-an in-process fake controller; no real controller, approval service, user
-confirmation channel, revocation service or Docker execution is deployed.**
-This document describes the intended boundary and the deployment prerequisites;
-it is not a claim that those prerequisites already exist.
+Status: **offline checkpoint implemented and tested with synthetic records,
+an in-process fake controller, an injected fake Docker runner and a local
+fake Unix-socket peer; no real controller server, approval service, user
+confirmation channel, revocation service or Docker execution is deployed or
+verified.** This document describes the intended boundary and the deployment
+prerequisites; it is not a claim that those prerequisites already exist.
 
 ## Enforced decision boundary
 
@@ -174,8 +175,9 @@ offline environment cannot create or verify.
 
 ### Controller endpoint and calling identity
 
-A real service (planned in Task 5, **not present here**) must bind a local
-Unix-domain socket or authenticated loopback/mTLS endpoint reachable only by
+A real service (Task 5 supplies only an in-process library and a local Unix
+client helper; **no server process or listening endpoint is present here**)
+must bind a local Unix-domain socket or authenticated loopback/mTLS endpoint reachable only by
 the orchestrator account, outside the project workspace. It must derive the
 caller `principal` from authenticated peer credentials/session identity and
 never from Agent-supplied JSON, environment variables or booleans. In this
@@ -220,10 +222,14 @@ revocation is tested by direct trusted calls to the authority.
 
 ## Known limitations
 
-- No real controller endpoint/process, separate controller OS account, user
-  confirmation UI, operator revocation channel, audit log, key rotation/HSM
-  custody or Docker integration exists yet; only the library boundary and
-  offline tests do.
+- No deployed controller endpoint/process, separate controller OS account,
+  user confirmation UI, operator revocation channel, audit log, key
+  rotation/HSM custody or validated Docker integration exists yet. Task 5
+  adds only the in-process service library, the Docker adapter shape driven by
+  an injected runner, an explicitly synthetic simulation backend and a local
+  Unix-socket client helper. Real Docker and a real rootless daemon are
+  **NOT_RUN**; fake-runner contract tests do not establish kernel/container
+  isolation. See "Task 5 offline checkpoint" below.
 - `InMemoryApprovalBackend` is non-persistent, single-process and for
   tests/simulation only. `FileApprovalBackend` is single-host POSIX
   (`fcntl.flock`), not a network/distributed lock and not validated on
@@ -251,3 +257,120 @@ revocation is tested by direct trusted calls to the authority.
   gate is explicitly out of scope. Only an explicitly issued L1/L2 grant plus
   legacy `ALLOW` may start an execution job; all other decisions are
   non-executable.
+
+
+## Task 5 offline checkpoint: executor, Docker adapter and service library
+
+Status: **offline library and contract tests only; real Docker NOT_RUN and no
+controller daemon, endpoint server or `rtc execute/cancel` wiring exists.**
+The offline `rtc` CLI does not import `tools.controller.*` or
+`controller_client`. No approval, image, grant, budget or execution state is
+created merely by importing or constructing these modules.
+
+Implemented components:
+
+- `tools/controller/executor.py`: abstract `Executor` with exactly
+  `probe / prepare / run / cancel / reconcile`; frozen `ExecutionPlan`
+  revalidated from Task-1 data; opaque immutable `PreparedJob`; finite
+  `ExecutorError` codes and `SyntheticExecutor`. The synthetic backend is
+  marked on every result with `synthetic: true`, `simulated: true`,
+  `enforcement: "NONE_SYNTHETIC"`, `executed_real: false`; it performs no
+  isolation or execution and is never evidence of a real test run.
+- `tools/controller/docker_backend.py`: `DockerExecutor` (alias
+  `DockerBackend`), `CommandRunner` shape `run(argv, timeout=...)`,
+  `CommandResult`, `RunnerTimeout`, and `SubprocessRunner` using
+  `subprocess.run(argv, shell=False)` with an explicit quiet environment by
+  default. `probe` requires a reachable Linux daemon of at least version
+  24.0, cgroup v2, runc, builtin/default seccomp, positive observed
+  `NCPU`/`MemTotal`, and a rootless or effective user-namespace marker; any
+  missing/contradictory datum returns `BLOCKED` with a fixed code. `prepare`
+  re-verifies the read-only snapshot artifact against the plan's
+  `source_sha256`, inspects only the exact approved local image digest and
+  platform (never pulls/builds/loads), and builds an argv tuple from the
+  immutable plan, verified snapshot path, fixed controller-owned command and
+  resolved finite limits. `run` creates a labelled container, re-checks the
+  daemon's actual inspect configuration **before start** (read-only root,
+  non-root 65532:65532 user, drop ALL/no added caps, no-new-privileges,
+  seccomp not unconfined, network none, private pid/uts/userns/cgroup/IPC,
+  no privileged/devices/device requests, runtime runc, read-only snapshot
+  bind mount only, no Docker socket or extra host bind, bounded `/tmp` and
+  `/work` tmpfs, pids/memory/swap/CPU limits), blocks and removes the
+  unstarted owned container on any missing capability, then starts, waits
+  under a finite timeout, maps exit/timeout/cancel/wait failures to fixed
+  codes, kills/removes on timeout or cancellation and removes only the
+  verified owned id. Cleanup re-inspects labels before every removal. Any
+  ownership mismatch never issues `rm`; cleanup failure records
+  `CLEANUP_PENDING` with only the owned id retained for `reconcile`.
+  Duplicate cancellation is idempotent and unknown/invalid job ids issue no
+  Docker commands. No `pull`, `run`, `build`, `ps`, `system prune`,
+  `volume prune`, `network prune` or global cleanup command exists. Results
+  never include raw runner exceptions, stderr or paths. A fake runner marks
+  results `simulated: true`, `executed_real: false`.
+- `tools/controller/service.py`: `ControllerService` is the library the
+  future trusted controller process would call. Its request payload is closed
+  to `{"plan_id", "intent"}`; principal, trusted time, mode, legacy gate
+  request and retry lease id are separate trusted-caller arguments. It
+  resolves the persisted Task-1 plan and recomputes its digest, calls
+  `ApprovalAuthority.authorize` (single-use grant -> lease or same-lease
+  retry) and enforces the existing `policy.execution_gate` layer, verifies
+  the read-only snapshot artifact and that every plan test id maps through a
+  trusted approved-test catalog to a regular file in that snapshot, probes
+  the executor, resolves finite Task-3 limits (clamping to daemon-observed
+  CPU/memory for Docker and requiring every process/temp-disk/log/artifact/
+  step cap), opens the cumulative `BudgetLedger`, prepares, reserves an
+  attempt, runs under the minimum remaining/step/lease timeout, finishes the
+  attempt with the mapped outcome, and closes or keeps active the ledger and
+  lease. Only recoverable infrastructure failures (`CREATE_FAILED`,
+  `START_FAILED`, `WAIT_FAILED`) with clean cleanup leave the same lease and
+  ledger active for retry; timeouts, cancellations, non-zero test exits,
+  policy/isolation blocks and cleanup-pending outcomes are terminal.
+  Pre-run failures cancel the lease (and idle ledger if opened); a consumed
+  grant is not silently reconnectable. Host/custom executor backends are
+  rejected with `UNTRUSTED_EXECUTOR`; only the exact Docker adapter or the
+  explicit synthetic simulation is accepted. Errors are mapped to fixed
+  codes; raw authority/runner/parser diagnostics are never echoed. `ok`
+  describes the represented lifecycle only and is not proof of real
+  execution: `executed`/`executed_real` stay false for synthetic and
+  fake-runner contract runs.
+- `skills/report-to-crash-verify/scripts/controller_client.py`:
+  `ControllerClient` and standalone `main` speak bounded newline-delimited
+  strict JSON only over an absolute local POSIX Unix-domain socket outside an
+  explicitly supplied workspace. URL schemes/relative/traversal/symlink or
+  non-socket endpoints fail closed. With no endpoint, or when the socket is
+  absent/unreachable/times out, every operation returns a structured
+  `status: "UNAVAILABLE"`, `executed: false`, `code:
+  "CONTROLLER_UNAVAILABLE"` (or fixed endpoint/protocol code) with no fallback
+  execution. Requests carry only operation and plan id/intent; malformed,
+  duplicate-key, unknown-field, wrong-type or oversized responses are
+  rejected without echo. Not wired into `rtc`; no CLI execute/cancel exists.
+
+Task 5 limitations and deployment work explicitly NOT done:
+
+- **Real Docker is NOT_RUN.** Only argv shapes and simulated `docker` JSON
+  responses through an in-process fake runner are tested. Rootless daemon
+  flags, actual kernel namespace/cgroup/seccomp/mount enforcement, Docker CLI
+  version compatibility (`--pull=never`, tmpfs options, inspect fields),
+  container exit behavior and real cleanup are unverified. The adapter
+  intentionally fails closed if daemon data differs from its assumptions.
+- The Docker container command is a controller-owned fixed argv placeholder
+  (`/bin/true` default); there is no recipe/build/test directory execution
+  yet (Tasks 6+). Logs and artifacts are not collected; `--log-driver=none`
+  avoids unbounded host logs in this lifecycle-only adapter.
+- Ownership records, executed job tombstones and cleanup-pending resources are
+  in memory only. A fresh process cannot reconcile an old job and returns
+  `UNKNOWN_JOB` without touching Docker; durable ownership/restart
+  reconciliation is Task 8.
+- No controller Unix-socket server, authenticated peer-principal derivation,
+  request rate/size limiter at a server, multi-run scheduling, operator UI,
+  OS account separation, or Docker daemon access isolation is deployed. The
+  client validates the socket path before connecting but does not itself
+  authenticate the server or eliminate same-user filesystem races.
+- `SubprocessRunner` is untested against a real Docker binary; production
+  must provide its explicit controller-local environment/approved rootless
+  Unix endpoint. The default quiet environment does not inherit real HOME or
+  Agent credentials.
+- The service trusts its injected `ApprovalAuthority`, clock and executor
+  composition; tests use the real in-memory/file authority with fake clock
+  and fake runner or explicit synthetic backend. Passing Task 5 offline tests
+  proves only the fail-closed control flow and command contract, not real
+  isolation, vulnerability status or production readiness.

@@ -34,6 +34,55 @@
       "uniqueItems": true,
       "items": {"$ref": "#/$defs/nonemptyString"}
     },
+    "crashStackSpan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["part", "start_line", "end_line"],
+      "properties": {
+        "part": {"enum": ["error", "head", "tail", "summary"]},
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer"}
+      }
+    },
+    "crashStack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sanitizer",
+        "error_text",
+        "summary_text",
+        "head_frames",
+        "tail_frames",
+        "total_frames",
+        "omitted_frames",
+        "source_log_ref",
+        "source_spans"
+      ],
+      "properties": {
+        "sanitizer": {"$ref": "#/$defs/nonemptyString"},
+        "error_text": {"$ref": "#/$defs/nonemptyString"},
+        "summary_text": {"$ref": "#/$defs/nonemptyString"},
+        "head_frames": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        },
+        "tail_frames": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {"$ref": "#/$defs/nonemptyString"}
+        },
+        "total_frames": {"type": "integer", "minimum": 1},
+        "omitted_frames": {"type": "integer", "minimum": 0},
+        "source_log_ref": {"$ref": "#/$defs/nonemptyString"},
+        "source_spans": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"$ref": "#/$defs/crashStackSpan"}
+        }
+      }
+    },
     "provenance": {
       "type": "object",
       "additionalProperties": true,
@@ -441,6 +490,7 @@
               "minLength": 1
             },
             "log_refs": {"$ref": "#/$defs/refs"},
+            "crash_stack": {"$ref": "#/$defs/crashStack"},
             "limitations": {
               "type": "array",
               "items": {"$ref": "#/$defs/nonemptyString"}
@@ -449,7 +499,12 @@
             "configuration": {"type": "object"},
             "observations": {
               "type": "array",
-              "items": {"$ref": "#/$defs/observation"}
+              "items": {
+                "allOf": [
+                  {"$ref": "#/$defs/observation"},
+                  {"not": {"required": ["crash_stack"]}}
+                ]
+              }
             },
             "extensions": {"type": "object"}
           }

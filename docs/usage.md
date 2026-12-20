@@ -333,18 +333,33 @@ bind a baseline.
   static/dynamic/judge evidence versions, verdict bytes, imports and findings
   are untouched. Manifest records `include_description`; validation recomputes
   the same projection. Always renders complete rows; never filter a subset
-  back into the renderer.
+  back into the renderer. Template, CSS, or projection changes can make
+  existing report artifacts stale; `rtc report` regenerates the complete set
+  (including localized outputs) and is the intended upgrade path.
 - **Redaction/allowlist:** `PUBLIC_ROW_FIELDS` in `cli_reports.py` is the
   complete projection. Raw report text, `original_text`, logs, evidence prose
   (supporting/counter/unknown/review gaps), imported snapshots and unknown
-  fields never appear. Evidence is referenced by archive refs/record ids only.
-  Default omits `description`; `--include-description` is an explicit caller
-  attestation that the finding description is already safe to publish—it does
-  not sanitize. Titles, source paths, locations, and reference strings remain
-  caller redaction responsibility. The renderer `[redacted raw log]` key-name
-  guard is a narrow structural guard, not a sanitizer; do not put raw logs in
-  rows. Offline HTML/JavaScript is statically tested; a manual browser
-  acceptance run is NOT_RUN (no browser launched by tests).
+  fields never appear, with one narrow exception: the optional structured
+  `crash_stack` excerpt projected only for a current trusted final `CONFIRMED`
+  row from its bound, resolved primary dynamic archive. The archive validator
+  checks its exact 1-based inclusive source lines against `source_log_ref`
+  (also in `dynamic.log_refs`): allowlisted `sanitizer`, single-line
+  `error_text`/`summary_text`, 1–20 `head_frames` from `#0`, 0–10
+  `tail_frames`, `total_frames`/`omitted_frames` (all frames for totals up to
+  20 in head; 20 head plus remaining tail for 21–30 with no omissions; 20
+  head and last 10 tail with the rest omitted above 30), ordered spans, and at
+  most 16 KiB UTF-8 selected text. Archive reload/validation repeats the
+  check; report code never scans a log and a missing field is valid and not a
+  negative verdict. Evidence is otherwise referenced by archive refs/record
+  ids only. Default omits `description`; `--include-description` is an
+  explicit caller attestation that the finding description is already safe to
+  publish—it does not sanitize. Titles, source paths, locations, reference
+  strings, and reviewer-selected crash-stack lines remain caller/reviewer
+  publication-safety responsibility; validation and escaping are not
+  redaction. The renderer `[redacted raw log]` key-name guard is a narrow
+  structural guard, not a sanitizer; do not put other raw logs in rows.
+  Offline HTML/JavaScript is statically tested; a manual browser acceptance
+  run is NOT_RUN (no browser launched by tests).
 
 ### Synthetic pilot and known limitations
 
@@ -788,8 +803,11 @@ data, raw logs and unsafe free text. Known raw-log-like keys at any depth are
 replaced by `[redacted raw log]` as a narrow structural guard; `output`/`outputs`
 are preserved and must be safe. `log_ref`, `log_refs`, `source_ref`,
 `evidence_refs`, titles, descriptions, reasons and all other free text are
-retained as supplied. Do not include raw logs in a public row; only link to a
-separately controlled reference whose text is safe to publish.
+retained as supplied. Apart from the archive-validated `crash_stack` excerpt
+described in the CLI report contract, do not include raw logs in a public row;
+only link to a separately controlled reference whose text is safe to publish.
+For `crash_stack`, the reviewer chooses exact source lines and attests they are
+publication-safe; escaping is not sanitization.
 
 ### Browser filtering and export contract
 
@@ -1138,16 +1156,40 @@ Report rows are a deliberate allowlist, not the full finding/evidence object:
 `version`, `readiness`, `duplicate_of`, allowlisted `locations` fields,
 `source`, `source_ref`, static/dynamic stages, the reported `title` and (only
 with `--include-description`) an explicitly caller-vetted `description`, and
-the trusted verdict projection.  Raw report text, `original_text`, logs,
-evidence prose (supporting/counter/unknown reasons, review gaps) and imported
-snapshots are never embedded.  Evidence is referenced by archive refs and
-record ids only (`evidence_refs`, `evidence_record_ids`, `review_record_ids`,
-`verdict_ref`, `verdict_sha256`).  `verdict → final_verdict` and
-`basis → confirmation_type` exactly; `basis` is never a fallback for counts.
-A finding with no trusted final verdict gets a truthful incomplete row (the
-`final_verdict`/`confirmation_type` columns are absent), so a partial report
-can show `incomplete > 0` but never a false `CONFIRMED`.  `report --run`
+the trusted verdict projection, plus the optional validated `crash_stack`
+only on a current trusted final `CONFIRMED` row.  Raw report text,
+`original_text`, logs, evidence prose (supporting/counter/unknown reasons,
+review gaps) and imported snapshots are otherwise never embedded.  Evidence is
+referenced by archive refs and record ids only (`evidence_refs`,
+`evidence_record_ids`, `review_record_ids`, `verdict_ref`, `verdict_sha256`).
+`verdict → final_verdict` and `basis → confirmation_type` exactly; `basis` is
+never a fallback for counts.  A finding with no trusted final verdict gets a
+truthful incomplete row (the `final_verdict`/`confirmation_type` columns are
+absent), and non-`CONFIRMED` rows never project `crash_stack`, so a partial
+report can show `incomplete > 0` but never a false `CONFIRMED`.  `report --run`
 always renders the complete row list; there is no row-subset filter.
+
+The narrow `crash_stack` exception is the structured object
+`{sanitizer, error_text, summary_text, head_frames, tail_frames, total_frames,
+omitted_frames, source_log_ref, source_spans}`.  `sanitizer` is an allowlisted
+standard family; `error_text` and `summary_text` are the exact single source
+lines starting with the sanitizer's `ERROR:`/`WARNING:` or `SUMMARY:` form.
+`head_frames` contains `#0` onward (at most 20), `tail_frames` the final
+frames (at most 10), with `total_frames == head + tail + omitted`; up to 20
+frames all appear in head, 21–30 use 20 head plus the remaining tail with
+`omitted_frames: 0`, and over 30 use 20 head plus the last 10 tail with the
+rest omitted.  `source_spans` gives ordered, non-overlapping 1-based inclusive
+ranges for `error`, `head`, optional `tail` (only when tail frames exist), and
+`summary`; `source_log_ref` must belong to `dynamic.log_refs` and name the
+actual nonempty artifact.  `rtc evidence` and archive reload check every
+string against those source lines, the consecutive frame numbers including
+the omitted gap, and the counts; selected text is capped at 16 KiB UTF-8.
+The field is optional on old records and when no accepted sanitizer excerpt
+exists; its absence is never a negative verdict.  Renderers never scan logs:
+JSON carries the structured object and Markdown/HTML format the validated
+value (with localized omission markers).  The reviewer must attest the chosen
+lines are safe to publish; provenance validation and escaping are not
+redaction, and all other raw logs/prose remain excluded.
 
 Report generation is validate-first: any non-report integrity error refuses
 the export.  It writes `reports/summary.json`, `.md`, `.html` and then
@@ -1164,10 +1206,14 @@ same projection.  `report.changed` is false for an identical repeat.
 
 **Redaction remains the caller's responsibility.**  The renderer's raw-log key
 placeholder is a narrow structural guard, not a sanitizer.  Default rows omit
-free-text descriptions and evidence prose; `title`, source paths, locations
-and references still come from report/review input and must be safe to
-publish before invoking the CLI.  `--include-description` is an explicit
-caller attestation that the description is safe; it does not sanitize it.
+free-text descriptions and evidence prose; `title`, source paths, locations,
+references, and the selected `crash_stack` lines still come from report/review
+input and must be safe to publish before invoking the CLI.  For `crash_stack`
+the reviewer attests the exact lines are publication-safe; source-line/count
+validation and escaping are not redaction.  `--include-description` is an
+explicit caller attestation that the description is safe; it does not sanitize
+it.  Template/CSS changes may make old report artifacts stale; `rtc report`
+regenerates the complete report set and is the intended upgrade path.
 
 #### Optional real-baseline fingerprints
 

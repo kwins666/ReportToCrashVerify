@@ -125,10 +125,31 @@ Public rows are an allowlist, not the full finding/evidence object: `id`,
 `duplicate_of`, allowlisted location fields, `source`, `source_ref`, stage
 statuses, static/dynamic verdicts, trusted verdict projection, evidence refs/
 record ids, review record ids, `verdict_ref`, `verdict_sha256`, and (only with
-`--include-description`) an explicitly caller-vetted `description`. Raw report
-text, `original_text`, logs, evidence prose, unknown fields, and imported
-snapshots are never embedded. Evidence is referenced by archive refs and
-record ids only. Missing/null/empty fields display as `missing`.
+`--include-description`) an explicitly caller-vetted `description`. The sole
+raw-log exception is the optional structured `crash_stack` field, projected
+only on a row with a current trusted final `CONFIRMED` verdict. It is copied
+from that verdict's bound, resolved primary dynamic evidence archive (current
+and valid); history, control observations, incomplete rows, and non-`CONFIRMED`
+verdicts never project it. The field contains `sanitizer` (an allowlisted
+standard sanitizer family), exact single-line `error_text` and `summary_text`,
+`head_frames`, `tail_frames`, `total_frames`, `omitted_frames`,
+`source_log_ref` (also listed in `dynamic.log_refs`), and ordered
+`source_spans` for `error`, `head`, optional `tail`, and `summary`. Up to 20
+total frames show all frames in `head_frames`; 21–30 show 20 head frames and
+the remaining frames in `tail_frames` with `omitted_frames: 0`; more than 30
+show 20 head frames and the last 10 tail frames, with the remainder in
+`omitted_frames` (249 frames therefore becomes 20 head, 10 tail, 219 omitted).
+Selected text is capped at 16 KiB UTF-8. `rtc evidence` verifies every selected
+string against its exact 1-based inclusive source lines, the source artifact,
+consecutive frame numbers, and the frame counts; archive reload/validation
+repeats that check and rejects a present-but-invalid excerpt. A missing field
+is legal for old records or runs without an accepted sanitizer excerpt and is
+never a negative verdict. Report code never scans or parses a log to find or
+derive the field; it only formats the validated structured value already in
+the public row. All other raw report text, `original_text`, logs, evidence
+prose, unknown fields, and imported snapshots are never embedded. Evidence is
+otherwise referenced by archive refs and record ids only. Missing/null/empty
+fields display as `missing`.
 
 Markdown escapes HTML/Markdown/block markers/autolinks and neutralizes newlines
 so untrusted text stays inline/data. HTML is one offline template-rendered
@@ -149,13 +170,23 @@ locations, and reference strings still come from report/review input and must
 be safe to publish before invoking the CLI**. `--include-description` is an
 explicit caller attestation that description text is already redacted; it does
 not sanitize, scan, or strip secrets. Do not put raw logs or credentials in
-any input field projected to rows. The raw-log-key guard replaces known
-raw-log-like mapping keys at any depth with `[redacted raw log]` only by
-key-name detection; `output`/`outputs`, `log_ref`/`log_refs`, `source_ref`,
-`evidence_refs`, `trace_ref`, and all free text are retained as supplied.
-Internal evidence archives may retain needed traceability under workspace
-access controls; never copy unredacted raw logs into public rows/exports. The
-browser export is not a redaction step.
+any input field projected to rows, except that the reviewer proposing a
+`crash_stack` excerpt must choose exact source lines and attest that this
+reviewed excerpt is publication-safe (no credentials, personal data, or
+unwanted host paths). Validation proves source-line/count provenance, not
+redaction, and HTML/Markdown escaping at render time is not sanitization. The
+raw-log-key guard replaces known raw-log-like mapping keys at any depth with
+`[redacted raw log]` only by key-name detection; `output`/`outputs`,
+`log_ref`/`log_refs`, `source_ref`, `evidence_refs`, `trace_ref`, and all free
+text are retained as supplied. Internal evidence archives may retain needed
+traceability under workspace access controls; never copy other unredacted raw
+logs into public rows/exports. The browser export is not a redaction step.
+
+Template, CSS, or report-contract changes can make existing generated report
+artifacts stale. `rtc report` is the intended upgrade path: it validates the
+run and regenerates the complete JSON, Markdown, HTML, and any localized report
+set from current trusted state; do not hand-edit report artifacts or bypass
+freshness validation.
 
 ## Final consistency and acceptance honesty
 

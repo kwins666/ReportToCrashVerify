@@ -48,15 +48,19 @@ environ=None) -> dict``
     ``basis`` becomes ``confirmation_type`` (no fallback from ``basis``).
     Findings without a trusted final verdict are truthful incomplete rows
     (missing ``final_verdict``/``confirmation_type``), never CONFIRMED.
-    Evidence is referenced by archive ref/record id, never embedded.  Raw
-    report text, original snapshots, logs and review prose are not projected;
-    titles (required by the renderer) and paths are the caller's redaction
-    responsibility.  ``--include-description`` opts a caller-attested safe
-    description into the public rows.  Failed writes roll back previous
-    report bytes and state.  Re-rendering never changes evidence/judge
-    versions or imported findings.  ``report_run`` validates first, so it
-    refuses a bound run whose current baseline no longer matches the stored
-    one (``STATE_BASELINE_STALE`` is a non-report integrity error).
+    Evidence is referenced by archive ref/record id, never embedded.  The
+    sole raw-log exception is the optional structured ``crash_stack`` field,
+    copied only from the current trusted ``CONFIRMED`` verdict's bound,
+    resolved primary dynamic archive and only when that archive is valid.
+    Raw report text, original snapshots, all other logs, and review prose are
+    not projected; titles (required by the renderer) and paths are the
+    caller's redaction responsibility.  ``--include-description`` opts a
+    caller-attested safe description into the public rows.  Failed writes roll
+    back previous report bytes and state.  Re-rendering never changes
+    evidence/judge versions or imported findings.  ``report_run`` validates
+    first, so it refuses a bound run whose current baseline no longer matches
+    the stored one (``STATE_BASELINE_STALE`` is a non-report integrity
+    error).
 
 Unbound trust model
 -------------------
@@ -69,9 +73,11 @@ verification and for reuse decisions across source changes.  See
 ``docs/usage.md`` and ``docs/design-v0.2.md``.
 
 Callers remain responsible for redaction: the renderer's raw-log key guard is
-not a sanitizer.  This module deliberately projects only the public fields
-listed in :data:`PUBLIC_ROW_FIELDS`; unknown finding/evidence fields are
-dropped.
+not a sanitizer.  A reviewer proposing ``crash_stack`` attests the selected
+source lines are publication-safe; source-line/count validation and renderer
+escaping are not redaction.  This module deliberately projects only the
+public fields listed in :data:`PUBLIC_ROW_FIELDS`; unknown finding/evidence
+fields are dropped.
 """
 
 from __future__ import annotations

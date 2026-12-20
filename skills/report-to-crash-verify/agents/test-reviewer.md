@@ -146,6 +146,39 @@ exit code. Never claim execution without those durable logs and records:
 missing or empty logs mean the execution claim is unsupported and must not be
 archived as a completed dynamic record.
 
+For a completed, reproduced (`dynamic_verdict: "REPRODUCED"`), related
+(`related: true`) primary sanitizer observation, you may propose an optional
+`dynamic.crash_stack` excerpt so a finally `CONFIRMED` report can display a
+bounded stack without publishing the full log. Do not include it on controls
+or any nested `dynamic.observations` entry; the CLI rejects a nested field,
+and a record without the field is still valid.
+
+If you include it, use literal source lines from the sanitizer log:
+
+- `sanitizer`: exact allowlisted family name (`AddressSanitizer`,
+  `DataFlowSanitizer`, `HWAddressSanitizer`, `LeakSanitizer`,
+  `MemorySanitizer`, `ThreadSanitizer`, or `UndefinedBehaviorSanitizer`).
+- `error_text` and `summary_text`: the exact single diagnostic `ERROR:` (or
+  `WARNING:`) and matching `SUMMARY: <family>:` lines, not paraphrases.
+- `head_frames`: first frames `#0` onward, 1–20; `tail_frames`: last frames,
+  0–10; `total_frames`, `omitted_frames`, and ordered 1-based inclusive
+  `source_spans` (`error`, `head`, optional `tail`, `summary`). Use all frames
+  in `head_frames` for totals up to 20; 20 head plus remaining tail for 21–30
+  with `omitted_frames: 0`; 20 head plus last 10 tail for more than 30, with
+  the remainder in `omitted_frames` (249 frames: 20 head, 10 tail, 219
+  omitted). The selected UTF-8 text must fit 16 KiB.
+- `source_log_ref`: a log path already listed in `dynamic.log_refs`, naming
+  the actual non-empty artifact whose exact lines you cited.
+
+The CLI verifies those lines, spans, consecutive frame numbers, and counts
+against the real source artifact and rejects any mismatch; never reword or
+truncate a frame. Copy only this diagnostic excerpt, not callback counters,
+connection setup, raw URLs, unrelated output, or other log text. You must
+attest the chosen lines are publication-safe (no credentials, personal data,
+or unwanted host paths); validation and HTML/Markdown escaping are not
+redaction. The reporter never scans logs and renders only the archive-validated
+field.
+
 Hand the proposed record, artifacts, and limitations to the Orchestrator,
 which archives it through `rtc evidence`; `data.id`, `record_ref`,
 `manifest_ref`, and returned artifact digests are the traceable archive

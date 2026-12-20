@@ -338,14 +338,22 @@ Command details:
   render-only repeat. See [docs/usage.md](docs/usage.md) for the detailed
   layout, error codes and lifecycle.
 - **Report redaction:** default rows use an allowlist and omit descriptions,
-  raw report text, logs, evidence prose and imported snapshots. Title, paths,
-  locations and reference strings still come from input and must be redacted
-  by the caller before invocation. `--include-description` is an explicit
-  opt-in by a caller attesting the description is already safe; it does not
-  sanitize. The renderer's `[redacted raw log]` key guard is only a narrow
-  structural guard. Never pass a filtered subset back to the renderer; report
-  always renders complete rows. A finding without a trusted final verdict is
-  an incomplete row, never a false `CONFIRMED`.
+  raw report text, logs, evidence prose and imported snapshots. The sole
+  exception is the optional structured `crash_stack` excerpt copied only for a
+  current trusted final `CONFIRMED` row from its bound primary dynamic
+  archive: archive-validated exact sanitizer diagnostic lines and bounded
+  first/last frames (20 head, up to 10 tail; all frames through 30 total;
+  counts, spans, and 16 KiB cap). Report code never scans logs; omitting the
+  field is legal and not a negative verdict. Title, paths, locations,
+  reference strings, and reviewer-selected stack lines still come from input
+  and must be publication-safe before invocation; validation and escaping are
+  not redaction. `--include-description` is an explicit opt-in by a caller
+  attesting the description is already safe; it does not sanitize. The
+  renderer's `[redacted raw log]` key guard is only a narrow structural guard.
+  Never pass a filtered subset back to the renderer; report always renders
+  complete rows. A finding without a trusted final verdict is an incomplete
+  row, never a false `CONFIRMED`. Template changes can make old report
+  artifacts stale; `rtc report` regenerates them.
 
 ## Synthetic pilot (automated, not blind/manual acceptance)
 

@@ -218,7 +218,12 @@ idempotent no-op; changing bytes under the same record id is `STATE_CONFLICT`.
   resolved and copied. The CLI recomputes the observation and rejects
   mismatch; it never creates logs or executes tests. If real logs are
   missing or empty, do not claim execution: propose a `limitation` record
-  instead.
+  instead. An optional primary-observation `crash_stack` may record exact
+  sanitizer `ERROR`/`SUMMARY` and bounded consecutive head/tail frames from a
+  log in `dynamic.log_refs` only for a reproduced, related observation; the
+  CLI verifies the cited lines, spans, frame numbers, and counts (and rejects
+  it on controls or incomplete/other verdicts at projection). Omitting it is
+  legal and never a negative verdict.
 - **`limitation`** (`kind: "limitation"`, `limitation: {...}`): `branch`
   `static|dynamic`, `status` `FAILED|SKIPPED|BLOCKED`, nonempty `reason`,
   unique-string `gaps`. Marks that branch unavailable without inventing a
@@ -256,15 +261,25 @@ stages. Only local git metadata/diff is read; no target is run.
 
 `report` writes deterministic JSON, Markdown, and offline HTML from one
 complete allowlisted row list. Default rows omit free-text descriptions and
-all raw report text, logs, evidence prose, and imported snapshots; evidence is
+raw report text, logs, evidence prose, and imported snapshots; evidence is
 referenced by archive refs/record ids and `verdict` projects to
-`final_verdict`, `basis` to `confirmation_type`. `--include-description` is an
-**explicit caller opt-in attesting the description is safe to publish**; it
-does not sanitize. Titles, paths, source refs, and descriptions still require
-caller redaction before invocation. The renderer's `[redacted raw log]`
-key-name guard is not a sanitizer. Never pass a filtered subset back to the
-renderer; `report` always renders the full run. A manual browser acceptance
-run is not recorded here; do not claim browser verification.
+`final_verdict`, `basis` to `confirmation_type`. Sole exception: a current
+trusted final `CONFIRMED` row may project the optional, archive-validated
+structured `crash_stack` excerpt from its bound primary dynamic record (exact
+`ERROR`/`SUMMARY` lines, first up-to-20 and last up-to-10 frames, all frames
+for totals up to 30, counts, and source line spans; at most 16 KiB). It is
+still optional, never derived by report log scanning, and its absence is not
+a negative verdict. All other raw logs/prose remain excluded.
+`--include-description` is an **explicit caller opt-in attesting the
+description is safe to publish**; it does not sanitize. Titles, paths, source
+refs, descriptions, and the reviewer-selected crash-stack lines still require
+caller/reviewer publication-safety review before invocation; validation and
+escaping are not redaction. The renderer's `[redacted raw log]` key-name guard
+is not a sanitizer. Never pass a filtered subset back to the renderer;
+`report` always renders the full run. Template or CSS changes may make old
+report artifacts stale; `rtc report` regenerates them and is the intended
+upgrade path. A manual browser acceptance run is not recorded here; do not
+claim browser verification.
 
 ## Installation and health checks
 

@@ -1,5 +1,21 @@
 # Usage guide — v0.2 offline CLI, Skill, and low-level APIs
 
+For the v0.3 development checkpoint, read [v0.3 acceptance status](acceptance-v0.3.md).
+The new offline commands are:
+
+- `rtc plan --profile quick|standard|deep --run ID` — a data-only plan; missing
+  trusted catalog/config returns `MISSING_MATERIAL` with `data.gaps`.
+- `rtc execute --plan-id ID --finding-id FIND-### --run ID --endpoint PATH` and
+  `rtc cancel ...` — closed request through a controller endpoint; absent or
+  unreachable controller is a structured unavailable result (never a local run).
+- `rtc history import --file PATH --run ID` and `rtc history list --run ID` —
+  isolated historical record index; it never creates a current dynamic result.
+- `rtc report --locale zh-CN --run ID` — adds `reports/summary.zh-CN.html` and
+  `reports/findings/<id>.html` with digest entries in `reports/manifest.json`.
+
+These interfaces do **not** mean a controller or Docker isolation is deployed;
+real execution is still NOT_RUN.
+
 This guide describes the **v0.2 offline review slice**. The host Skill
 orchestrates through the `rtc.py` CLI, which validates imports, archives
 already-authorized evidence, resolves conservative verdicts, tracks resumable

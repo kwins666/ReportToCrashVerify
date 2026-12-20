@@ -1,5 +1,11 @@
 # Report-to-Crash-Verify
 
+> **v0.3 development checkpoint (not released).** Offline plan/approval/budget,
+> source-snapshot, executor, job-sharing, diagnostic-binding, history-index and
+> native Chinese report foundations are on `feature/v0.3-docker-validation`.
+> **Real Docker/CTest/Agent execution remains NOT_RUN.** See the honest
+> [v0.3 acceptance status](docs/acceptance-v0.3.md) before using or publishing.
+
 Report-to-Crash-Verify is an **offline review slice** for one existing suspected
 C/C++ userland vulnerability report. The v0.2 host **Skill** interprets the
 request and existing evidence; the `rtc.py` CLI validates, archives, tracks

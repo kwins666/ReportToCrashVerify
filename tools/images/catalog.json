@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "catalog_version": 1,
+  "bases": [
+    {
+      "id": "rtc-cpp-base-v1-amd64",
+      "platform": {
+        "os": "linux",
+        "architecture": "amd64"
+      },
+      "digest": "sha256:62d45602eaff96a6df200d41aba6ee34cde64da2356f2282bf90245d6d09f0cb",
+      "toolchain": {
+        "name": "gcc",
+        "version": "13.2.0"
+      },
+      "lock_digest": "sha256:2dfda5b3214eee9d8c3596b2529cded02972f07472898a9b82996e47a8ca2b2f",
+      "recipe_version": 1
+    },
+    {
+      "id": "rtc-cpp-base-v1-arm64",
+      "platform": {
+        "os": "linux",
+        "architecture": "arm64"
+      },
+      "digest": "sha256:569af0d57c993ad36df9a3238c02ba83ffa54024ad2bbf39a18b38e88c4ea348",
+      "toolchain": {
+        "name": "aarch64-linux-gnu-gcc",
+        "version": "13.2.0"
+      },
+      "lock_digest": "sha256:2dfda5b3214eee9d8c3596b2529cded02972f07472898a9b82996e47a8ca2b2f",
+      "recipe_version": 1
+    }
+  ],
+  "recipes": [
+    {
+      "id": "ctest-approved-v1",
+      "version": 1,
+      "base_id": "rtc-cpp-base-v1-amd64",
+      "platform": {
+        "os": "linux",
+        "architecture": "amd64"
+      },
+      "lock_digest": "sha256:b71cd0c6700316cb5029edca68a523a802da79274827963d7a4265f3c34c8a56",
+      "allowed_sources": [
+        "cmake.org",
+        "deb.debian.org"
+      ],
+      "dependencies": [
+        {
+          "id": "cmake",
+          "version": "3.28.3",
+          "digest": "sha256:e07b6a4a930cf64532e7ecd4021b2dcaf8dcc3f6a6e1b40a516ace01deffcac5"
+        },
+        {
+          "id": "ninja",
+          "version": "1.11.1",
+          "digest": "sha256:11eaebdf0a26efbf77d3fb355e0b8ec6702c6764b5df83ee9afabbfe53a0cb33"
+        }
+      ]
+    },
+    {
+      "id": "ctest-approved-v1",
+      "version": 1,
+      "base_id": "rtc-cpp-base-v1-arm64",
+      "platform": {
+        "os": "linux",
+        "architecture": "arm64"
+      },
+      "lock_digest": "sha256:158b2b749ac089ecddeff046b558d80386b09bcc3e7e06bb2e9d62ce0887b076",
+      "allowed_sources": [
+        "cmake.org",
+        "deb.debian.org"
+      ],
+      "dependencies": [
+        {
+          "id": "cmake",
+          "version": "3.28.3",
+          "digest": "sha256:e07b6a4a930cf64532e7ecd4021b2dcaf8dcc3f6a6e1b40a516ace01deffcac5"
+        },
+        {
+          "id": "ninja",
+          "version": "1.11.1",
+          "digest": "sha256:11eaebdf0a26efbf77d3fb355e0b8ec6702c6764b5df83ee9afabbfe53a0cb33"
+        }
+      ]
+    }
+  ]
+}

@@ -561,6 +561,12 @@ class ValidateTests(ResumeCliTestCase):
         self.assertTrue(report['data']['complete'])
         return run_dir
 
+    def test_nonempty_zh_is_fresh(self):
+        self.full_flow()
+        self.assertTrue(self.call('validate')['data']['valid'])
+        self.call('report', '--locale', 'zh-CN')
+        self.assertTrue(self.call('validate')['data']['valid'])
+
     def assert_tamper(self, relative, new_bytes, expected_codes, *,
                       record_id=None, finding_id=None):
         path = Path(self.run_dir) / relative

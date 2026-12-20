@@ -1154,11 +1154,14 @@ def _check_report(run_dir, state_doc, rows, verdict_sha_map, metadata, add, issu
         return result
     result['manifest'] = manifest
     result['artifacts'] = manifest['artifacts']
+    files = {}
+    artifact_ok = True
     if manifest.get('localized_artifacts') is not None:
         localized = manifest['localized_artifacts']
         if not isinstance(localized, Mapping):
             add('report.artifacts', 'REPORT_LOCALIZED_INVALID',
                 'localized report manifest is malformed')
+            artifact_ok = False
         else:
             for ref, entry in localized.items():
                 if (not isinstance(ref, str)
@@ -1177,15 +1180,16 @@ def _check_report(run_dir, state_doc, rows, verdict_sha_map, metadata, add, issu
                     artifact_ok = False
                     add('report.artifacts', 'REPORT_MISSING',
                         'a localized report artifact is missing', path=ref)
-                elif len(data) != entry['size'] or _sha256_hex(data) != entry['sha256']:
-                    artifact_ok = False
-                    add('report.artifacts', 'REPORT_ARTIFACT_MISMATCH',
-                        'a localized report artifact does not match its digest', path=ref)
+                else:
+                    files[ref] = data
+                    if (len(data) != entry['size']
+                            or _sha256_hex(data) != entry['sha256']):
+                        artifact_ok = False
+                        add('report.artifacts', 'REPORT_ARTIFACT_MISMATCH',
+                            'a localized report artifact does not match its digest', path=ref)
     result['complete'] = manifest['complete']
     result['incomplete'] = manifest['incomplete']
 
-    files = {}
-    artifact_ok = True
     for entry in manifest['artifacts']:
         data, problem = _read_report_artifact(run_dir, entry['ref'])
         if data is None:

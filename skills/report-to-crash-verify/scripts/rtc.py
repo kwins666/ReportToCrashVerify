@@ -296,7 +296,8 @@ def _report_handler(args):
 
     data = report_run(
         project=args.project, output=args.output, run_id=args.run,
-        include_description=args.include_description)
+        include_description=args.include_description,
+        locale=getattr(args, 'locale', 'en'))
     return response(data, run_id=data.get('run_id'))
 
 
@@ -568,6 +569,9 @@ def build_parser() -> RtcArgumentParser:
         '--include-description', dest='include_description',
         action='store_true',
         help='include the finding description (caller attests it is safe)')
+    report_parser.add_argument(
+        '--locale', choices=('en', 'zh-CN'), default='en',
+        help='report language; zh-CN adds localized pages and dimensions')
     report_parser.set_defaults(handler=_report_handler)
 
     fingerprint_parser = commands.add_parser(

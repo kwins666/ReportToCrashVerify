@@ -145,6 +145,7 @@ _REPORT_MANIFEST_KEYS = frozenset({
     'row_count', 'row_ids', 'rows_sha256', 'judge_verdict_sha256',
     'artifacts', 'include_description',
 })
+_REPORT_V2_KEYS = _REPORT_MANIFEST_KEYS | {'locale', 'template_version', 'localized_artifacts'}
 _REPORT_ARTIFACT_ENTRY_KEYS = frozenset({'ref', 'sha256', 'size'})
 _SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
 _RECORD_ID_RE = cli_review.RECORD_ID_RE
@@ -1023,7 +1024,10 @@ def _read_report_artifact(run_dir, ref):
 
 def _manifest_shape_ok(manifest, run_id):
     if not isinstance(manifest, Mapping) or set(manifest) != _REPORT_MANIFEST_KEYS:
-        return False
+        if not isinstance(manifest, Mapping) or set(manifest) != _REPORT_V2_KEYS:
+            return False
+        if manifest.get('locale') != 'zh-CN' or manifest.get('template_version') != 2:
+            return False
     if (type(manifest.get('version')) is not int
             or manifest['version'] != REPORT_MANIFEST_VERSION):
         return False
@@ -1115,6 +1119,33 @@ def _check_report(run_dir, state_doc, rows, verdict_sha_map, metadata, add, issu
         return result
     result['manifest'] = manifest
     result['artifacts'] = manifest['artifacts']
+    if manifest.get('localized_artifacts') is not None:
+        localized = manifest['localized_artifacts']
+        if not isinstance(localized, Mapping):
+            add('report.artifacts', 'REPORT_LOCALIZED_INVALID',
+                'localized report manifest is malformed')
+        else:
+            for ref, entry in localized.items():
+                if (not isinstance(ref, str)
+                        or not ref.startswith(('reports/findings/', 'reports/summary.zh-CN'))
+                        or not isinstance(entry, Mapping)
+                        or set(entry) != {'sha256', 'size'}
+                        or not isinstance(entry.get('sha256'), str)
+                        or not _SHA256_RE.fullmatch(entry['sha256'])
+                        or type(entry.get('size')) is not int):
+                    add('report.artifacts', 'REPORT_LOCALIZED_INVALID',
+                        'localized report entry is malformed', path=ref if isinstance(ref, str) else None)
+                    artifact_ok = False
+                    continue
+                data, problem = _read_report_artifact(run_dir, ref)
+                if data is None:
+                    artifact_ok = False
+                    add('report.artifacts', 'REPORT_MISSING',
+                        'a localized report artifact is missing', path=ref)
+                elif len(data) != entry['size'] or _sha256_hex(data) != entry['sha256']:
+                    artifact_ok = False
+                    add('report.artifacts', 'REPORT_ARTIFACT_MISMATCH',
+                        'a localized report artifact does not match its digest', path=ref)
     result['complete'] = manifest['complete']
     result['incomplete'] = manifest['incomplete']
 
@@ -2212,7 +2243,7 @@ def _report_artifacts(rendered):
 
 
 def report_run(project=None, output=None, run_id=None, *, cwd=None,
-               environ=None, include_description=False):
+               environ=None, include_description=False, locale='en'):
     """Regenerate the three offline report views from trusted validated state."""
     context = run_store.locate_run(
         project=project, output=output, run_id=run_id, cwd=cwd, environ=environ)
@@ -2265,6 +2296,25 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
             'artifacts': artifact_entries,
             'include_description': bool(include_description),
         }
+        extras = {}
+        if locale == 'zh-CN':
+            import dimensions as _dimensions
+            import report_zh as _report_zh
+            dimension_map = {row['id']: _dimensions.build_dimensions(row, ())
+                             for row in rows}
+            zh_summary = _report_zh.render_summary(rows, summary, metadata=report_metadata,
+                                                    dimensions=dimension_map)
+            files['reports/summary.zh-CN.html'] = zh_summary.encode('utf-8')
+            extras['reports/summary.zh-CN.html'] = {'sha256': _sha256_hex(zh_summary.encode('utf-8')),
+                                                     'size': len(zh_summary.encode('utf-8'))}
+            for row in rows:
+                detail = _report_zh.render_finding(row, dimension_map[row['id']])
+                ref = 'reports/findings/' + row['id'] + '.html'
+                files[ref] = detail.encode('utf-8')
+                extras[ref] = {'sha256': _sha256_hex(detail.encode('utf-8')), 'size': len(detail.encode('utf-8'))}
+            manifest['locale'] = locale
+            manifest['template_version'] = 2
+            manifest['localized_artifacts'] = extras
         manifest_bytes = state._serialize(manifest)
         manifest_sha = _sha256_hex(manifest_bytes)
         files[REPORT_MANIFEST_REF] = manifest_bytes
@@ -2285,12 +2335,18 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
                 raise CommandError(
                     'STATE_CONFLICT', 'a report artifact is unavailable') \
                     from None
-        old_state_bytes = state_path.read_bytes()
+            old_state_bytes = state_path.read_bytes()
         old_state = copy.deepcopy(state_doc)
         changed = False
         stage_updates = []
         try:
             files_changed = False
+            for ref in extras:
+                target = _report_target(run_dir, ref)
+                parent = target.parent
+                if ref.startswith('reports/findings/'):
+                    parent.mkdir(exist_ok=True)
+                target.write_bytes(files[ref])
             for ref in REPORT_EVIDENCE_REFS:
                 if old_files.get(ref) != files[ref]:
                     files_changed = True
@@ -2370,6 +2426,9 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
             'stage_updates': stage_updates,
             'pending': after_readiness['pending'],
             'ready': after_readiness['ready'],
+            'locale': locale,
+            'report_locale': locale,
+            'localized_artifacts': list(extras),
         }
         return result
 

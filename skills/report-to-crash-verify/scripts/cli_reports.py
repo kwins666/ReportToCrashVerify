@@ -711,9 +711,13 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
         except Exception:
             history_binding = None
         if history_binding is not None and extensions.get('history_binding') != history_binding:
-            add('verdict.bindings', 'VERDICT_HISTORY_CHANGED',
-                'historical evidence changed after this verdict; re-run verdict',
-                finding_id=finding_id, stage='judge')
+            legacy_empty = (
+                'history_binding' not in extensions
+                and history_binding == {'history_digest': None, 'record_ids': []})
+            if not legacy_empty:
+                add('verdict.bindings', 'VERDICT_HISTORY_CHANGED',
+                    'historical evidence changed after this verdict; re-run verdict',
+                    finding_id=finding_id, stage='judge')
         if extensions.get('evidence_record_ids') != expected_ids:
             add('verdict.bindings', 'VERDICT_BINDING_MISMATCH',
                 'the verdict evidence record ids do not match the branches',
@@ -771,8 +775,12 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
             # Strong freshness check: rebuild the exact final document from
             # the validated archives and compare it with the stored body.
             try:
+                extensions = doc.get('extensions')
                 expected_doc = _recompute_final(
-                    run_dir, state_doc, finding, finding_id)
+                    run_dir, state_doc, finding, finding_id,
+                    preserve_missing_history_binding=(
+                        isinstance(extensions, Mapping)
+                        and 'history_binding' not in extensions))
             except Exception:
                 expected_doc = None
             if expected_doc is None:
@@ -963,7 +971,8 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
     }
 
 
-def _recompute_final(run_dir, state_doc, finding, finding_id):
+def _recompute_final(run_dir, state_doc, finding, finding_id, *,
+                     preserve_missing_history_binding=False):
     """Recompute the final verdict document from validated archives.
 
     Mirrors the pure decision path of ``cli_review.resolve_verdict`` without
@@ -1012,11 +1021,16 @@ def _recompute_final(run_dir, state_doc, finding, finding_id):
         baseline=cli_review._state_baseline_snapshot(state_doc))
     try:
         import cli_history
-        expected_doc['extensions']['history_binding'] = (
-            cli_history.verdict_history_binding(
-                run_dir, finding_id, finding.get('version')))
+        history_binding = cli_history.verdict_history_binding(
+            run_dir, finding_id, finding.get('version'))
     except Exception:
         return None
+    if (preserve_missing_history_binding
+            and history_binding == {'history_digest': None,
+                                    'record_ids': []}):
+        expected_doc['extensions'].pop('history_binding', None)
+    else:
+        expected_doc['extensions']['history_binding'] = history_binding
     return expected_doc
 
 
@@ -1913,7 +1927,9 @@ def _adopt_orphan_judgement(run_dir, state_doc, analysis):
             continue
         try:
             expected = _recompute_final(
-                run_dir, state_doc, finding, finding_id)
+                run_dir, state_doc, finding, finding_id,
+                preserve_missing_history_binding=(
+                    'history_binding' not in extensions))
         except Exception:
             expected = None
         if expected != doc:

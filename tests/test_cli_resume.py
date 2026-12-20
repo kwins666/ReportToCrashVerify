@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from pathlib import Path
 from unittest import mock
 
 from cli_support import SCRIPTS, call, call_script, invoke, reply_from
+import cli_support
 import cli_fingerprints
 import cli_intake
 import cli_reports
@@ -2288,3 +2290,65 @@ class VerdictTransactionTests(ResumeCliTestCase):
         self.assertTrue(
             (self.run_dir / 'findings' / 'FIND-002' / 'verdict.json').is_file())
         self.assertTrue(self.call('validate')['data']['valid'])
+
+class LegacyVerdictWithoutHistoryTests(ResumeCliTestCase):
+    def _legacy_verdict_fixture(self):
+        legacy_root = self.root / 'legacy-cli'
+        legacy_root.mkdir()
+        archive = subprocess.Popen(
+            ['git', '-C', str(Path(__file__).resolve().parents[1]),
+             'archive', '2af9f7e', 'skills/report-to-crash-verify'],
+            stdout=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=archive.stdout, mode='r|') as stream:
+                stream.extractall(legacy_root)
+        finally:
+            archive.stdout.close()
+        self.assertEqual(archive.wait(), 0)
+        legacy_rtc = (legacy_root / 'skills' / 'report-to-crash-verify'
+                      / 'scripts' / 'rtc.py')
+        self.assertTrue(legacy_rtc.is_file())
+        with mock.patch.object(cli_support, 'ENTRY', legacy_rtc):
+            run_dir = self.init_with_finding()
+            self.archive_static('FIND-001')
+            self.archive_dynamic('FIND-001')
+            verdict = self.call('verdict', 'FIND-001')
+        self.assertEqual(verdict['data']['status'], 'FINAL')
+        return run_dir
+
+    def test_legacy_verdict_without_history_stays_valid_and_is_not_rewritten(self):
+        run_dir = self._legacy_verdict_fixture()
+        verdict_path = run_dir / 'findings' / 'FIND-001' / 'verdict.json'
+        before = verdict_path.read_bytes()
+        document = json.loads(before)
+        self.assertNotIn('history_binding', document['extensions'])
+        self.assertFalse((run_dir / 'history.json').exists())
+        validated = self.call('validate')
+        self.assertTrue(validated['data']['valid'], validated['errors'])
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertEqual(verdict_path.read_bytes(), before)
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_legacy_verdict_expires_after_relevant_history_is_imported(self):
+        run_dir = self._legacy_verdict_fixture()
+        verdict_path = run_dir / 'findings' / 'FIND-001' / 'verdict.json'
+        before = verdict_path.read_bytes()
+        record = {
+            'schema_version': 1, 'id': 'hist-legacy-001',
+            'source': 'curl-8.4.0', 'version': 'v1',
+            'environment': 'ubuntu-22.04-gcc12',
+            'configuration': {'sanitizer': 'asan'},
+            'kind': 'CI_TEST', 'status': 'PASSED',
+            'summary': 'legacy-compatible historical CI record',
+            'refs': ['archived://ci/legacy-001'],
+        }
+        history_path = self.write_text('history-legacy.json', json.dumps(record))
+        imported = self.call(
+            'history', 'import', '--file', str(history_path),
+            '--run', self.run_dir.name)
+        self.assertTrue(imported['data']['changed'])
+        stale = self.call('validate', code=3)
+        codes = [item.get('code') for item in stale['data']['errors']]
+        self.assertIn('VERDICT_HISTORY_CHANGED', codes)
+        self.assertEqual(verdict_path.read_bytes(), before)

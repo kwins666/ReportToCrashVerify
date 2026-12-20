@@ -36,7 +36,8 @@ class CollectError(ValueError):
 
 
 def _bounded_read(path: str, *, limit: int = MAX_FILE_BYTES) -> bytes:
-    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_NONBLOCK', 0))
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -117,11 +118,19 @@ def parse_sanitizer_log(text: str) -> dict:
     """
     if not isinstance(text, str) or not text:
         raise CollectError('ARTIFACT_UNFORMATTED', 'log text is required')
+    enabled = set()
+    for line in text.splitlines():
+        match = re.fullmatch(r'RTC-SANITIZER-ENABLED:\s*(.*)', line.strip())
+        if match:
+            names = {item.strip() for item in match.group(1).split(',') if item.strip()}
+            if not names or not names <= set(_SANITIZERS):
+                raise CollectError('ARTIFACT_UNFORMATTED', 'sanitizer enabled declaration is invalid')
+            enabled |= names
     detectors = {}
     for name, (marker, summary) in _SANITIZERS.items():
         lines = [line for line in text.splitlines() if marker.search(line)]
         if not lines:
-            detectors[name] = {'availability': 'UNAVAILABLE', 'reports': []}
+            detectors[name] = {'availability': 'CLEAN' if name in enabled else 'UNAVAILABLE', 'reports': []}
             continue
         complete = bool(summary.search(text))
         detectors[name] = {
@@ -132,7 +141,7 @@ def parse_sanitizer_log(text: str) -> dict:
 
 
 def parse_coverage_document(raw: bytes | str, *, finding_id: str,
-                            test_ids) -> dict:
+                            test_ids, finding=None) -> dict:
     """Validate a coverage artifact and return a normalized summary.
 
     Coverage must name this finding and an approved test id, list the target
@@ -169,6 +178,19 @@ def parse_coverage_document(raw: bytes | str, *, finding_id: str,
             raise CollectError('COVERAGE_INVALID', 'coverage target list has duplicates')
     if not doc['targets'] or not set(doc['covered']) <= set(doc['targets']):
         raise CollectError('COVERAGE_INVALID', 'coverage targets are invalid')
+    if finding is not None:
+        paths = {item.get('path') for item in (finding.get('locations') or ())
+                 if isinstance(item, Mapping) and isinstance(item.get('path'), str)}
+        target_paths = set()
+        for target in doc['targets']:
+            if not isinstance(target, str) or ':' not in target:
+                raise CollectError('COVERAGE_INVALID', 'coverage target must be path:line')
+            path, line = target.rsplit(':', 1)
+            if not path or not line.isdigit():
+                raise CollectError('COVERAGE_INVALID', 'coverage target must be path:line')
+            target_paths.add(path)
+        if not paths or not (target_paths & paths):
+            raise CollectError('COVERAGE_UNRELATED', 'coverage targets do not match finding location')
     if not doc['complete']:
         level = 'partial'
     elif len(doc['covered']) == len(doc['targets']):

@@ -146,8 +146,56 @@ def build_binding(run_dir, job, finding_id: str, version: str,
 
 def _real_execution(job: Mapping) -> bool:
     return (job.get('executed_real') is True and job.get('simulated') is False
-            and job.get('synthetic') is False and job.get('status') == 'COMPLETED'
-            and job.get('ok') is True)
+            and job.get('synthetic') is False)
+
+
+def _safe_prediction(job_test: Mapping, artifacts: Mapping,
+                     related, finding: Mapping, test_ids) -> tuple:
+    """Derive the observation from bound artifacts and the job result.
+
+    A sanitizer marker that cannot prove a clean run blocks a negative
+    verdict.  Coverage must have a real file and target a path from the
+    normalized finding.  Returns ``(observation, coverage, sanitizer)``.
+    """
+    status = job_test.get('status')
+    exit_code = job_test.get('exit_code')
+    if type(exit_code) is not int:
+        exit_code = None
+    if status != 'COMPLETED':
+        collection = 'FAILED' if status == 'EXECUTION_FAILED' else 'INTERRUPTED'
+        target = {'EXECUTION_FAILED': 'EXECUTION_FAILED', 'BUILD_FAILED': 'BUILD_FAILED'}.get(status, 'FAILED')
+        obs = observations.record_observation(collection, exit_code, target, None, None)
+        return obs, None, None
+    if 'run.log' not in artifacts:
+        raise ResultEvidenceError('NO_RUN_LOG', 'run log is required for a dynamic claim')
+    if 'coverage.json' not in artifacts:
+        obs = observations.record_observation('COMPLETED', exit_code, 'COMPLETED', None, None)
+        return obs, None, None
+    try:
+        coverage = _artifact_collector().parse_coverage_document(
+            artifacts['coverage.json'], finding_id=finding.get('id'),
+            test_ids=test_ids, finding=finding)
+        covered = observations.coverage_flag(coverage['level'])
+    except Exception:
+        obs = observations.record_observation('COMPLETED', exit_code, 'COMPLETED', None, None)
+        return obs, None, None
+    if 'sanitizer.log' not in artifacts:
+        obs = observations.record_observation('COMPLETED', exit_code, 'COMPLETED', None, related)
+        return obs, coverage, None
+    sanitizer = _artifact_collector().parse_sanitizer_log(
+        artifacts['sanitizer.log'].decode('utf-8', 'replace'))
+    states = [item['availability'] for item in sanitizer['detectors'].values()]
+    if any(state == 'FULL' for state in states):
+        # A full anomaly report is affirmative evidence.  It cannot be
+        # labelled unrelated by the caller without a persisted review.
+        related = None if related is not True else True
+    elif (any(state == 'INCOMPLETE' for state in states)
+          or all(state != 'CLEAN' for state in states)):
+        related = None
+        covered = None
+    obs = observations.record_observation('COMPLETED', exit_code, 'COMPLETED', covered, related)
+    obs['coverage_evidence'] = coverage
+    return obs, coverage, sanitizer
 
 
 def proposed_evidence(run_dir, job, finding: Mapping, *, artifacts_dir,
@@ -170,55 +218,83 @@ def proposed_evidence(run_dir, job, finding: Mapping, *, artifacts_dir,
     try:
         collector = _artifact_collector()
         collected = collector.collect_artifacts(str(artifacts_dir))
-    except _collect.CollectError as exc:
-        return _limitation(record_id, finding_id, version, job_dict, exc.code), str(artifacts_dir)
+    except Exception as exc:
+        code = getattr(exc, 'code', 'ARTIFACT_COLLECTION_FAILED')
+        return _limitation(record_id, finding_id, version, job_dict, code, artifacts_dir), str(artifacts_dir)
     artifacts = collected['artifacts']
     digests = collected['sha256']
     if 'run.log' not in artifacts:
-        return _limitation(record_id, finding_id, version, job_dict, 'NO_RUN_LOG'), str(artifacts_dir)
+        return _limitation(record_id, finding_id, version, job_dict, 'NO_RUN_LOG', artifacts_dir), str(artifacts_dir)
     collector = _artifact_collector()
     sanitizer = (collector.parse_sanitizer_log(artifacts['sanitizer.log'].decode('utf-8', 'replace'))
                  if 'sanitizer.log' in artifacts else None)
     if not _real_execution(job_dict):
         return _limitation(record_id, finding_id, version, job_dict,
-                           'EXECUTION_NOT_REAL' if not job_dict.get('executed_real') else 'EXECUTION_INCOMPLETE'), str(artifacts_dir)
+                           'EXECUTION_NOT_REAL', artifacts_dir), str(artifacts_dir)
     plan = load_plan_for_job(run_dir, job_dict)
-    coverage = None
-    if 'coverage.json' in artifacts:
-        try:
-            coverage = collector.parse_coverage_document(artifacts['coverage.json'], finding_id=finding_id, test_ids=plan['test_ids'])
-        except _collect.CollectError as exc:
-            return _limitation(record_id, finding_id, version, job_dict, exc.code), str(artifacts_dir)
     test_phase = job_dict.get('test') or {}
     status = test_phase.get('status')
     exit_code = test_phase.get('exit_code')
     if type(exit_code) is not int:
         exit_code = None
+    try:
+        observation, coverage, sanitizer = _safe_prediction(
+            test_phase, artifacts, related, finding, plan['test_ids'])
+    except ResultEvidenceError as exc:
+        return _limitation(record_id, finding_id, version, job_dict, exc.code, artifacts_dir), str(artifacts_dir)
     if status != 'COMPLETED':
-        target_status = {'EXECUTION_FAILED': 'EXECUTION_FAILED', 'TIMEOUT': 'EXECUTION_FAILED', 'BUILD_FAILED': 'BUILD_FAILED'}.get(status, 'FAILED')
-        collection_status = 'FAILED' if status == 'EXECUTION_FAILED' else 'INTERRUPTED'
-        covered = None
-    else:
-        target_status = 'COMPLETED'
-        collection_status = 'COMPLETED'
-        covered = observations.coverage_flag(coverage['level']) if coverage else None
-    observation = observations.record_observation(collection_status, exit_code, target_status, covered, related)
-    extra = {'artifacts': digests}
-    binding = build_binding(run_dir, job_dict, finding_id, version, digests,
-                            extra={'detector_availability': {k: v['availability'] for k, v in sanitizer['detectors'].items()} if sanitizer else {},
-                                   'coverage_level': coverage['level'] if coverage else None,
-                                   'coverage_test_id': coverage['test_id'] if coverage else None})
+        # A real failing or timed-out job is a dynamic observation with the
+        # failure status, not a "not executed" limitation.
+        binding_extra = {'detector_availability': {}, 'coverage_level': None,
+                         'coverage_test_id': None,
+                         'observation_sha256': hashlib.sha256(canonical_bytes({
+                             key: observation.get(key) for key in (
+                                 'collection_status', 'process_exit_code', 'target_status',
+                                 'covered', 'related', 'dynamic_verdict', 'evidence_conflict')})).hexdigest()}
+        binding = build_binding(run_dir, job_dict, finding_id, version, digests, extra=binding_extra)
+        dynamic = dict(observation)
+        dynamic['log_refs'] = ['run.log'] + (['sanitizer.log'] if 'sanitizer.log' in artifacts else [])
+        dynamic['configuration'] = {'recipe_id': binding['recipe_id'], 'image_digest': binding['image_digest'], 'test_ids': binding['test_ids']}
+        return {
+            'kind': 'dynamic', 'id': record_id, 'finding_id': finding_id, 'version': version,
+            'provenance': {'kind': 'DYNAMIC_TEST', 'source': 'controller job ' + str(job_dict.get('job_id'))},
+            'refs': dynamic['log_refs'], 'dynamic': dynamic,
+            'extensions': {BINDING_KEY: binding},
+        }, str(artifacts_dir)
+    coverage = observation.pop('coverage_evidence', None)
+    if coverage is None:
+        # A coverage file that could not be matched to this finding/source
+        # is not a basis for any covered/uncovered claim.
+        observation = observations.record_observation(
+            observation['collection_status'], observation['process_exit_code'],
+            observation['target_status'], None, None)
+    # Preserve the actual observed relation for review; an anomaly marked
+    # unrelated by the caller becomes an explicit conflict via None instead.
+    extra = {}
     log_refs = ['run.log'] + (['sanitizer.log'] if 'sanitizer.log' in artifacts else [])
     dynamic = dict(observation)
     dynamic['log_refs'] = log_refs
     if coverage is not None:
-        dynamic['coverage'] = {'level': coverage['level'], 'refs': ['coverage.json'], 'details': {'test_id': coverage['test_id'], 'targets': coverage['targets'], 'covered_targets': coverage['covered']}}
+        dynamic['coverage'] = {'level': coverage['level'], 'refs': ['coverage.json'],
+                               'details': {'test_id': coverage['test_id'], 'targets': coverage['targets'],
+                                           'covered_targets': coverage['covered']}}
     if sanitizer is not None:
         dynamic['diagnostics'] = sanitizer['detectors']
+    binding_extra = {
+        'detector_availability': {k: v['availability'] for k, v in sanitizer['detectors'].items()} if sanitizer else {},
+        'coverage_level': coverage['level'] if coverage else None,
+        'coverage_test_id': coverage['test_id'] if coverage else None,
+        'observation_sha256': hashlib.sha256(canonical_bytes({
+            key: dynamic.get(key) for key in (
+                'collection_status', 'process_exit_code', 'target_status',
+                'covered', 'related', 'dynamic_verdict', 'evidence_conflict')})).hexdigest(),
+    }
+    used_digests = {name: digests[name] for name in set(log_refs)
+                    | ({'coverage.json'} if coverage is not None else set())}
+    binding = build_binding(run_dir, job_dict, finding_id, version, used_digests, extra=binding_extra)
     if type(test_phase.get('duration_ms')) is int:
         dynamic['duration_ms'] = test_phase['duration_ms']
     dynamic['configuration'] = {'recipe_id': binding['recipe_id'], 'image_digest': binding['image_digest'], 'test_ids': binding['test_ids']}
-    refs = sorted(set(log_refs + (['coverage.json'] if coverage else []) + ['sanitizer.log' if 'sanitizer.log' in artifacts else 'run.log']))
     record = {
         'kind': 'dynamic', 'id': record_id, 'finding_id': finding_id, 'version': version,
         'provenance': {'kind': 'DYNAMIC_TEST', 'source': 'controller job ' + str(job_dict.get('job_id'))},
@@ -229,7 +305,12 @@ def proposed_evidence(run_dir, job, finding: Mapping, *, artifacts_dir,
     return record, str(artifacts_dir)
 
 
-def _limitation(record_id: str, finding_id: str, version: str, job: Mapping, reason: str) -> dict:
+def _limitation(record_id: str, finding_id: str, version: str, job: Mapping, reason: str,
+                artifacts_dir=None) -> dict:
+    if artifacts_dir is not None:
+        path = Path(artifacts_dir) / 'collector-limitation.txt'
+        if not os.path.lexists(path):
+            path.write_text('A dynamic evidence record was not produced: ' + reason + '\n', encoding='utf-8')
     return {
         'kind': 'limitation', 'id': record_id, 'finding_id': finding_id, 'version': version,
         'provenance': {'kind': 'OTHER', 'source': 'controller job evidence collector'},
@@ -280,7 +361,9 @@ def validate_execution_extension(run_dir, record: Mapping, *, artifacts: Mapping
     if not _real_execution(job):
         raise ResultEvidenceError('BINDING_NOT_REAL', 'fake or incomplete job cannot back dynamic evidence')
     job_test = job.get('test') if isinstance(job.get('test'), Mapping) else {}
-    if job_test.get('status') != 'COMPLETED' or type(job_test.get('exit_code')) is not int:
+    if job_test.get('cleanup') not in ('CLEAN', 'NOT_APPLICABLE'):
+        raise ResultEvidenceError('BINDING_CLEANUP_PENDING', 'job cleanup is not proven')
+    if job_test.get('status') != 'COMPLETED':
         raise ResultEvidenceError('BINDING_NOT_COMPLETED', 'job has no completed test result')
     try:
         plan = _plan.validate_plan(json.loads((Path(run_dir) / 'execution' / 'plans' / (binding['plan_id'] + '.json')).read_bytes()))
@@ -288,6 +371,8 @@ def validate_execution_extension(run_dir, record: Mapping, *, artifacts: Mapping
         raise ResultEvidenceError('BINDING_PLAN_UNAVAILABLE', 'execution binding plan is unavailable') from exc
     if _plan.plan_id(plan) != binding['plan_id'] or plan['run_id'] != binding['run_id'] or plan['source_sha256'] != binding['source_sha256'] or plan['image_digest'] != binding['image_digest'] or plan['test_ids'] != binding['test_ids']:
         raise ResultEvidenceError('BINDING_MISMATCH', 'execution binding does not match its plan')
+    if job.get('project_id') != plan.get('project_id') or job.get('recipe_id') != plan.get('recipe_id'):
+        raise ResultEvidenceError('BINDING_JOB_MISMATCH', 'job identity does not match its plan')
     artifact_map = binding.get('artifact_sha256')
     if not isinstance(artifact_map, Mapping) or not artifact_map:
         raise ResultEvidenceError('BINDING_INVALID', 'execution artifact binding is invalid')
@@ -319,6 +404,17 @@ def validate_record_binding(record: Mapping, finding_id: str, version: str) -> N
     for key in ('run_id', 'plan_id', 'source_sha256', 'image_digest', 'test_ids', 'artifact_sha256'):
         if key not in binding:
             raise ResultEvidenceError('BINDING_INVALID', 'execution binding is incomplete')
+    dynamic = record.get('dynamic') if isinstance(record.get('dynamic'), Mapping) else {}
+    observed = hashlib.sha256(canonical_bytes({key: dynamic.get(key) for key in (
+        'collection_status', 'process_exit_code', 'target_status',
+        'covered', 'related', 'dynamic_verdict', 'evidence_conflict')})).hexdigest()
+    if binding.get('observation_sha256') != observed:
+        raise ResultEvidenceError('BINDING_TAMPERED', 'dynamic observation does not match its binding')
+    expected_coverage = binding.get('coverage_level')
+    coverage = dynamic.get('coverage')
+    if ((coverage is not None and (not isinstance(coverage, Mapping) or coverage.get('level') != expected_coverage))
+            or (coverage is None and expected_coverage is not None)):
+        raise ResultEvidenceError('BINDING_TAMPERED', 'dynamic coverage does not match its binding')
 
 
 __all__ = ['ResultEvidenceError', 'binding_digest', 'build_binding', 'load_plan_for_job',

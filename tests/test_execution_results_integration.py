@@ -62,6 +62,7 @@ class ArchiveProvenanceIntegrationTests(unittest.TestCase):
         self.artifacts = self.root / 'artifacts'
         self.artifacts.mkdir()
         (self.artifacts / 'run.log').write_text('synthetic acceptance PASS\n')
+        (self.artifacts / 'sanitizer.log').write_text('RTC-SANITIZER-ENABLED: asan,ubsan\nno sanitizer findings\n')
         (self.artifacts / 'coverage.json').write_text(json.dumps({
             'schema_version': 1, 'finding_id': 'FIND-001', 'test_id': 'synthetic_example_test',
             'targets': ['src/example.cpp:10'], 'covered': ['src/example.cpp:10'], 'complete': True}))
@@ -81,7 +82,8 @@ class ArchiveProvenanceIntegrationTests(unittest.TestCase):
                 'workspace_cleanup': 'CLEAN'}
 
     def finding(self):
-        return {'id': 'FIND-001', 'version': 'synthetic-1'}
+        return {'id': 'FIND-001', 'version': 'synthetic-1',
+                'locations': [{'path': 'src/example.cpp', 'start_line': 10}]}
 
     def persist_job(self, job):
         payload = {'schema_version': 1, 'kind': 'rtc-project-job-state', 'terminal': True,
@@ -98,7 +100,7 @@ class ArchiveProvenanceIntegrationTests(unittest.TestCase):
         self.assertEqual(record['dynamic']['dynamic_verdict'], 'NOT_REPRODUCED')
         self.assertEqual(record['dynamic']['coverage']['level'], 'full')
         self.assertIn('rtc_execution', record['extensions'])
-        self.assertEqual(set(record['refs']), {'run.log', 'coverage.json'})
+        self.assertEqual(set(record['refs']), {'run.log', 'coverage.json', 'sanitizer.log'})
         record_path = self.root / 'record.json'
         record_path.write_text(json.dumps(record))
         out = cli_support.call(self.project, 'evidence', 'FIND-001', '--file', str(record_path),
@@ -123,7 +125,9 @@ class ArchiveProvenanceIntegrationTests(unittest.TestCase):
             'targets': ['a'], 'covered': ['a'], 'complete': True}))
         record, _ = er.proposed_evidence(self.run, self.job(), self.finding(), artifacts_dir=self.artifacts,
                                          record_id='DYNAMIC-JOB-4', related=False)
-        self.assertEqual(record['kind'], 'limitation')
+        self.assertEqual(record['kind'], 'dynamic')
+        self.assertEqual(record['dynamic']['dynamic_verdict'], 'INCONCLUSIVE')
+        self.assertIsNone(record['dynamic'].get('coverage'))
 
     def test_persisted_job_must_still_be_real_when_validating_archive(self):
         job = self.job()
@@ -151,6 +155,71 @@ class ArchiveProvenanceIntegrationTests(unittest.TestCase):
         out = cli_support.call(self.project, 'evidence', 'FIND-001', '--file', str(record_path),
                                '--base-dir', directory, '--run', self.run_id, code=2, env=self.env)
         self.assertEqual(out['errors'][0]['code'], 'BAD_ARGUMENTS')
+
+    def test_missing_sanitizer_evidence_cannot_support_negative_verdict(self):
+        (self.artifacts / 'sanitizer.log').unlink()
+        record, _ = er.proposed_evidence(self.run, self.job(), self.finding(),
+                                         artifacts_dir=self.artifacts,
+                                         record_id='DYNAMIC-JOB-7', related=False)
+        self.assertNotEqual(record['dynamic']['dynamic_verdict'], 'NOT_REPRODUCED')
+        self.assertEqual(record['dynamic']['dynamic_verdict'], 'INCONCLUSIVE')
+        (self.artifacts / 'sanitizer.log').write_text('RTC-SANITIZER-ENABLED: asan\nRTC-SANITIZER-ENABLED: ubsan\n')
+        record, _ = er.proposed_evidence(self.run, self.job(), self.finding(),
+                                         artifacts_dir=self.artifacts,
+                                         record_id='DYNAMIC-JOB-8', related=False)
+        self.assertEqual(record['dynamic']['dynamic_verdict'], 'NOT_REPRODUCED')
+
+    def test_tampered_verdict_field_fails_binding(self):
+        job = self.job()
+        self.persist_job(job)
+        record, directory = er.proposed_evidence(self.run, job, self.finding(), artifacts_dir=self.artifacts,
+                                                 record_id='DYNAMIC-JOB-9', related=False)
+        record['dynamic']['dynamic_verdict'] = 'REPRODUCED'
+        record['dynamic']['related'] = True
+        record['dynamic']['evidence_conflict'] = False
+        with self.assertRaises(er.ResultEvidenceError):
+            er.validate_record_binding(record, 'FIND-001', 'synthetic-1')
+
+    def test_partial_coverage_never_allows_not_reproduced(self):
+        (self.artifacts / 'coverage.json').write_text(json.dumps({
+            'schema_version': 1, 'finding_id': 'FIND-001', 'test_id': 'synthetic_example_test',
+            'targets': ['src/example.cpp:10', 'src/example.cpp:11'],
+            'covered': ['src/example.cpp:10'], 'complete': True}))
+        record, _ = er.proposed_evidence(self.run, self.job(), self.finding(),
+                                         artifacts_dir=self.artifacts,
+                                         record_id='DYNAMIC-JOB-10', related=False)
+        self.assertEqual(record['dynamic']['dynamic_verdict'], 'COVERAGE_UNKNOWN')
+
+    def test_full_sanitizer_report_cannot_be_labelled_unrelated(self):
+        (self.artifacts / 'sanitizer.log').write_text(
+            'RTC-SANITIZER-ENABLED: asan\nAddressSanitizer: heap-buffer-overflow\nSUMMARY: AddressSanitizer: heap-buffer-overflow\n')
+        record, _ = er.proposed_evidence(self.run, self.job(), self.finding(),
+                                         artifacts_dir=self.artifacts,
+                                         record_id='DYNAMIC-JOB-11', related=False)
+        self.assertNotEqual(record['dynamic']['dynamic_verdict'], 'NOT_REPRODUCED')
+
+    def test_real_failed_test_is_dynamic_failure_not_skipped_limitation(self):
+        job = self.job()
+        job['status'] = 'EXECUTION_FAILED'; job['ok'] = False; job['test']['status'] = 'EXECUTION_FAILED'; job['test']['exit_code'] = 2
+        self.persist_job(job)
+        record, _ = er.proposed_evidence(self.run, job, self.finding(), artifacts_dir=self.artifacts,
+                                         record_id='DYNAMIC-JOB-12', related=None)
+        self.assertEqual(record['kind'], 'dynamic')
+        self.assertEqual(record['dynamic']['dynamic_verdict'], 'EXECUTION_FAILED')
+        self.assertEqual(record['dynamic']['process_exit_code'], 2)
+
+    def test_simulated_limitation_proposal_can_be_archived(self):
+        job = self.job(real=False)
+        self.persist_job(job)
+        record, directory = er.proposed_evidence(self.run, job, self.finding(), artifacts_dir=self.artifacts,
+                                                 record_id='LIMIT-JOB-13', related=False)
+        self.assertEqual(record['kind'], 'limitation')
+        record_path = self.root / 'record-13.json'
+        record_path.write_text(json.dumps(record))
+        out = cli_support.call(self.project, 'evidence', 'FIND-001', '--file', str(record_path),
+                               '--base-dir', directory, '--run', self.run_id, env=self.env)
+        self.assertTrue(out['success'])
+        self.assertEqual(out['data']['id'], 'LIMIT-JOB-13')
 
 
 if __name__ == '__main__':

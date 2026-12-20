@@ -709,6 +709,9 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
             history_binding = cli_history.verdict_history_binding(
                 run_dir, finding_id, finding.get('version') if finding else None)
         except Exception:
+            add('verdict.bindings', 'HISTORY_BINDING_INVALID',
+                'historical evidence dependency binding is invalid',
+                finding_id=finding_id, stage='judge')
             history_binding = None
         if history_binding is not None and extensions.get('history_binding') != history_binding:
             legacy_empty = (
@@ -1283,9 +1286,14 @@ def _check_report(run_dir, state_doc, rows, verdict_sha_map, metadata, add, issu
                         path=ref)
         if manifest.get('locale') == 'zh-CN' and expected_summary is not None:
             try:
-                import dimensions as _dimensions
                 import report_zh as _report_zh
-                dim_map = {row['id']: _dimensions.build_dimensions(row, ()) for row in rows}
+                try:
+                    dim_map = _localized_dimensions(run_dir, rows)
+                except Exception:
+                    dim_map = {}
+                    add('report.freshness', 'REPORT_UNRENDERABLE',
+                        'localized history dimensions cannot be rendered',
+                        path='reports/summary.zh-CN.html')
                 rendered_zh = _report_zh.render_summary(
                     rows, expected_summary, metadata=render_metadata, dimensions=dim_map)
                 saved_zh = files.get('reports/summary.zh-CN.html')
@@ -1553,6 +1561,22 @@ def _checks_from_issues(issues):
     for name in sorted(set(counts) - set(_CHECK_IDS)):
         checks.append({'id': name, 'ok': False, 'errors': counts[name]})
     return checks
+
+
+def _localized_dimensions(run_dir, rows):
+    """Build localized dimensions with the same bound history as verdicts."""
+    import cli_history
+    import dimensions as _dimensions
+    result = {}
+    for row in rows:
+        history = ()
+        version = row.get('version')
+        finding_id = row.get('id')
+        if isinstance(finding_id, str) and isinstance(version, str):
+            history = cli_history.bound_history_records(
+                run_dir, finding_id, version)
+        result[finding_id] = _dimensions.build_dimensions(row, history)
+    return result
 
 
 def validate_run(project=None, output=None, run_id=None, *, cwd=None,
@@ -2405,10 +2429,8 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
         }
         extras = {}
         if locale == 'zh-CN':
-            import dimensions as _dimensions
             import report_zh as _report_zh
-            dimension_map = {row['id']: _dimensions.build_dimensions(row, ())
-                             for row in rows}
+            dimension_map = _localized_dimensions(run_dir, rows)
             zh_summary = _report_zh.render_summary(rows, summary, metadata=report_metadata,
                                                     dimensions=dimension_map)
             files['reports/summary.zh-CN.html'] = zh_summary.encode('utf-8')

@@ -8,8 +8,12 @@ The new offline commands are:
 - `rtc execute --plan-id ID --finding-id FIND-### --run ID --endpoint PATH` and
   `rtc cancel ...` — closed request through a controller endpoint; absent or
   unreachable controller is a structured unavailable result (never a local run).
-- `rtc history import --file PATH --run ID` and `rtc history list --run ID` —
-  isolated historical record index; it never creates a current dynamic result.
+- `rtc history import --file PATH --run ID`, `rtc history list --run ID`, and
+  `rtc history bind --record-id ID --finding-id FIND-### --basis EVIDENCE_ID
+  --run ID` (repeat `--basis` as needed) — isolated historical record index and
+  an explicit versioned Finding-to-history binding. History never creates a
+  current dynamic result; only bound, complete, comparable dependencies stale
+  that Finding's verdict. Malformed or dangling bindings are errors.
 - `rtc report --locale zh-CN --run ID` — adds `reports/summary.zh-CN.html` and
   `reports/findings/<id>.html` with digest entries in `reports/manifest.json`.
 

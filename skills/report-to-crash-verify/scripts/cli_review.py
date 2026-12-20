@@ -2107,7 +2107,15 @@ def _save_final_verdict(context, state_doc, finding_id, doc, record_ids,
         _conflict('run state is missing or invalid')
     old_state = copy.deepcopy(state_doc)
     old_verdict = existing_verdict
+    retraction = None
     try:
+        if existing_verdict is not None:
+            # The judge state archives the superseded evidence descriptor and
+            # points at the content-addressed verdict body.  Preserve that
+            # body before replacing the current verdict so re-resolving after
+            # a history binding change does not leave a dangling history pin.
+            retraction = _retract_verdict(
+                run_dir, finding_id, state_doc=state_doc, force=True)
         _replace_regular_file(verdict_path, verdict_bytes)
         evidence = {
             'refs': [verdict_ref],
@@ -2132,7 +2140,10 @@ def _save_final_verdict(context, state_doc, finding_id, doc, record_ids,
                 _replace_regular_file(state_path, old_state_bytes)
         except (OSError, ValueError):
             pass
-        _restore_file_bytes(verdict_path, old_verdict)
+        if retraction is not None:
+            _undo_retraction(retraction)
+        else:
+            _restore_file_bytes(verdict_path, old_verdict)
         raise
     return _final_data(
         context['run_id'], finding_id, doc, changed=True, idempotent=False,
@@ -2273,12 +2284,9 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
             finding, finding_id, branches, result, inputs['reason_set'],
             reviews, review_records,
             baseline=_state_baseline_snapshot(state_doc))
-        try:
-            import cli_history
-            history_binding = cli_history.verdict_history_binding(
-                run_dir, finding_id, finding.get('version'))
-        except Exception:
-            history_binding = {'history_digest': None, 'record_ids': []}
+        import cli_history
+        history_binding = cli_history.verdict_history_binding(
+            run_dir, finding_id, finding.get('version'))
         doc['extensions']['history_binding'] = history_binding
         try:
             intake.validate_verdict(doc)

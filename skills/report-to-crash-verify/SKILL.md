@@ -303,10 +303,16 @@ fake backends in temporary HOMEs; verify each actual installation separately.
   and `rtc cancel ...` are controller requests. This repository has **no
   deployed service**, so an absent/unreachable endpoint is `UNAVAILABLE`;
   never report it as executed and never fall back to local execution.
-- `rtc history import --file PATH --run ID` and `rtc history list --run ID`
-  keep historical records in an isolated index. They are never current
-  dynamic evidence, never change the current budget/test counts, and a
-  history change makes an old verdict stale until `rtc verdict` is rerun.
+- `rtc history import --file PATH --run ID`, `rtc history list --run ID`, and
+  `rtc history bind --record-id ID --finding-id FIND-### --basis EVIDENCE_ID
+  --run ID` (repeat `--basis` if needed) keep historical records isolated.
+  Binding is explicit in the separate versioned `history-bindings.json`;
+  only complete, comparable, ordered dependencies of a Finding affect that
+  verdict's freshness. Importing unrelated history does not stale a verdict;
+  malformed or dangling bindings fail instead of being treated as empty.
+- If a bound dependency changes or becomes incomparable, rerun `rtc verdict`.
+  Its superseded verdict body is archived under the Finding's history before
+  the replacement is recorded.
 - `rtc report --locale zh-CN --run ID` writes a localized summary and one
   detail page per Finding, with digests in the report manifest. `validate`
   recomputes them; stale/tampered localized pages are rejected.

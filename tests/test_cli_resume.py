@@ -2348,6 +2348,12 @@ class LegacyVerdictWithoutHistoryTests(ResumeCliTestCase):
             'history', 'import', '--file', str(history_path),
             '--run', self.run_dir.name)
         self.assertTrue(imported['data']['changed'])
+        bound = self.call(
+            'history', 'bind', '--record-id', 'hist-legacy-001',
+            '--finding-id', 'FIND-001', '--basis', 'STATIC-001',
+            '--run', self.run_dir.name)
+        self.assertTrue(bound['data']['changed'])
+        self.assertTrue(bound['data']['comparable'])
         stale = self.call('validate', code=3)
         codes = [item.get('code') for item in stale['data']['errors']]
         self.assertIn('VERDICT_HISTORY_CHANGED', codes)

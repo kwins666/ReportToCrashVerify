@@ -24,9 +24,9 @@ the branch contains Task 1–12 foundations and the Task 13 smoke test below.
 | Real Docker daemon, rootless isolation, mounts, UID mapping and cleanup | **NOT_RUN**: fake runners/simulators only. |
 | Real CMake/CTest run through a deployed controller | **NOT_RUN**: no deployed controller server or authenticated execution entry. |
 | Actual ASan/UBSan/LSan run and coverage collection from a real target | **NOT_RUN**: fixed-format fixtures only. |
-| Execution journal restart reconciliation | **INCOMPLETE**: journals and pending-work reports exist; no proven container-level reattachment after a fresh controller starts. |
-| Historical evidence comparisons in verdict logic | **INCOMPLETE**: isolated import/list/validation exists; it does not yet change the Judge decision. |
-| Full seven-dimension Judge derivation | **INCOMPLETE**: report projection is basic; several dimensions are not fully derived from persisted evidence. |
+| Execution journal restart reconciliation | **PARTIAL / NOT_RUN on real Docker**: a fresh executor can inspect/kill/remove a named, ownership-verified container using a persisted job record and never replays create/start. Simulated tests only; no deployed controller/service or live daemon acceptance. |
+| Historical evidence comparisons in verdict logic | **PARTIAL**: isolated import/list/validation and verdict freshness binding exist; historical records do not yet supply additional independent-review evidence to the Judge. |
+| Full seven-dimension Judge derivation | **PARTIAL**: the seven-dimension report projection exists; it is a derived summary of the existing final verdict rather than a new Judge rule engine. |
 | Native PDF export | **NOT_RUN**: browser print/“save as PDF” is only described. |
 | Manual browser, fresh-session v0.3 acceptance, blind-agent testing | **NOT_RUN**. |
 

@@ -294,6 +294,27 @@ fake backends in temporary HOMEs; verify each actual installation separately.
 
 ## Roles and honest outcomes
 
+### v0.3 development additions (offline only; no deployed controller)
+
+- `rtc plan --profile standard --run ID` validates a data-only engineering
+  plan and stores it; missing trusted catalog/config returns `MISSING_MATERIAL`
+  gaps. It never runs a build or test.
+- `rtc execute --plan-id ID --finding-id FIND-### --run ID --endpoint PATH`
+  and `rtc cancel ...` are controller requests. This repository has **no
+  deployed service**, so an absent/unreachable endpoint is `UNAVAILABLE`;
+  never report it as executed and never fall back to local execution.
+- `rtc history import --file PATH --run ID` and `rtc history list --run ID`
+  keep historical records in an isolated index. They are never current
+  dynamic evidence, never change the current budget/test counts, and a
+  history change makes an old verdict stale until `rtc verdict` is rerun.
+- `rtc report --locale zh-CN --run ID` writes a localized summary and one
+  detail page per Finding, with digests in the report manifest. `validate`
+  recomputes them; stale/tampered localized pages are rejected.
+- Real Docker/rootless isolation, real CMake/CTest, real sanitizer and
+  coverage capture remain **NOT_RUN**. Recovery journals support pending-work
+  reporting and a controller-side cleanup hook; a running service and
+  end-to-end restart acceptance are not yet deployed.
+
 Role briefs: [`agents/static-reviewer.md`](agents/static-reviewer.md),
 [`agents/test-reviewer.md`](agents/test-reviewer.md), and
 [`agents/judge.md`](agents/judge.md). They assume no platform-registered

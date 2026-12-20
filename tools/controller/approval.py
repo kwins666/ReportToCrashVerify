@@ -113,8 +113,9 @@ MAX_STATE_BYTES = 4 * 1024 * 1024
 KEY_BYTES = 32
 _HEX64_RE = re.compile(r'[0-9a-f]{64}\Z')
 _STATE_KEYS = frozenset({
-    'version', 'grants', 'leases', 'consumed', 'signature',
+    'version', 'grants', 'leases', 'consumed', 'attempts', 'owner_token', 'signature',
 })
+ATTEMPTS_SECTION = 'attempts'
 
 
 class ApprovalError(ValueError):
@@ -137,6 +138,7 @@ def _empty_state():
         'grants': {},
         'leases': {},
         'consumed': {},
+        'attempts': {},
     }
 
 
@@ -152,6 +154,8 @@ def _payload(state):
         'grants': state['grants'],
         'leases': state['leases'],
         'consumed': state['consumed'],
+        'attempts': state.get('attempts', {}),
+        'owner_token': state.get('owner_token'),
     }
 
 
@@ -192,7 +196,7 @@ def _strict_json_bytes(raw):
 
 def _verify_state_document(key, document):
     if (not isinstance(document, Mapping)
-            or set(document) != _STATE_KEYS):
+            or set(document) - _STATE_KEYS or not {'version', 'grants', 'leases', 'consumed', 'signature'}.issubset(document)):
         raise ApprovalError(
             'APPROVAL_STORE_TAMPERED',
             'approval store document has an invalid shape')
@@ -213,6 +217,9 @@ def _verify_state_document(key, document):
         'leases': document['leases'],
         'consumed': document['consumed'],
     }
+    for extra in ('attempts', 'owner_token'):
+        if extra in document:
+            payload[extra] = document[extra]
     try:
         expected = hmac.new(
             key, _canonical_bytes(payload), hashlib.sha256).hexdigest()
@@ -245,6 +252,20 @@ def _verify_state_document(key, document):
             raise ApprovalError(
                 'APPROVAL_STORE_TAMPERED',
                 'approval store consumption index is invalid')
+    if 'owner_token' in document:
+        token = document['owner_token']
+        if token is not None and (not isinstance(token, str) or re.fullmatch(r'owner-[0-9a-f]{32}', token) is None):
+            raise ApprovalError('APPROVAL_STORE_TAMPERED', 'approval store owner token is invalid')
+    if 'attempts' in document:
+        if not isinstance(document['attempts'], Mapping):
+            raise ApprovalError(
+                'APPROVAL_STORE_TAMPERED',
+                'approval store attempt index is invalid')
+        for attempt_id, attempt in document['attempts'].items():
+            if not isinstance(attempt_id, str) or not isinstance(attempt, Mapping):
+                raise ApprovalError(
+                    'APPROVAL_STORE_TAMPERED',
+                    'approval store attempt index is invalid')
     return copy.deepcopy(payload)
 
 
@@ -909,6 +930,136 @@ class ApprovalAuthority:
     @property
     def issuer(self):
         return self._issuer
+
+    def controller_owner_token(self):
+        """Return a stable owner token for Docker work controlled by this store.
+
+        It is deliberately read only through the signed controller backend;
+        the project workspace never supplies or reads this value directly.
+        """
+        def operation(state):
+            token = state.get('owner_token')
+            if isinstance(token, str) and re.fullmatch(r'owner-[0-9a-f]{32}', token):
+                return token, None
+            token = 'owner-' + secrets.token_hex(16)
+            state['owner_token'] = token
+            return token, state
+        return self._backend.transact(operation)
+
+    def get_attempt(self, job_id):
+        """Read one durable controller ownership record by project job id."""
+        if not isinstance(job_id, str) or re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
+            raise ApprovalError('INVALID_JOB_ID', 'job id is invalid')
+        def operation(state):
+            value = state.get('attempts', {}).get(job_id)
+            return (copy.deepcopy(value) if isinstance(value, Mapping) else None, None)
+        return self._backend.transact(operation)
+
+    def record_attempt(self, job_id, record, *, owner_token, lease_id=None):
+        """Persist the executor/container identity for a running project job.
+
+        This is a controller-side mutating operation, never called by rtk or
+        read from workspace input.  The caller supplies only paths/identities
+        produced by trusted controller components.  Replacing an existing
+        record for the same job is allowed only with the same owner token and
+        lease; a conflicting attempt must be reconciled, not overwritten.
+        """
+        if not isinstance(job_id, str) or not isinstance(record, Mapping):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION', 'attempt record is invalid')
+        if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
+            raise ApprovalError('INVALID_JOB_ID', 'job id is invalid')
+        if not isinstance(owner_token, str) or re.fullmatch(r'owner-[0-9a-f]{32}', owner_token) is None:
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION', 'owner token is invalid')
+        normalized = copy.deepcopy(dict(record))
+        if (normalized.get('job_id') != job_id
+                or normalized.get('run_id') is not None and not isinstance(normalized.get('run_id'), str)
+                or normalized.get('plan_id') is not None and not isinstance(normalized.get('plan_id'), str)):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION', 'attempt record is invalid')
+        if len(_canonical_bytes(normalized)) > 64 * 1024:
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION', 'attempt record is too large')
+        if normalized.get('resource_id') is not None and not (
+                isinstance(normalized.get('resource_id'), str)
+                and _HEX64_RE.fullmatch(normalized['resource_id'])):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION', 'attempt container id is invalid')
+        if normalized.get('container_name') is not None and not isinstance(normalized.get('container_name'), str):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION', 'attempt container name is invalid')
+        normalized['owner_token'] = owner_token
+        normalized['lease_id'] = lease_id
+        def operation(state):
+            attempts = state.setdefault('attempts', {})
+            previous = attempts.get(job_id)
+            if previous is not None:
+                if (not isinstance(previous, Mapping)
+                        or previous.get('owner_token') != owner_token):
+                    raise ApprovalError('ATTEMPT_CONFLICT',
+                                        'attempt ownership conflicts with an existing attempt')
+                same_attempt = previous.get('attempt_id') == normalized.get('attempt_id')
+                if same_attempt:
+                    if previous.get('lease_id') != lease_id:
+                        raise ApprovalError('ATTEMPT_CONFLICT',
+                                            'attempt lease conflicts with an existing attempt')
+                elif previous.get('state') == 'RECONCILED':
+                    # A reconciled tombstone proves the old resources are
+                    # gone; a later grant/lease may start a new attempt for the
+                    # same deterministic project job id.
+                    pass
+                elif previous.get('lease_id') != lease_id:
+                    raise ApprovalError('ATTEMPT_CONFLICT',
+                                        'attempt lease conflicts with an existing attempt')
+                else:
+                    no_resources = (previous.get('resource_id') is None
+                                    and not previous.get('owned_ids')
+                                    and not previous.get('remaining'))
+                    proven_clean = (previous.get('cleanup') == 'CLEAN'
+                                    and not previous.get('remaining'))
+                    clean_create_failure = (
+                        previous.get('cleanup') == 'NOT_APPLICABLE'
+                        and previous.get('state') == 'CREATE_FAILED'
+                        and no_resources)
+                    if not (proven_clean or clean_create_failure):
+                        # An unresolved attempt must be reconciled before
+                        # another attempt may take over the same job.
+                        raise ApprovalError('ATTEMPT_CONFLICT',
+                                            'an unresolved attempt already exists')
+            attempts[job_id] = normalized
+            return copy.deepcopy(normalized), state
+        return self._backend.transact(operation)
+
+    def reconcile_attempt(self, job_id, *, owner_token, attempt_id, lease_id):
+        """Mark one exact attempt reconciled, keeping a durable tombstone.
+
+        Compare-and-set on owner, attempt id and lease id prevents an old
+        journal from tombstoning a newer attempt for the same project job.
+        The tombstone is what makes repeated recovery provably idempotent: an
+        absent record means "never recorded", never "clean".
+        """
+        if not isinstance(job_id, str) or re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
+            raise ApprovalError('INVALID_JOB_ID', 'job id is invalid')
+        if not isinstance(owner_token, str) or re.fullmatch(r'owner-[0-9a-f]{32}', owner_token) is None:
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION', 'owner token is invalid')
+        if (not isinstance(attempt_id, str)
+                or re.fullmatch(r'job-[0-9a-f]{32}', attempt_id) is None
+                or not isinstance(lease_id, str) or not lease_id):
+            raise ApprovalError('INVALID_AUTHORITY_CONFIGURATION',
+                                'attempt identity is invalid')
+        def operation(state):
+            attempts = state.setdefault('attempts', {})
+            previous = attempts.get(job_id)
+            if not isinstance(previous, Mapping):
+                raise ApprovalError('ATTEMPT_NOT_FOUND', 'attempt ownership was not recorded')
+            if (previous.get('owner_token') != owner_token
+                    or previous.get('attempt_id') != attempt_id
+                    or previous.get('lease_id') != lease_id):
+                raise ApprovalError('ATTEMPT_CONFLICT',
+                                    'attempt ownership conflicts with an existing attempt')
+            updated = copy.deepcopy(dict(previous))
+            updated['state'] = 'RECONCILED'
+            updated['cleanup'] = 'CLEAN'
+            updated['remaining'] = []
+            updated['reconciled'] = True
+            attempts[job_id] = updated
+            return copy.deepcopy(updated), state
+        return self._backend.transact(operation)
 
     def issue_grant(self, plan, *, principal, actions, issued_at, expires_at,
                     scope=None, level=None, grant_id=None):

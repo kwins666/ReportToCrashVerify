@@ -308,12 +308,16 @@ class _JobRecord:
         self.current_executor = None
         self.current_prepared_id = None
         self.current_phase = None
+        self.current_attempt_number = None
+        self.current_attempt_total = None
         self.ledger = None
         self.terminal = False
         self.recipe_version = None
         self.recipe_commands_digest = None
         self.workspace_cleanup = None
         self.workspace = None
+        self.attempt_id = None
+        self.attempt_owner_token = None
         self.pending_cleanups = {}
         self.pending_terminal = None
 
@@ -360,6 +364,12 @@ class ExecutionJobs:
                 docker_options['runner'] = docker_runner_value
             if owner_token is not None:
                 docker_options['owner_token'] = owner_token
+            elif callable(getattr(self._authority, 'controller_owner_token', None)):
+                docker_options['owner_token'] = self._authority.controller_owner_token()
+            else:
+                # In-memory/test authorities cannot persist the token; a
+                # manager with a fresh random token must not claim recovery.
+                docker_options['owner_token'] = 'owner-' + secrets.token_hex(16)
             try:
                 docker_executor = DockerExecutor(**docker_options)
             except ExecutorError as exc:
@@ -379,6 +389,7 @@ class ExecutionJobs:
                                 label + ' executor interface is incomplete')
         self._build_executor = build_executor
         self._test_executor = test_executor
+        self._install_attempt_callbacks()
         try:
             registry = _recipes._validated_registry(recipes_registry)
         except _recipes.RecipeError as exc:
@@ -431,6 +442,7 @@ class ExecutionJobs:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._jobs = {}
+        self._attempt_jobs = {}
         self._jobs_dir = self._run_dir / 'execution' / 'jobs'
         self._workspaces_root = self._jobs_dir / 'workspaces'
         self._load_persisted_jobs()
@@ -759,7 +771,7 @@ class ExecutionJobs:
             raise JobsError('JOBS_REGISTRY_UNSAFE',
                             'job registry directory is unavailable or unsafe') from None
         for name in names:
-            if not name.endswith('.json'):
+            if not name.endswith('.json') or name.endswith('.runtime.json'):
                 continue
             job_id = name[:-5]
             if (re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None):
@@ -779,7 +791,7 @@ class ExecutionJobs:
             raise JobsError('JOBS_REGISTRY_UNSAFE',
                             'job registry directory is unavailable or unsafe') from None
         for name in names:
-            if not name.endswith('.json'):
+            if not name.endswith('.json') or name.endswith('.runtime.json'):
                 continue
             job_id = name[:-5]
             if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
@@ -1558,6 +1570,8 @@ class ExecutionJobs:
                 record.current_executor = executor
                 record.current_prepared_id = prepared.job_id
                 record.current_phase = phase
+                record.current_attempt_number = reservation.get('number')
+                record.current_attempt_total = reservation.get('total_number')
                 already_canceled = record.cancel_requested
             if already_canceled:
                 try:
@@ -1615,6 +1629,8 @@ class ExecutionJobs:
                 record.current_executor = None
                 record.current_prepared_id = None
                 record.current_phase = None
+                record.current_attempt_number = None
+                record.current_attempt_total = None
                 cancel_requested_during_run = record.cancel_requested
             run_result = self._sanitize_run_result(raw_run, prepared)
             status_res = run_result['status']
@@ -1780,6 +1796,30 @@ class ExecutionJobs:
             # cannot silently lose the only lock/marker owner.
             record.workspace_cleanup = 'CLEANUP_PENDING'
 
+    def _settle_attempt_authority(self, record):
+        """Write the reconciled tombstone before allowing journal removal."""
+        if not self._authority_attempts():
+            return True
+        try:
+            previous = self._authority.get_attempt(record.job_id)
+            if previous is None:
+                return True
+            # Bind the compare-and-set to the attempt this job record itself
+            # registered. Never tombstone a newer attempt discovered merely
+            # by re-reading the shared authority store.
+            attempt_id = getattr(record, 'attempt_id', None)
+            if not isinstance(attempt_id, str) or not attempt_id:
+                return False
+            owner_token = (getattr(record, 'attempt_owner_token', None)
+                           or (previous.get('owner_token')
+                               if isinstance(previous, Mapping) else None))
+            self._authority.reconcile_attempt(
+                record.job_id, owner_token=owner_token,
+                attempt_id=attempt_id, lease_id=record.lease_id)
+            return True
+        except Exception:
+            return False
+
     def _finalize_record(self, record, status, code, ok, ledger):
         with _job_registry_lock(record.job_id):
             self._cleanup_record_workspace(record)
@@ -1790,6 +1830,7 @@ class ExecutionJobs:
                 status = 'CLEANUP_PENDING'
                 code = 'WORKSPACE_CLEANUP_FAILED'
                 ok = False
+            persisted = False
             with self._condition:
                 if pending_terminal is not None:
                     record.pending_terminal = pending_terminal
@@ -1800,6 +1841,7 @@ class ExecutionJobs:
                 self._capture_budget(record, ledger)
                 try:
                     self._persist_record(record)
+                    persisted = True
                 except JobsError as exc:
                     # Do not return a completed snapshot when durable state could
                     # not be committed (for example a planted symlink or unsafe
@@ -1814,7 +1856,12 @@ class ExecutionJobs:
                     })
                 self._condition.notify_all()
         try:
-            if record.status in ('COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED', 'TIMEOUT', 'CANCELLED', 'BLOCKED'):
+            if (persisted and record.status in (
+                    'COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED',
+                    'TIMEOUT', 'CANCELLED', 'BLOCKED')
+                    and self._containers_proven_removed(record)
+                    and record.workspace_cleanup != 'CLEANUP_PENDING'
+                    and self._settle_attempt_authority(record)):
                 _journal.clear_journal(self._run_dir, record.job_id)
         except Exception:
             pass
@@ -2050,6 +2097,327 @@ class ExecutionJobs:
             if self._jobs.get(record.job_id) is record and not record.terminal:
                 del self._jobs[record.job_id]
                 self._condition.notify_all()
+
+    def _install_attempt_callbacks(self):
+        """Install the controller-owned durable ownership recorder."""
+        for executor in (self._build_executor, self._test_executor):
+            if isinstance(executor, DockerExecutor) and callable(
+                    getattr(executor, 'set_attempt_callback', None)):
+                executor.set_attempt_callback(
+                    lambda record, _executor=executor: self._record_attempt(record, _executor))
+
+    def _authority_attempts(self, authority=None):
+        candidate = authority or self._authority
+        for name in ('record_attempt', 'get_attempt', 'reconcile_attempt'):
+            if not callable(getattr(candidate, name, None)):
+                return False
+        return True
+
+    def _lookup_attempt_record(self, attempt_id):
+        if isinstance(attempt_id, str):
+            project_job_id = self._attempt_jobs.get(attempt_id)
+            if project_job_id is not None:
+                return self._jobs.get(project_job_id)
+        for record in self._jobs.values():
+            if (not record.terminal and record.current_executor is not None
+                    and isinstance(record.current_prepared_id, str)
+                    and record.current_prepared_id == attempt_id):
+                return record
+        return None
+
+    def _record_attempt(self, info, executor):
+        record = None
+        with self._condition:
+            record = self._lookup_attempt_record(info.get('job_id'))
+        if record is None:
+            raise JobsError('JOBS_REGISTRY_UNAVAILABLE',
+                            'attempt ownership job is unavailable')
+        if isinstance(info.get('job_id'), str):
+            self._attempt_jobs[info['job_id']] = record.job_id
+        record.attempt_owner_token = executor.owner_token
+        if (info.get('plan_id') != record.plan_id
+                or info.get('container_name') != 'rtc-' + str(info.get('job_id'))[4:]):
+            raise JobsError('RECOVERY_OWNERSHIP_UNAVAILABLE',
+                            'attempt ownership identity is inconsistent')
+        payload = {
+            'job_id': record.job_id,
+            'run_id': record.run_id,
+            'plan_id': record.plan_id,
+            'phase': info.get('phase'),
+            'container_name': info.get('container_name'),
+            'resource_id': info.get('resource_id'),
+            'owned_ids': list(info.get('owned_ids') or []),
+            'remaining': list(info.get('remaining') or []),
+            'state': info.get('state'),
+            'cleanup': info.get('cleanup'),
+            'started': bool(info.get('started')),
+            'owner_token': executor.owner_token,
+        }
+        payload['attempt_id'] = info.get('job_id')
+        payload['attempt_number'] = record.current_attempt_number
+        payload['attempt_total'] = record.current_attempt_total
+        workspace_handle = getattr(record, 'workspace', None)
+        lock_identity = getattr(workspace_handle, '_lock_identity', None)
+        payload['workspace_lock'] = (
+            {'dev': lock_identity[0], 'ino': lock_identity[1]}
+            if isinstance(lock_identity, tuple) and len(lock_identity) == 2
+            and all(type(item) is int for item in lock_identity) else None)
+        try:
+            self._authority.record_attempt(
+                record.job_id, payload,
+                owner_token=executor.owner_token,
+                lease_id=record.lease_id)
+            with self._condition:
+                record.attempt_id = payload['attempt_id']
+            _journal.bind_attempt(
+                self._run_dir, record.job_id,
+                attempt_id=payload['attempt_id'],
+                attempt_number=payload.get('attempt_number'),
+                lease_id=record.lease_id, plan_id=record.plan_id,
+                phase=payload.get('phase'))
+        except Exception as exc:
+            raise JobsError('RECOVERY_OWNERSHIP_UNAVAILABLE',
+                            'attempt ownership could not be persisted') from None
+
+    def recover(self, *, job_id):
+        """Explicitly reconcile one interrupted job after a process restart.
+
+        The recovery journal v2, signed attempt ownership record and held
+        workspace lock must all name the same run, plan, lease, phase and
+        attempt.  Evidence of mismatch remains pending and issues no Docker
+        command.  Recovery never creates, starts or reserves budget for work.
+        """
+        if not isinstance(job_id, str) or re.fullmatch(
+                r'job-[0-9a-f]{32}', job_id) is None:
+            return self._denial('REJECTED', 'INVALID_REQUEST')
+        journal_doc = None
+        try:
+            journal_doc = _journal.read_journal(self._run_dir, job_id)
+        except Exception as exc:
+            code = getattr(exc, 'code', 'RECOVERY_JOURNAL_INVALID')
+            if code == 'RECOVERY_JOURNAL_MISSING':
+                try:
+                    if self._authority_attempts():
+                        tombstone = self._authority.get_attempt(job_id)
+                        if (isinstance(tombstone, Mapping)
+                                and tombstone.get('state') == 'RECONCILED'
+                                and tombstone.get('reconciled') is True):
+                            return {'job_id': job_id, 'cleanup': 'CLEAN',
+                                    'reconciled': True, 'code': 'CANCELED',
+                                    'executing': False}
+                except Exception:
+                    pass
+                return {'job_id': job_id, 'cleanup': 'NOT_APPLICABLE',
+                        'reconciled': False, 'code': 'RECOVERY_JOURNAL_MISSING'}
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': code}
+        if journal_doc.get('schema_version') != _journal.JOURNAL_SCHEMA_VERSION:
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'RECOVERY_JOURNAL_UNSUPPORTED'}
+        if not self._authority_attempts():
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        try:
+            record = self._authority.get_attempt(job_id)
+        except Exception:
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        if not isinstance(record, Mapping):
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        attempt_id = record.get('attempt_id')
+        lock_binding = record.get('workspace_lock')
+        if (not isinstance(lock_binding, Mapping)
+                or type(lock_binding.get('dev')) is not int
+                or type(lock_binding.get('ino')) is not int):
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        owner_tokens = {
+            getattr(self._build_executor, 'owner_token', None),
+            getattr(self._test_executor, 'owner_token', None),
+        }
+        if (record.get('job_id') != job_id
+                or not isinstance(attempt_id, str)
+                or re.fullmatch(r'job-[0-9a-f]{32}', attempt_id) is None
+                or journal_doc.get('attempt_id') != attempt_id
+                or record.get('plan_id') != journal_doc.get('plan_id')
+                or record.get('lease_id') != journal_doc.get('lease_id')
+                or record.get('run_id') != journal_doc.get('run_id')
+                or record.get('phase') != journal_doc.get('phase')
+                or record.get('attempt_number') != journal_doc.get('attempt_number')
+                or record.get('owner_token') not in owner_tokens):
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        if (record.get('state') == 'RECONCILED'
+                and record.get('reconciled') is True):
+            try:
+                _journal.clear_journal(self._run_dir, job_id)
+            except Exception:
+                return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                        'reconciled': False,
+                        'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
+            return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
+                    'code': 'CANCELED', 'executing': False}
+        resource_id = record.get('resource_id')
+        container_name = record.get('container_name')
+        if (not isinstance(resource_id, str)
+                and not isinstance(container_name, str)):
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        executor = self._test_executor if record.get('phase') == 'test' else self._build_executor
+        if (not isinstance(executor, DockerExecutor)
+                or record.get('owner_token') != executor.owner_token):
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        # If all workspace metadata is absent, never create a replacement
+        # lock and never call Docker. Only a trusted record that proves there
+        # is no container/resource left may complete its tombstone directly.
+        workspaces_root = self._jobs_dir / 'workspaces'
+        workspace_path = workspaces_root / job_id
+        marker_path = _workspace.marker_path(workspaces_root, job_id)
+        lock_path = _workspace.lock_path(workspaces_root, job_id)
+        any_workspace_artifacts = (
+            os.path.lexists(workspace_path)
+            or os.path.lexists(marker_path)
+            or os.path.lexists(lock_path))
+        if not any_workspace_artifacts:
+            remaining = record.get('remaining')
+            proven_clean = (record.get('cleanup') == 'CLEAN'
+                            and isinstance(remaining, list) and not remaining)
+            proven_no_resource = (
+                record.get('state') == 'CREATE_FAILED'
+                and record.get('cleanup') == 'NOT_APPLICABLE'
+                and record.get('resource_id') is None
+                and isinstance(record.get('owned_ids'), list)
+                and not record.get('owned_ids')
+                and isinstance(remaining, list) and not remaining)
+            if not (proven_clean or proven_no_resource):
+                return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                        'reconciled': False, 'code': 'WORKSPACE_UNAVAILABLE'}
+            try:
+                self._authority.reconcile_attempt(
+                    job_id, owner_token=executor.owner_token,
+                    attempt_id=record.get('attempt_id'),
+                    lease_id=record.get('lease_id'))
+                _journal.clear_journal(self._run_dir, job_id)
+            except Exception:
+                return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                        'reconciled': False,
+                        'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
+            return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
+                    'code': 'CANCELED', 'executing': False,
+                    'workspace_cleanup': 'CLEAN'}
+        # Acquire (and hold) the private workspace lock BEFORE any inspect,
+        # kill or rm. A live old controller therefore cannot have its active
+        # container removed by a second recovery instance.
+        if not os.path.lexists(workspaces_root):
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'WORKSPACE_UNAVAILABLE'}
+        try:
+            workspace_guard = _workspace.BuildWorkspace.reclaim(
+                workspaces_root, job_id=job_id,
+                plan_id=record.get('plan_id'), run_id=record.get('run_id'),
+                owner_token=executor.owner_token,
+                expected_lock_identity=(lock_binding['dev'], lock_binding['ino']))
+        except _workspace.WorkspaceError as exc:
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False,
+                    'code': _safe_code(exc.code, 'WORKSPACE_CLEANUP_FAILED')}
+        except Exception:
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'WORKSPACE_CLEANUP_FAILED'}
+        try:
+            return self._reconcile_verified_attempt(
+                job_id, record, executor, workspace_guard)
+        finally:
+            if workspace_guard is not None:
+                workspace_guard._release_lock(unlink=False)
+
+    def _reconcile_verified_attempt(self, job_id, record, executor,
+                                    workspace_guard):
+        """Docker/worktree cleanup after all trusted bindings were checked."""
+        resource_id = record.get('resource_id')
+        container_name = record.get('container_name')
+        try:
+            plan, _ = self._resolve_plan(record.get('plan_id'))
+            if isinstance(resource_id, str):
+                raw = executor.reconcile_recorded_container(
+                    job_id=job_id, plan=plan, owner_token=executor.owner_token,
+                    resource_id=resource_id, container_name=container_name,
+                    attempt_id=record.get('attempt_id'))
+            else:
+                probe = executor.inspect_named_pending(
+                    job_id=job_id, plan=plan, owner_token=executor.owner_token,
+                    container_name=container_name, attempt_id=record.get('attempt_id'))
+                if (not isinstance(probe, Mapping)
+                        or probe.get('code') is not None
+                        or not isinstance(probe.get('resource_ids'), list)
+                        or len(probe.get('resource_ids')) != 1
+                        or not _RESOURCE_ID_RE.fullmatch(probe['resource_ids'][0])):
+                    return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                            'reconciled': False,
+                            'code': (probe.get('code') if isinstance(probe, Mapping)
+                                     else None) or 'OWNERSHIP_UNVERIFIED'}
+                candidate = probe['resource_ids'][0]
+                updated = copy.deepcopy(dict(record))
+                updated['resource_id'] = candidate
+                updated['owned_ids'] = [candidate]
+                updated['remaining'] = [candidate]
+                self._authority.record_attempt(
+                    job_id, updated, owner_token=executor.owner_token,
+                    lease_id=record.get('lease_id'))
+                record = updated
+                resource_id = candidate
+                raw = executor.reconcile_recorded_container(
+                    job_id=job_id, plan=plan, owner_token=executor.owner_token,
+                    resource_id=resource_id, container_name=container_name,
+                    attempt_id=record.get('attempt_id'))
+        except Exception:
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        cleanup = raw.get('cleanup') if isinstance(raw, Mapping) else 'CLEANUP_PENDING'
+        if cleanup != 'CLEAN':
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False,
+                    'code': raw.get('code') if isinstance(raw, Mapping) else 'CLEANUP_FAILED'}
+        # Record the proven removal before touching the workspace so a crash
+        # during workspace cleanup resumes from a verified, absent container.
+        updated = copy.deepcopy(dict(record))
+        updated['resource_id'] = resource_id
+        updated['owned_ids'] = list(raw.get('resource_ids') or [resource_id])
+        updated['remaining'] = []
+        updated['cleanup'] = 'CLEAN'
+        try:
+            self._authority.record_attempt(
+                job_id, updated, owner_token=executor.owner_token,
+                lease_id=record.get('lease_id'))
+            record = updated
+        except Exception:
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        # Container removal is proven. The recovery guard acquired the
+        # workspace lock before any Docker side effect and still holds it.
+        workspace_cleanup = 'NOT_APPLICABLE'
+        if workspace_guard is not None:
+            try:
+                workspace_cleanup = workspace_guard.cleanup()
+            except Exception:
+                workspace_cleanup = 'CLEANUP_PENDING'
+            if workspace_cleanup != 'CLEAN':
+                return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                        'reconciled': False, 'code': 'WORKSPACE_CLEANUP_FAILED'}
+        try:
+            self._authority.reconcile_attempt(
+                job_id, owner_token=executor.owner_token,
+                attempt_id=record.get('attempt_id'),
+                lease_id=record.get('lease_id'))
+            _journal.clear_journal(self._run_dir, job_id)
+        except Exception:
+            return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                    'reconciled': False, 'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
+        return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
+                'code': 'CANCELED', 'executing': False,
+                'workspace_cleanup': workspace_cleanup}
 
     def _execute_new_job(self, record, frozen, plan_dict, recipe,
                          finding_ids, *, principal, now, mode, gate_request):
@@ -2371,8 +2739,10 @@ class ExecutionJobs:
                     record.ok = False
                     if record.workspace_cleanup not in (None, 'CLEAN'):
                         record.workspace_cleanup = 'CLEANUP_PENDING'
+                state_persisted = False
                 try:
                     self._persist_record(record)
+                    state_persisted = True
                 except JobsError as exc:
                     code_value = _safe_code(exc.code,
                                             'JOBS_REGISTRY_UNAVAILABLE')
@@ -2384,6 +2754,16 @@ class ExecutionJobs:
                         'message': 'reconciled job state could not be persisted',
                     })
                 self._condition.notify_all()
+            if (state_persisted and record.status in (
+                    'COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED',
+                    'TIMEOUT', 'CANCELLED', 'BLOCKED')
+                    and not getattr(record, 'pending_cleanups', None)
+                    and record.workspace_cleanup != 'CLEANUP_PENDING'):
+                if self._settle_attempt_authority(record):
+                    try:
+                        _journal.clear_journal(self._run_dir, record.job_id)
+                    except Exception:
+                        pass
             return self._snapshot(record)
 
     # ------------------------------------------------------------------

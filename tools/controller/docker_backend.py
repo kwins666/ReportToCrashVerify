@@ -632,6 +632,14 @@ class DockerExecutor(Executor):
         self._probe_timeout = probe_timeout
         self._jobs = {}
         self._lock = threading.RLock()
+        self._attempt_callback = None
+
+    def set_attempt_callback(self, callback):
+        """Install a trusted controller callback for durable ownership logging."""
+        if callback is not None and not callable(callback):
+            raise ExecutorError('INVALID_BACKEND_CONFIGURATION',
+                                'attempt callback must be callable')
+        self._attempt_callback = callback
 
     @property
     def is_real_runner(self):
@@ -1445,6 +1453,7 @@ class DockerExecutor(Executor):
             record['cleanup'] = 'CLEAN'
             record['cleanup_code'] = None
             record['kill_pending'] = False
+            self._record_attempt_identity(record)
             return 'CLEAN', None
         if kind != 'ok' or not _ownership_matches(
                 document, resource_id=resource_id,
@@ -1466,6 +1475,7 @@ class DockerExecutor(Executor):
             record['cleanup'] = 'CLEAN'
             record['cleanup_code'] = None
             record['kill_pending'] = False
+            self._record_attempt_identity(record)
             return 'CLEAN', None
         record['cleanup'] = 'CLEANUP_PENDING'
         record['cleanup_code'] = 'CLEANUP_FAILED'
@@ -1606,6 +1616,7 @@ class DockerExecutor(Executor):
                     cleanup='CLEAN', enforcement=NOT_VERIFIED_ENFORCEMENT,
                     step_skipped=True)
             record['state'] = 'CREATING'
+            self._record_attempt_identity(record)
 
         # docker create -------------------------------------------------
         kind, result = self._invoke(job.create_argv, self._control_timeout)
@@ -1635,6 +1646,7 @@ class DockerExecutor(Executor):
                         record['cleanup'] = 'CLEAN'
                         record['cleanup_code'] = None
                         record['remaining'] = []
+                        self._record_attempt_identity(record)
                         return self._result(
                             'CANCELED', code='CANCELED', ok=True,
                             outcome='CANCELED', outcome_code='CANCELED',
@@ -1644,6 +1656,7 @@ class DockerExecutor(Executor):
                     record['outcome'] = 'CREATE_FAILED'
                     record['outcome_code'] = 'CREATE_FAILED'
                     record['cleanup'] = 'NOT_APPLICABLE'
+                    self._record_attempt_identity(record)
                     return self._result(
                         'CREATE_FAILED', code='CREATE_FAILED', ok=False,
                         outcome='CREATE_FAILED', outcome_code='CREATE_FAILED',
@@ -1665,6 +1678,7 @@ class DockerExecutor(Executor):
                     record['state'] = 'CLEANUP_PENDING'
                     record['outcome'] = 'CREATE_FAILED'
                     record['outcome_code'] = 'OWNERSHIP_UNVERIFIED'
+                self._record_attempt_identity(record)
                 return self._result(
                     'CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED', ok=False,
                     outcome=record['outcome'], outcome_code=record['outcome_code'],
@@ -1674,6 +1688,7 @@ class DockerExecutor(Executor):
             record['owned_ids'] = [resource_id]
             record['remaining'] = [resource_id]
             record['state'] = 'CREATED'
+            self._record_attempt_identity(record)
             if adopted:
                 record['verified'] = True
             if record['cancel_requested']:
@@ -2005,67 +2020,115 @@ class DockerExecutor(Executor):
                 remaining=list(record['remaining']), cleanup='CLEANUP_PENDING',
                 reconciled=True, enforcement=enforcement)
 
-    def reconcile_unknown_operation(self, *, job_id, plan, limits, snapshot_dir,
-                                    owner_token=None, uid=None, gid=None,
-                                    workspace_dir=None):
-        """Reclaim a named container after controller restart without replay.
+    def _record_attempt_identity(self, record, *, phase=None):
+        """Notify the trusted controller of the attempt and actual container."""
+        callback = self._attempt_callback
+        if not callable(callback):
+            return
+        callback(record=self._owned_attempt_record(record, phase=phase))
 
-        Only a container whose actual name, managed marker, job id, plan id
-        and owner token all match is considered.  The deterministic container
-        name is ``rtc-<job_id without job->``.  Missing is not proven absent
-        when inspect itself is unavailable; in that case cleanup stays pending.
-        No create, start or wait is ever issued here.
+    @staticmethod
+    def _owned_attempt_record(record, *, phase=None):
+        return {
+            'job_id': record['job_id'],
+            'plan_id': record['plan'].plan_id,
+            'phase': phase or record.get('recipe_phase'),
+            'container_name': record['name'],
+            'resource_id': record.get('resource_id'),
+            'owned_ids': list(record.get('owned_ids', [])),
+            'remaining': list(record.get('remaining', [])),
+            'state': record.get('state'),
+            'cleanup': record.get('cleanup'),
+            'started': bool(record.get('started')),
+        }
+
+    def inspect_named_pending(self, *, job_id, plan, owner_token,
+                              container_name, attempt_id):
+        """Verify a pending name without deleting it or guessing from job_id.
+
+        The name must belong to the persisted attempt id and every Docker
+        ownership/plan label must match.  A missing name after a possibly
+        in-flight create is *unverified*, never proof of absence; the returned
+        container id must be persisted by the controller before removal.
         """
-        try:
-            token = owner_token if owner_token is not None else self.owner_token
-            expected_name = 'rtc-' + job_id[4:]
-            kind, doc = self._inspect_container(expected_name)
-            if kind == 'missing':
-                return self._result('CANCELED', code='CANCELED', ok=True,
-                                    outcome='CANCELED', outcome_code='CANCELED',
-                                    job_id=job_id, cleanup='CLEAN', reconciled=True,
-                                    executing=False)
-            if kind != 'ok':
-                return self._result(
-                    'CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED', ok=False,
-                    job_id=job_id, cleanup='CLEANUP_PENDING', reconciled=True,
-                    remaining_resource_ids=[])
-            container_id = doc.get('Id')
-            if (not isinstance(container_id, str)
-                    or not _HEX64_RE.fullmatch(container_id)):
-                return self._result('CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED',
-                                    ok=False, cleanup='CLEANUP_PENDING', job_id=job_id)
-            if not _ownership_matches(
-                    doc, resource_id=container_id, owner_token=token,
-                    job_id=job_id, plan_id=plan.plan_id,
-                    container_name=expected_name):
-                return self._result('CLEANUP_PENDING', code='OWNERSHIP_MISMATCH',
-                                    ok=False, cleanup='CLEANUP_PENDING', job_id=job_id)
-            # Kill only a running owned container, then remove it; never start.
-            state = doc.get('State')
-            running = bool(isinstance(state, Mapping) and state.get('Running') is True)
-            if running:
-                killed = self._invoke((self._docker, 'kill', '--signal=KILL', container_id),
-                                      self._control_timeout)
-                if killed[0] != 'ok' or killed[1].returncode != 0:
-                    return self._result('CLEANUP_PENDING', code='CLEANUP_FAILED',
-                                        ok=False, cleanup='CLEANUP_PENDING',
-                                        remaining_resource_ids=[container_id],
-                                        resource_ids=[container_id], job_id=job_id)
-            removed = self._invoke((self._docker, 'rm', '--force', container_id),
-                                   self._control_timeout)
-            if removed[0] != 'ok' or removed[1].returncode != 0:
-                return self._result('CLEANUP_PENDING', code='CLEANUP_FAILED',
-                                    ok=False, cleanup='CLEANUP_PENDING',
-                                    remaining_resource_ids=[container_id],
-                                    resource_ids=[container_id], job_id=job_id)
+        expected = ('rtc-' + attempt_id[4:]
+                    if isinstance(attempt_id, str) and _JOB_ID_RE.fullmatch(attempt_id)
+                    else None)
+        if container_name != expected or not isinstance(job_id, str):
+            return self._result('CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED',
+                                ok=False, job_id=job_id, cleanup='CLEANUP_PENDING')
+        kind, document = self._inspect_container(container_name)
+        if kind == 'missing':
+            return self._result('CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED',
+                                ok=False, job_id=job_id, cleanup='CLEANUP_PENDING')
+        if kind != 'ok':
+            return self._result('CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED',
+                                ok=False, job_id=job_id, cleanup='CLEANUP_PENDING')
+        candidate = document.get('Id')
+        if (not isinstance(candidate, str) or not _HEX64_RE.fullmatch(candidate)
+                or not _ownership_matches(
+                    document, resource_id=candidate, owner_token=owner_token,
+                    job_id=attempt_id, plan_id=plan.plan_id,
+                    container_name=container_name)):
+            return self._result('CLEANUP_PENDING', code='OWNERSHIP_MISMATCH',
+                                ok=False, job_id=job_id, cleanup='CLEANUP_PENDING')
+        return self._result('VERIFIED', code=None, ok=True, job_id=job_id,
+                            cleanup='NOT_APPLICABLE', resource_ids=[candidate],
+                            remaining_resource_ids=[])
+
+    def reconcile_recorded_container(self, *, job_id, plan, owner_token,
+                                      resource_id, container_name, attempt_id):
+        """Reconcile one persisted Docker container identity after restart.
+
+        Unlike the legacy name-based helper, this requires the actual container
+        id recorded by the trusted controller.  It checks the id, name, owner
+        token, job id and plan id before acting.  A missing container is clean;
+        an unverifiable one remains pending and is never removed by name.
+        """
+        expected_name = 'rtc-' + str(attempt_id)[4:] if isinstance(attempt_id, str) else None
+        if (not isinstance(resource_id, str) or _HEX64_RE.fullmatch(resource_id) is None
+                or container_name != expected_name
+                or not isinstance(attempt_id, str)
+                or _JOB_ID_RE.fullmatch(attempt_id) is None):
+            return self._result('CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED',
+                                ok=False, job_id=job_id,
+                                cleanup='CLEANUP_PENDING', reconciled=False,
+                                remaining_resource_ids=[])
+        kind, document = self._inspect_container(resource_id)
+        if kind == 'missing':
             return self._result('CANCELED', code='CANCELED', ok=True,
                                 outcome='CANCELED', outcome_code='CANCELED',
                                 job_id=job_id, cleanup='CLEAN', reconciled=True,
-                                resource_ids=[container_id], executing=False)
-        except Exception:
+                                resource_ids=[resource_id], remaining_resource_ids=[])
+        if kind != 'ok' or not _ownership_matches(
+                document, resource_id=resource_id, owner_token=owner_token,
+                job_id=attempt_id, plan_id=plan.plan_id,
+                container_name=container_name):
+            return self._result('CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED',
+                                ok=False, job_id=job_id,
+                                cleanup='CLEANUP_PENDING', reconciled=False,
+                                resource_ids=[resource_id],
+                                remaining_resource_ids=[resource_id])
+        state = document.get('State')
+        if isinstance(state, Mapping) and state.get('Running') is True:
+            killed = self._invoke((self._docker, 'kill', '--signal=KILL', resource_id),
+                                  self._control_timeout)
+            if killed[0] != 'ok' or killed[1].returncode != 0:
+                return self._result('CLEANUP_PENDING', code='CLEANUP_FAILED',
+                                    ok=False, cleanup='CLEANUP_PENDING',
+                                    job_id=job_id, resource_ids=[resource_id],
+                                    remaining_resource_ids=[resource_id])
+        removed = self._invoke((self._docker, 'rm', '--force', '--volumes', resource_id),
+                               self._control_timeout)
+        if removed[0] != 'ok' or removed[1].returncode != 0:
             return self._result('CLEANUP_PENDING', code='CLEANUP_FAILED', ok=False,
-                                cleanup='CLEANUP_PENDING', job_id=job_id)
+                                cleanup='CLEANUP_PENDING', job_id=job_id,
+                                resource_ids=[resource_id],
+                                remaining_resource_ids=[resource_id])
+        return self._result('CANCELED', code='CANCELED', ok=True,
+                            outcome='CANCELED', outcome_code='CANCELED',
+                            job_id=job_id, cleanup='CLEAN', reconciled=True,
+                            resource_ids=[resource_id], remaining_resource_ids=[])
 
 
 # Convenient explicit alias used by controller composition code.

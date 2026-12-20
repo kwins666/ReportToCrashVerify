@@ -24,6 +24,7 @@ ACTIVE_STATES = frozenset({
     'CLEANUP_PENDING', 'CANCEL_REQUESTED',
 })
 RECOVERY_MARKER = 'runtime-recovery.json'
+JOURNAL_SCHEMA_VERSION = 2
 
 
 class ExecutionRecoveryError(ValueError):
@@ -71,37 +72,15 @@ def read_journal(run_dir, job_id: str) -> dict:
         doc = json.loads(path.read_bytes().decode('utf-8'))
     except (OSError, ValueError, UnicodeError) as exc:
         raise ExecutionRecoveryError('RECOVERY_JOURNAL_INVALID', 'recovery journal is invalid') from exc
-    if (not isinstance(doc, Mapping) or doc.get('schema_version') != 1
+    if (not isinstance(doc, Mapping)
+            or doc.get('schema_version') not in (1, JOURNAL_SCHEMA_VERSION)
             or doc.get('job_id') != job_id or doc.get('run_id') != Path(run_dir).name
             or not isinstance(doc.get('state'), str)):
         raise ExecutionRecoveryError('RECOVERY_JOURNAL_INVALID', 'recovery journal is inconsistent')
     return doc
 
 
-def write_journal(run_dir, job_id: str, *, state: str, plan_id: str | None = None,
-                  lease_id: str | None = None, phase: str | None = None,
-                  containers: tuple = (), workspace_id: str | None = None) -> dict:
-    """Persist a bounded, private intent record before doing external work.
-
-    The record holds identifiers only, never commands, report text or tokens.
-    Callers use it to reconcile after restart.  Missing state never fabricates
-    evidence.  A stale record is left on disk until a recovery call classifies
-    it; no destructive rewrite happens here.
-    """
-    if state not in ACTIVE_STATES:
-        raise ExecutionRecoveryError('INVALID_RECOVERY_STATE', 'recovery state is invalid')
-    path = journal_path(run_dir, job_id)
-    if not _private_dir(path.parent):
-        raise ExecutionRecoveryError('RECOVERY_JOURNAL_UNSAFE', 'job directory is missing or unsafe')
-    doc = {
-        'schema_version': 1, 'kind': 'rtc-project-job-recovery',
-        'job_id': job_id, 'run_id': Path(run_dir).name,
-        'state': state, 'plan_id': plan_id, 'lease_id': lease_id,
-        'phase': phase,
-        'containers': [str(item) for item in containers],
-        'workspace_id': workspace_id,
-        'resume_allowed': False,
-    }
+def _save_journal(path: Path, doc: dict) -> None:
     data = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8') + b'\n'
     fd, temp = tempfile.mkstemp(prefix='.recovery-', suffix='.tmp', dir=str(path.parent))
     try:
@@ -117,6 +96,63 @@ def write_journal(run_dir, job_id: str, *, state: str, plan_id: str | None = Non
         except OSError:
             pass
         raise
+
+
+def write_journal(run_dir, job_id: str, *, state: str, plan_id: str | None = None,
+                  lease_id: str | None = None, phase: str | None = None,
+                  containers: tuple = (), workspace_id: str | None = None,
+                  attempt_id: str | None = None,
+                  attempt_number: int | None = None) -> dict:
+    """Persist a bounded, private intent record before doing external work.
+
+    The record holds identifiers only, never commands, report text or tokens.
+    Callers use it to reconcile after restart.  Missing state never fabricates
+    evidence.  A stale record is left on disk until a recovery call classifies
+    it; no destructive rewrite happens here.
+    """
+    if state not in ACTIVE_STATES:
+        raise ExecutionRecoveryError('INVALID_RECOVERY_STATE', 'recovery state is invalid')
+    path = journal_path(run_dir, job_id)
+    if not _private_dir(path.parent):
+        raise ExecutionRecoveryError('RECOVERY_JOURNAL_UNSAFE', 'job directory is missing or unsafe')
+    doc = {
+        'schema_version': JOURNAL_SCHEMA_VERSION, 'kind': 'rtc-project-job-recovery',
+        'job_id': job_id, 'run_id': Path(run_dir).name,
+        'state': state, 'plan_id': plan_id, 'lease_id': lease_id,
+        'phase': phase,
+        'attempt_id': attempt_id,
+        'attempt_number': attempt_number,
+        'containers': [str(item) for item in containers],
+        'workspace_id': workspace_id,
+        'resume_allowed': False,
+    }
+    _save_journal(path, doc)
+    return doc
+
+
+def bind_attempt(run_dir, job_id: str, *, attempt_id: str,
+                 attempt_number: int | None, lease_id: str | None,
+                 plan_id: str | None, phase: str | None) -> dict:
+    """Bind one durable Docker attempt to its v2 recovery journal.
+
+    The binding is conditional on the same run, lease, plan and phase.  A
+    newer attempt may replace an older attempt id only within that same
+    lease/phase (a controlled retry); a stale lease or phase is rejected.
+    """
+    if (not isinstance(attempt_id, str)
+            or re.fullmatch(r'job-[0-9a-f]{32}', attempt_id) is None):
+        raise ExecutionRecoveryError('INVALID_ATTEMPT_ID', 'attempt identifier is invalid')
+    doc = read_journal(run_dir, job_id)
+    if doc.get('schema_version') != JOURNAL_SCHEMA_VERSION:
+        raise ExecutionRecoveryError('RECOVERY_JOURNAL_UNVERSIONED',
+                                     'legacy recovery journal is not identity-bound')
+    if (doc.get('lease_id') != lease_id or doc.get('plan_id') != plan_id
+            or doc.get('phase') != phase):
+        raise ExecutionRecoveryError('RECOVERY_JOURNAL_BINDING_MISMATCH',
+                                     'attempt does not match its recovery journal')
+    doc['attempt_id'] = attempt_id
+    doc['attempt_number'] = attempt_number
+    _save_journal(journal_path(run_dir, job_id), doc)
     return doc
 
 
@@ -180,34 +216,6 @@ def reconcile_after_restart(run_dir, *, jobs=None, now=None) -> dict:
     return report
 
 
-def reconcile_with_executor(run_dir, *, job_id, executor, plan, limits,
-                            workspace_root=None, now=None) -> dict:
-    """Reclaim only a container for a journaled job after a controller restart.
-
-    ``executor`` must be a DockerExecutor.  No plan execution, create, start
-    or budget reset is performed.  A missing journal is not authorization to
-    touch a container.  The function is idempotent; pending cleanup remains
-    visible and can be retried.
-    """
-    from tools.controller.docker_backend import DockerExecutor
-    if type(executor) is not DockerExecutor:
-        raise ExecutionRecoveryError('UNTRUSTED_EXECUTOR', 'a Docker executor is required')
-    doc = read_journal(run_dir, job_id)
-    if doc.get('state') not in ('BUILDING', 'TESTING', 'CANCEL_REQUESTED',
-                                 'AWAITING_APPROVAL', 'PREPARING', 'COLLECTING'):
-        raise ExecutionRecoveryError('RECOVERY_STATE_INVALID', 'journal state cannot be reconciled')
-    result = executor.reconcile_unknown_operation(
-        job_id=job_id, plan=plan, limits=limits,
-        snapshot_dir=str(Path(run_dir) / 'execution' / 'snapshots' /
-                         str(plan.source_sha256).split(':', 1)[-1]),
-        owner_token=executor.owner_token)
-    code = result.get('cleanup')
-    if code == 'CLEAN':
-        clear_journal(run_dir, job_id)
-    return {'job_id': job_id, 'cleanup': code, 'reconciled': code == 'CLEAN',
-            'code': result.get('code'), 'executing': False}
-
-
-__all__ = ['ExecutionRecoveryError', 'ACTIVE_STATES', 'read_journal',
-           'write_journal', 'clear_journal', 'pending_recovery',
-           'reconcile_after_restart', 'reconcile_with_executor', 'journal_path']
+__all__ = ['ExecutionRecoveryError', 'ACTIVE_STATES', 'JOURNAL_SCHEMA_VERSION',
+           'read_journal', 'write_journal', 'bind_attempt', 'clear_journal',
+           'pending_recovery', 'reconcile_after_restart', 'journal_path']

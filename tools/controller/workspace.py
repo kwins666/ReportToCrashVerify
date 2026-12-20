@@ -203,7 +203,8 @@ class BuildWorkspace:
     """One locked, marked, controller-owned bind-mount workspace for a job."""
 
     def __init__(self, *, workspaces_root, job_id, plan_id, run_id,
-                 owner_token, path, marker, lock_fd, dir_identity):
+                 owner_token, path, marker, lock_fd, dir_identity,
+                 lock_identity=None):
         self.workspaces_root = Path(workspaces_root)
         self.job_id = job_id
         self.plan_id = plan_id
@@ -214,6 +215,7 @@ class BuildWorkspace:
         self.lock_path = lock_path(self.workspaces_root, job_id)
         self._lock_fd = lock_fd
         self._dir_identity = dir_identity
+        self._lock_identity = lock_identity
         self._cleaned = False
 
     @classmethod
@@ -251,6 +253,8 @@ class BuildWorkspace:
                 pass
             raise WorkspaceError('WORKSPACE_IN_USE',
                                  'workspace lock is already held') from None
+        lock_info = os.fstat(lock_fd)
+        lock_identity = (lock_info.st_dev, lock_info.st_ino)
         try:
             try:
                 os.mkdir(path, WORKSPACE_DIR_MODE)
@@ -290,7 +294,8 @@ class BuildWorkspace:
                 workspaces_root=root, job_id=job_id, plan_id=plan_id,
                 run_id=run_id, owner_token=owner_token, path=path,
                 marker=marker, lock_fd=lock_fd,
-                dir_identity=(info.st_dev, info.st_ino))
+                dir_identity=(info.st_dev, info.st_ino),
+                lock_identity=lock_identity)
         except BaseException:
             try:
                 os.close(lock_fd)
@@ -304,6 +309,172 @@ class BuildWorkspace:
             for leftover in (marker, lock):
                 try:
                     os.unlink(leftover)
+                except OSError:
+                    pass
+            raise
+
+    @classmethod
+    def reclaim(cls, workspaces_root, *, job_id, plan_id, run_id,
+                owner_token, expected_lock_identity=None):
+        """Reacquire an orphan workspace lock after its controller died.
+
+        The marker, directory identity, owner token and private parent are
+        revalidated.  flock on the same inode refuses a concurrent live owner.
+        A missing directory with a matching marker, or an orphan lock after a
+        completed cleanup, is safe to finish because cleanup removes the
+        directory before this metadata.  Returns a handle when the workspace
+        still exists, or None when only stale metadata was removed.
+        """
+        _validate_owner_fields(job_id, plan_id, run_id, owner_token)
+        root = Path(workspaces_root)
+        if not root.is_absolute():
+            raise WorkspaceError('WORKSPACE_UNSAFE',
+                                 'workspace root must be absolute')
+        _lstat_private_dir(root, 'workspace root')
+        path = root / job_id
+        marker = marker_path(root, job_id)
+        lock = lock_path(root, job_id)
+        doc = None
+        path_exists = os.path.lexists(path)
+        if os.path.lexists(marker):
+            doc = _read_private_json(marker, 'workspace marker')
+            expected = {
+                'schema_version': WORKSPACE_SCHEMA_VERSION,
+                'kind': 'rtc-build-workspace',
+                'job_id': job_id,
+                'plan_id': plan_id,
+                'run_id': run_id,
+                'owner_token': owner_token,
+                'directory': job_id,
+            }
+            if (set(doc) != set(expected) | {'dev', 'ino'}
+                    or any(doc.get(k) != v for k, v in expected.items())
+                    or type(doc.get('dev')) is not int
+                    or type(doc.get('ino')) is not int):
+                raise WorkspaceError(
+                    'WORKSPACE_UNSAFE',
+                    'workspace marker does not match ownership')
+        elif path_exists:
+            raise WorkspaceError('WORKSPACE_UNSAFE',
+                                 'workspace marker is missing')
+        info = None
+        if path_exists:
+            try:
+                info = os.lstat(path)
+            except OSError:
+                raise WorkspaceError('WORKSPACE_UNAVAILABLE',
+                                     'workspace is unavailable') from None
+            if (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != _current_uid()
+                    or (info.st_dev, info.st_ino) != (doc['dev'], doc['ino'])
+                    or str(path.resolve(strict=True))
+                    != str(root.resolve(strict=True) / job_id)):
+                raise WorkspaceError('WORKSPACE_UNSAFE',
+                                     'workspace identity is unsafe')
+        if fcntl is None:
+            raise WorkspaceError('WORKSPACE_UNAVAILABLE',
+                                 'workspace lock is unavailable')
+        flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        if not os.path.lexists(lock):
+            # Recovery must never manufacture a replacement lock: a live old
+            # controller may still own the previous inode's flock.  Callers
+            # handle a completely clean, metadata-free terminal record without
+            # taking this path.
+            raise WorkspaceError('WORKSPACE_UNAVAILABLE',
+                                 'workspace original lock is missing')
+        existing = True
+        try:
+            lock_fd = os.open(lock, flags)
+        except OSError:
+            raise WorkspaceError('WORKSPACE_UNAVAILABLE',
+                                 'workspace lock is unavailable') from None
+        try:
+            opened = os.fstat(lock_fd)
+            if (opened.st_uid != _current_uid()
+                    or stat.S_IMODE(opened.st_mode) != WORKSPACE_LOCK_MODE):
+                raise WorkspaceError('WORKSPACE_UNSAFE',
+                                     'workspace lock identity changed')
+            if (existing or path_exists or doc is not None):
+                if expected_lock_identity is not None and (
+                        not isinstance(expected_lock_identity, (tuple, list))
+                        or len(expected_lock_identity) != 2
+                        or any(type(item) is not int
+                               for item in expected_lock_identity)
+                        or (opened.st_dev, opened.st_ino)
+                        != tuple(expected_lock_identity)):
+                    raise WorkspaceError(
+                        'WORKSPACE_UNSAFE',
+                        'workspace lock is not the original owned inode')
+            if existing:
+                lock_info = os.lstat(lock)
+                if ((opened.st_dev, opened.st_ino)
+                        != (lock_info.st_dev, lock_info.st_ino)
+                        or stat.S_ISLNK(lock_info.st_mode)):
+                    raise WorkspaceError('WORKSPACE_UNSAFE',
+                                         'workspace lock identity changed')
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(lock_fd)
+            if not existing:
+                try:
+                    os.unlink(lock)
+                except OSError:
+                    pass
+            raise WorkspaceError('WORKSPACE_IN_USE',
+                                 'workspace is still owned') from None
+        except BaseException:
+            os.close(lock_fd)
+            if not existing:
+                try:
+                    os.unlink(lock)
+                except OSError:
+                    pass
+            raise
+        try:
+            if doc is None or not path_exists:
+                # Cleanup order is rmdir -> unlink(marker) -> unlock/unlink.
+                # Therefore a matching marker without its directory, or just
+                # the old lock file, is a completed cleanup interrupted near
+                # its end, not a live workspace to delete again.
+                if doc is not None:
+                    if _read_private_json(marker, 'workspace marker') != doc:
+                        raise WorkspaceError(
+                            'WORKSPACE_UNSAFE',
+                            'workspace marker changed during reclaim')
+                    os.unlink(marker)
+                k, self_path = lock, os.lstat(lock)
+                if (stat.S_ISLNK(self_path.st_mode)
+                        or not stat.S_ISREG(self_path.st_mode)
+                        or self_path.st_uid != _current_uid()
+                        or stat.S_IMODE(self_path.st_mode)
+                        != WORKSPACE_LOCK_MODE
+                        or (self_path.st_dev, self_path.st_ino)
+                        != (opened.st_dev, opened.st_ino)):
+                    raise WorkspaceError('WORKSPACE_UNSAFE',
+                                         'workspace lock is unsafe')
+                handle = cls(
+                    workspaces_root=root, job_id=job_id, plan_id=plan_id,
+                    run_id=run_id, owner_token=owner_token, path=path,
+                    marker=marker, lock_fd=lock_fd,
+                    dir_identity=((doc['dev'], doc['ino'])
+                                  if doc is not None else (0, 0)),
+                    lock_identity=(opened.st_dev, opened.st_ino))
+                handle._cleaned = True
+                return handle
+            handle = cls(workspaces_root=root, job_id=job_id,
+                         plan_id=plan_id, run_id=run_id,
+                         owner_token=owner_token, path=path,
+                         marker=marker, lock_fd=lock_fd,
+                         dir_identity=(info.st_dev, info.st_ino),
+                         lock_identity=(opened.st_dev, opened.st_ino))
+            handle.validate()
+            return handle
+        except BaseException:
+            if lock_fd is not None:
+                os.close(lock_fd)
+            if not existing:
+                try:
+                    os.unlink(lock)
                 except OSError:
                     pass
             raise
@@ -360,6 +531,7 @@ class BuildWorkspace:
     def cleanup(self):
         """Remove only this verified owned workspace; idempotent."""
         if self._cleaned:
+            self._release_lock()
             return 'CLEAN'
         try:
             self.validate()
@@ -479,7 +651,7 @@ class BuildWorkspace:
             except FileNotFoundError:
                 continue
 
-    def _release_lock(self):
+    def _release_lock(self, *, unlink=True):
         fd, self._lock_fd = self._lock_fd, None
         if fd is None:
             return
@@ -492,10 +664,11 @@ class BuildWorkspace:
             os.close(fd)
         except OSError:
             pass
-        try:
-            os.unlink(self.lock_path)
-        except OSError:
-            pass
+        if unlink:
+            try:
+                os.unlink(self.lock_path)
+            except OSError:
+                pass
 
     def __del__(self):  # pragma: no cover - best effort descriptor cleanup
         try:

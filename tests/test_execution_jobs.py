@@ -1856,6 +1856,11 @@ class ReviewRegressionTests(JobsTestBase):
         self.assertEqual(runner.containers, {})
         self.assertFalse(workspace_path.exists())
         self.assertIsNone(manager._jobs[job.job_id].workspace)
+        self.assertFalse(
+            (run.run_dir / 'execution' / 'jobs'
+             / (job.job_id + '.runtime.json')).exists())
+        self.assertEqual(
+            manager._authority.get_attempt(job.job_id)['state'], 'RECONCILED')
 
     def test_recipe_cancel_between_steps_summarizes_canceled_without_next_step(self):
         run = self.run_harness()

@@ -14,20 +14,27 @@ Safety properties
   paths, traversal segments, control characters and overlong ``sun_path``
   values are rejected with a fixed :class:`ControllerClientError` code.
   No TCP/UDP/network socket is ever created.
-* If no endpoint is configured, or the socket is absent/unsafe/unreachable,
-  every operation returns a structured ``status: "UNAVAILABLE"`` reply with
-  ``executed: False`` and makes no fallback execution attempt.
-* Request payloads are closed and canonical: ``status`` carries only
-  ``operation``; ``execute`` carries only ``plan_id`` and ``intent``;
-  ``cancel`` carries only ``plan_id``.  Caller identity, approval records,
-  commands, environment values, scope or backend switches cannot be sent.
+* If no endpoint is configured, or the socket is absent/unsafe/unreachable
+  before connection, every operation returns a structured
+  ``status: "UNAVAILABLE"`` reply with ``executed: False`` and makes no
+  fallback execution attempt.
+* Protocol v2 request payloads are closed and canonical and bind a random
+  ``request_id`` to the echoed operation and every supplied identity field.
+  ``status`` carries only its operation and request id; ``execute`` adds only
+  ``plan_id`` and either ``intent`` or ``finding_id``/``run_id``; ``cancel``
+  adds only ``plan_id``/optional ``run_id``.  Caller identity, approval
+  records, commands, environment values, scope or backend switches cannot
+  be sent.
 * Transport is newline-delimited strict JSON with bounded request/response
   sizes and a finite socket timeout.  Responses with duplicate keys, non-finite
   constants, unknown fields, malformed status/code types or trailing data are
-  rejected with ``CONTROLLER_PROTOCOL_ERROR`` and never echoed.  Raw socket
-  errors/timeouts map to ``CONTROLLER_UNAVAILABLE`` without diagnostic text.
-* The client does not retry an ``execute`` request.  It does not persist
-  anything and does not read HOME or inherited environment variables.
+  rejected and never echoed.  If a connection was established, a send/receive
+  failure, truncated reply or identity mismatch yields ``status: "UNKNOWN"``
+  with ``executed: None``, ``reconciliation_required: True`` and
+  ``reconciled: False`` rather than claiming the request was not executed.
+  Raw socket details are never exposed.  The client does not retry an
+  ``execute`` or ``cancel`` request, does not claim reconciliation completed,
+  and does not read HOME or inherited environment variables.
 
 ``main(argv)`` is a standalone helper (``status|execute|cancel`` with
 ``--endpoint PATH``); without an endpoint it prints one JSON envelope with
@@ -42,11 +49,12 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
 import stat
 import sys
 
-CLIENT_SCHEMA_VERSION = 1
+CLIENT_SCHEMA_VERSION = 2
 MAX_REQUEST_BYTES = 16 * 1024
 MAX_RESPONSE_BYTES = 1024 * 1024
 DEFAULT_TIMEOUT_SECONDS = 5.0
@@ -67,10 +75,12 @@ _ALLOWED_RESPONSE_KEYS = frozenset({
     'budget', 'available', 'operation', 'response', 'run_id', 'project_id',
     'recipe_id', 'recipe_version', 'recipe_commands_digest',
     'workspace_cleanup', 'build_key', 'test_key', 'build', 'test',
-    'attempts', 'finding_ids', 'associations',
+    'attempts', 'finding_ids', 'associations', 'request_id', 'finding_id',
+    'execution_status', 'reconciliation_required', 'reconciled',
 })
 _FINDING_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 _RUN_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+_REQUEST_ID_RE = re.compile(r'req-[0-9a-f]{32}\Z')
 _MESSAGE_LIMIT = 200
 
 
@@ -232,24 +242,36 @@ class ControllerClient:
         else:
             self.endpoint = _normalize_endpoint(endpoint, workspace_root)
 
-    def _failure(self, operation, status, code, *, available=False):
+    def _failure(self, operation, status, code, *, available=False,
+                 executed=False, request_id=None, reconciliation_required=False):
         return {
             'schema_version': CLIENT_SCHEMA_VERSION,
             'ok': False,
             'status': status,
             'code': code,
             'available': available,
-            'executed': False,
+            'executed': executed,
             'operation': operation,
+            'request_id': request_id,
             'response': None,
+            'execution_status': 'UNKNOWN' if executed is None else None,
+            'reconciliation_required': bool(reconciliation_required),
+            'reconciled': False,
         }
+
+    def _unknown(self, request, code='CONTROLLER_RESULT_UNKNOWN'):
+        return self._failure(
+            request.get('operation'), 'UNKNOWN', code, available=True,
+            executed=None, request_id=request.get('request_id'),
+            reconciliation_required=True)
 
     @staticmethod
     def _validate_request(operation, kwargs):
         if not isinstance(operation, str) or operation not in ALLOWED_OPERATIONS:
             raise ControllerClientError('INVALID_REQUEST', 'unsupported controller operation')
         payload = {'schema_version': CLIENT_SCHEMA_VERSION,
-                   'operation': operation}
+                   'operation': operation,
+                   'request_id': 'req-' + secrets.token_hex(16)}
         if operation == 'status':
             if kwargs:
                 raise ControllerClientError('INVALID_REQUEST', 'status accepts no request fields')
@@ -304,16 +326,22 @@ class ControllerClient:
     def request(self, operation, **kwargs):
         """Submit one closed request; never raises for transport/protocol errors."""
         payload = self._validate_request(operation, kwargs)
+        request_id = payload['request_id']
         if self.endpoint is None:
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE')
+            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE',
+                                 request_id=request_id)
         try:
             info = os.lstat(self.endpoint)
         except (FileNotFoundError, NotADirectoryError):
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE')
+            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE',
+                                 request_id=request_id)
         except OSError:
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE')
+            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE',
+                                 request_id=request_id)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISSOCK(info.st_mode):
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_ENDPOINT_UNAVAILABLE')
+            return self._failure(operation, 'UNAVAILABLE',
+                                 'CONTROLLER_ENDPOINT_UNAVAILABLE',
+                                 request_id=request_id)
         body = json.dumps(payload, ensure_ascii=False, allow_nan=False,
                           sort_keys=True, separators=(',', ':')).encode('utf-8') + b'\n'
         if len(body) > MAX_REQUEST_BYTES:
@@ -321,27 +349,80 @@ class ControllerClient:
         try:
             connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         except OSError:
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE')
+            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE',
+                                 request_id=request_id)
         try:
-            connection.settimeout(self._timeout)
-            connection.connect(self.endpoint)
-            connection.sendall(body)
-            wire = self._receive(connection)
-        except (OSError, TimeoutError):
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE')
+            try:
+                connection.settimeout(self._timeout)
+                connection.connect(self.endpoint)
+            except (OSError, TimeoutError):
+                return self._failure(operation, 'UNAVAILABLE',
+                                     'CONTROLLER_UNAVAILABLE',
+                                     request_id=request_id)
+            # After connect returns, bytes may have reached the controller.
+            # Any failure from here on is an unknown execution, never a
+            # clean "not executed" result (except read-only status).
+            try:
+                connection.sendall(body)
+                wire = self._receive(connection)
+            except (OSError, TimeoutError):
+                wire = 'FAILED'
         finally:
             try:
                 connection.close()
             except OSError:
                 pass
         if wire == 'TOO_LARGE':
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_RESPONSE_TOO_LARGE')
-        if wire is None:
-            return self._failure(operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE')
+            if operation == 'status':
+                return self._failure(
+                    operation, 'UNAVAILABLE', 'CONTROLLER_RESPONSE_TOO_LARGE',
+                    available=True, request_id=request_id)
+            return self._unknown(payload, 'CONTROLLER_RESPONSE_TOO_LARGE')
+        if wire is None or wire == 'FAILED':
+            if operation == 'status':
+                return self._failure(
+                    operation, 'UNAVAILABLE', 'CONTROLLER_UNAVAILABLE',
+                    available=True, request_id=request_id)
+            return self._unknown(payload, 'CONTROLLER_RESULT_UNKNOWN')
         response = self._parse_response(wire)
         if response is None:
-            return self._failure(operation, 'ERROR', 'CONTROLLER_PROTOCOL_ERROR')
+            if operation == 'status':
+                return self._failure(
+                    operation, 'ERROR', 'CONTROLLER_PROTOCOL_ERROR',
+                    available=True, request_id=request_id)
+            return self._unknown(payload, 'CONTROLLER_PROTOCOL_ERROR')
+        if not self._response_matches_request(response, payload):
+            if operation == 'status':
+                return self._failure(
+                    operation, 'ERROR', 'CONTROLLER_PROTOCOL_ERROR',
+                    available=True, request_id=request_id)
+            return self._unknown(payload, 'CONTROLLER_RESPONSE_MISMATCH')
         return response
+
+    @staticmethod
+    def _response_matches_request(response, request):
+        """Every identity field supplied in the request must be echoed."""
+        if response.get('request_id') != request.get('request_id'):
+            return False
+        operation = request.get('operation')
+        if response.get('operation') != operation:
+            return False
+        if operation in ('execute', 'cancel'):
+            if response.get('plan_id') != request.get('plan_id'):
+                return False
+            if ('run_id' in request
+                    and response.get('run_id') != request.get('run_id')):
+                return False
+            if operation == 'execute':
+                if ('intent' in request
+                        and response.get('intent') != request.get('intent')):
+                    return False
+                if 'finding_id' in request:
+                    finding_ids = response.get('finding_ids')
+                    if (not isinstance(finding_ids, list)
+                            or request['finding_id'] not in finding_ids):
+                        return False
+        return True
 
     def _receive(self, connection):
         data = bytearray()
@@ -378,6 +459,12 @@ class ControllerClient:
         if not set(payload) <= _ALLOWED_RESPONSE_KEYS:
             return None
         if type(payload.get('schema_version')) is not int or payload.get('schema_version') != CLIENT_SCHEMA_VERSION:
+            return None
+        request_id = payload.get('request_id')
+        if (not isinstance(request_id, str)
+                or _REQUEST_ID_RE.fullmatch(request_id) is None):
+            return None
+        if payload.get('operation') not in ALLOWED_OPERATIONS:
             return None
         status = payload.get('status')
         if not isinstance(status, str) or _STATUS_RE.fullmatch(status) is None:

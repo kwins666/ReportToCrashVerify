@@ -2207,6 +2207,30 @@ class _OneShotController:
         return False
 
 
+def _controller_v2_reply(request_bytes, **fields):
+    request = json.loads(request_bytes.decode('utf-8'))
+    response = {
+        'status': 'READY', 'ok': False, 'executed': False,
+    }
+    if request.get('operation') == 'execute':
+        response['plan_id'] = request.get('plan_id')
+        if 'run_id' in request:
+            response['run_id'] = request['run_id']
+        if 'intent' in request:
+            response['intent'] = request['intent']
+        if 'finding_id' in request:
+            response['finding_ids'] = [request['finding_id']]
+    elif request.get('operation') == 'cancel':
+        response['plan_id'] = request.get('plan_id')
+        if 'run_id' in request:
+            response['run_id'] = request['run_id']
+    response.update(fields)
+    response['schema_version'] = 2
+    response['request_id'] = request.get('request_id')
+    response['operation'] = request.get('operation')
+    return (json.dumps(response, sort_keys=True) + '\n').encode('utf-8')
+
+
 class CliExecuteCancelTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -2294,8 +2318,9 @@ class CliExecuteCancelTests(unittest.TestCase):
             'recipe_version': 1, 'recipe_commands_digest': 'b' * 64,
             'workspace_cleanup': 'CLEAN',
         }
-        wire = (json.dumps(job_reply, sort_keys=True) + '\n').encode('utf-8')
-        with _OneShotController(wire, str(self.root)) as server:
+        with _OneShotController(
+                lambda data: _controller_v2_reply(data, **job_reply),
+                str(self.root)) as server:
             out = io.StringIO()
             code = rtc.main([
                 'execute', '--plan-id', self.plan_id, '--finding-id', 'FIND-001',
@@ -2307,8 +2332,9 @@ class CliExecuteCancelTests(unittest.TestCase):
             self.assertTrue(reply['success'])
             self.assertEqual(reply['data']['job_id'], job_reply['job_id'])
             request = json.loads(server.received[0].decode('utf-8'))
+            self.assertEqual(request.pop('request_id')[:4], 'req-')
             self.assertEqual(request, {
-                'schema_version': 1, 'operation': 'execute',
+                'schema_version': 2, 'operation': 'execute',
                 'plan_id': self.plan_id, 'finding_id': 'FIND-001',
                 'run_id': self.run_id})
             self.assertEqual(set(request), {
@@ -2322,8 +2348,9 @@ class CliExecuteCancelTests(unittest.TestCase):
             'schema_version': 1, 'ok': True, 'status': 'CANCELED',
             'code': 'CANCELED', 'executed': False, 'job_id': job_reply['job_id'],
         }
-        wire = (json.dumps(cancel_reply, sort_keys=True) + '\n').encode('utf-8')
-        with _OneShotController(wire, str(self.root)) as server:
+        with _OneShotController(
+                lambda data: _controller_v2_reply(data, **cancel_reply),
+                str(self.root)) as server:
             out = io.StringIO()
             code = rtc.main([
                 'cancel', '--plan-id', self.plan_id, '--run', self.run_id,
@@ -2334,8 +2361,9 @@ class CliExecuteCancelTests(unittest.TestCase):
             self.assertTrue(reply['success'])
             self.assertEqual(reply['data']['status'], 'CANCELED')
             request = json.loads(server.received[0].decode('utf-8'))
+            self.assertEqual(request.pop('request_id')[:4], 'req-')
             self.assertEqual(request, {
-                'schema_version': 1, 'operation': 'cancel',
+                'schema_version': 2, 'operation': 'cancel',
                 'plan_id': self.plan_id, 'run_id': self.run_id})
             self.assertEqual(set(request), {
                 'schema_version', 'operation', 'plan_id', 'run_id'})
@@ -2348,6 +2376,69 @@ class CliExecuteCancelTests(unittest.TestCase):
         self.assertEqual(code, rtc.EXIT_INPUT)
         reply = json.loads(out.getvalue())
         self.assertEqual(reply['errors'][0]['code'], 'BAD_ARGUMENTS')
+
+    def test_execute_disconnect_after_send_is_unknown_and_submits_once(self):
+        with _OneShotController(b'', str(self.root)) as server:
+            out = io.StringIO()
+            code = rtc.main([
+                'execute', '--plan-id', self.plan_id,
+                '--finding-id', 'FIND-001', '--run', self.run_id,
+                '--project', str(self.project), '--output', str(self.output),
+                '--endpoint', server.path], stdout=out)
+        self.assertEqual(code, rtc.EXIT_STATE)
+        reply = json.loads(out.getvalue())
+        self.assertFalse(reply['success'])
+        data = reply['data']
+        self.assertEqual(data['status'], 'UNKNOWN')
+        self.assertEqual(data['code'], 'CONTROLLER_RESULT_UNKNOWN')
+        self.assertIsNone(data['executed'])
+        self.assertTrue(data['reconciliation_required'])
+        self.assertFalse(data['reconciled'])
+        self.assertEqual(reply['errors'][0]['code'], 'EXECUTION_STATUS_UNKNOWN')
+        self.assertEqual(len(server.received), 1)
+        request = json.loads(server.received[0].decode('utf-8'))
+        self.assertEqual(request['schema_version'], 2)
+        self.assertEqual(request['operation'], 'execute')
+        self.assertEqual(request['finding_id'], 'FIND-001')
+        self.assertEqual(request['run_id'], self.run_id)
+
+    def test_execute_mismatched_or_incomplete_reply_is_never_final_success(self):
+        mismatches = {
+            'operation': lambda response: response.update(operation='cancel'),
+            'run': lambda response: response.update(run_id='20261220-171799'),
+            'plan': lambda response: response.update(plan_id='b' * 64),
+            'finding': lambda response: response.update(
+                finding_ids=['FIND-OTHER']),
+            'missing-request-id': lambda response: response.pop('request_id'),
+        }
+        for label, mutate in mismatches.items():
+            with self.subTest(label=label):
+                def reply(data, mutate=mutate):
+                    response = json.loads(_controller_v2_reply(
+                        data, status='COMPLETED', ok=True, executed=True))
+                    mutate(response)
+                    return (json.dumps(response, sort_keys=True) + '\n').encode()
+                with _OneShotController(reply, str(self.root)) as server:
+                    out = io.StringIO()
+                    code = rtc.main([
+                        'execute', '--plan-id', self.plan_id,
+                        '--finding-id', 'FIND-001', '--run', self.run_id,
+                        '--project', str(self.project),
+                        '--output', str(self.output),
+                        '--endpoint', server.path], stdout=out)
+                self.assertEqual(code, rtc.EXIT_STATE)
+                payload = json.loads(out.getvalue())
+                self.assertFalse(payload['success'])
+                self.assertEqual(payload['data']['status'], 'UNKNOWN')
+                self.assertIsNone(payload['data']['executed'])
+                self.assertTrue(
+                    payload['data']['reconciliation_required'])
+                self.assertFalse(payload['data']['reconciled'])
+                self.assertEqual(
+                    payload['errors'][0]['code'],
+                    'EXECUTION_STATUS_UNKNOWN')
+                self.assertEqual(len(server.received), 1)
+                self.assertNotIn('COMPLETED', payload['data']['status'])
 
 class TrustedClockExecutionTests(JobsTestBase):
     def test_missing_clock_is_rejected_at_configuration(self):

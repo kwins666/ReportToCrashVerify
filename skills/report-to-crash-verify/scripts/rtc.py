@@ -95,6 +95,7 @@ ERROR_EXIT_CODES = {
     'CONTROLLER_UNAVAILABLE': EXIT_STATE,
     'CONTROLLER_PROTOCOL_ERROR': EXIT_STATE,
     'EXECUTION_BLOCKED': EXIT_STATE,
+    'EXECUTION_STATUS_UNKNOWN': EXIT_STATE,
 }
 
 MAX_ERROR_MESSAGE = 200
@@ -389,6 +390,11 @@ def _controller_operation(args, operation):
     if result.get('status') == 'UNAVAILABLE':
         return response(result, run_id=run_id, errors=[error_item(
             'CONTROLLER_UNAVAILABLE', 'trusted controller is unavailable')])
+    if (result.get('status') == 'UNKNOWN'
+            or result.get('reconciliation_required') is True):
+        return response(result, run_id=run_id, errors=[error_item(
+            'EXECUTION_STATUS_UNKNOWN',
+            'controller may have received the request; state is unknown and reconciliation is required')])
     if result.get('status') == 'ERROR':
         return response(result, run_id=run_id, errors=[error_item(
             'CONTROLLER_PROTOCOL_ERROR',

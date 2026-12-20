@@ -3402,6 +3402,28 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
                 self.plan_dict['project_id'])['state'], 'ACTIVE')
 
 
+def make_controller_v2_response(request_bytes, **fields):
+    """Echo protocol-v2 request identity, then apply test-specific fields."""
+    request = json.loads(request_bytes.decode('utf-8'))
+    response = {
+        'schema_version': cc.CLIENT_SCHEMA_VERSION,
+        'request_id': request.get('request_id'),
+        'operation': request.get('operation'),
+        'status': 'READY', 'ok': False, 'executed': False,
+    }
+    if request.get('operation') in ('execute', 'cancel'):
+        response['plan_id'] = request.get('plan_id')
+        if 'run_id' in request:
+            response['run_id'] = request['run_id']
+    if request.get('operation') == 'execute':
+        if 'intent' in request:
+            response['intent'] = request['intent']
+        if 'finding_id' in request:
+            response['finding_ids'] = [request['finding_id']]
+    response.update(fields)
+    return (json.dumps(response, sort_keys=True) + '\n').encode('utf-8')
+
+
 class LocalFakeControllerServer:
     """One-shot local AF_UNIX fake controller; no TCP/UDP/network involved."""
 
@@ -3594,41 +3616,60 @@ class ControllerClientTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 'INVALID_REQUEST')
 
     def test_safe_local_socket_status_and_execute_send_only_closed_plan_id_intent(self):
-        response = {
-            'schema_version': 1, 'ok': False, 'status': 'NEED_AUTHORIZATION',
-            'code': 'GRANT_REQUIRED', 'executed': False, 'job_id': None,
+        fields = {
+            'status': 'NEED_AUTHORIZATION', 'code': 'GRANT_REQUIRED',
+            'ok': False, 'executed': False, 'job_id': None,
         }
-        wire = (json.dumps(response, sort_keys=True) + '\n').encode('utf-8')
-        with LocalFakeControllerServer(wire, directory=str(self.root)) as server:
+        with LocalFakeControllerServer(
+                lambda data: make_controller_v2_response(data, **fields),
+                directory=str(self.root)) as server:
             client = cc.ControllerClient(server.path, timeout=3)
             status = client.status()
-            self.assertEqual(status, response)
+            self.assertEqual(
+                status,
+                json.loads(make_controller_v2_response(
+                    server.received[0], **fields)))
             request = json.loads(server.received[0].decode('utf-8'))
-            self.assertEqual(request, {'schema_version': 1, 'operation': 'status'})
+            self.assertEqual(set(request),
+                             {'schema_version', 'operation', 'request_id'})
+            self.assertEqual(request['schema_version'], 2)
+            self.assertEqual(request['operation'], 'status')
+            self.assertRegex(request['request_id'], r'^req-[0-9a-f]{32}$')
             self.assertTrue(server.received[0].endswith(b'\n'))
         self.assertEqual(server.errors, [])
-        with LocalFakeControllerServer(wire, directory=str(self.root)) as server:
+        with LocalFakeControllerServer(
+                lambda data: make_controller_v2_response(data, **fields),
+                directory=str(self.root)) as server:
             client = cc.ControllerClient(server.path, timeout=3)
             result = client.execute(self.plan_id, 'test')
-            self.assertEqual(result, response)
+            self.assertEqual(
+                result,
+                json.loads(make_controller_v2_response(
+                    server.received[0], **fields)))
             request = json.loads(server.received[0].decode('utf-8'))
-            self.assertEqual(request, {
-                'schema_version': 1, 'operation': 'execute',
-                'plan_id': self.plan_id, 'intent': 'test',
-            })
-            self.assertEqual(set(request), {'schema_version', 'operation', 'plan_id', 'intent'})
+            self.assertEqual(request['schema_version'], 2)
+            self.assertEqual(request['operation'], 'execute')
+            self.assertEqual(request['plan_id'], self.plan_id)
+            self.assertEqual(request['intent'], 'test')
+            self.assertEqual(set(request), {
+                'schema_version', 'operation', 'request_id',
+                'plan_id', 'intent'})
             self.assertNotIn('principal', request)
             self.assertNotIn('grant', request)
             self.assertNotIn('command', request)
             self.assertNotIn(self.root.as_posix().encode('utf-8'), server.received[0])
         self.assertEqual(server.errors, [])
-        with LocalFakeControllerServer(wire, directory=str(self.root)) as server:
+        with LocalFakeControllerServer(
+                lambda data: make_controller_v2_response(data, **fields),
+                directory=str(self.root)) as server:
             client = cc.ControllerClient(server.path, timeout=3)
             client.cancel(self.plan_id)
             request = json.loads(server.received[0].decode('utf-8'))
-            self.assertEqual(request, {
-                'schema_version': 1, 'operation': 'cancel', 'plan_id': self.plan_id,
-            })
+            self.assertEqual(request['schema_version'], 2)
+            self.assertEqual(request['operation'], 'cancel')
+            self.assertEqual(request['plan_id'], self.plan_id)
+            self.assertEqual(set(request), {
+                'schema_version', 'operation', 'request_id', 'plan_id'})
         self.assertEqual(server.errors, [])
 
     def test_malformed_oversized_or_untrustworthy_response_fails_without_echo(self):
@@ -3648,9 +3689,13 @@ class ControllerClientTests(unittest.TestCase):
                 with LocalFakeControllerServer(wire, directory=str(self.root)) as server:
                     result = cc.ControllerClient(server.path, timeout=3).execute(self.plan_id, 'test')
                     self.assertFalse(result['ok'])
-                    self.assertIn(result['code'], ('CONTROLLER_PROTOCOL_ERROR', 'CONTROLLER_RESPONSE_TOO_LARGE'))
-                    self.assertEqual(result['status'], 'UNAVAILABLE' if result['code'] == 'CONTROLLER_RESPONSE_TOO_LARGE' else 'ERROR')
-                    self.assertFalse(result['executed'])
+                    self.assertIn(result['code'], (
+                        'CONTROLLER_PROTOCOL_ERROR',
+                        'CONTROLLER_RESPONSE_TOO_LARGE'))
+                    self.assertEqual(result['status'], 'UNKNOWN')
+                    self.assertIsNone(result['executed'])
+                    self.assertTrue(result['reconciliation_required'])
+                    self.assertFalse(result['reconciled'])
                     self.assertIsNone(result['response'])
                     self.assertNotIn('SECRET_RAW_DIAGNOSTIC', json.dumps(result))
                 # Server may report BrokenPipe when client stops reading huge response.
@@ -3666,6 +3711,77 @@ class ControllerClientTests(unittest.TestCase):
             self.assertEqual(result['status'], 'UNAVAILABLE')
             self.assertEqual(result['code'], 'CONTROLLER_UNAVAILABLE')
             self.assertFalse(result['executed'])
+
+    def test_connection_refused_is_unsent_but_accepted_disconnect_is_unknown(self):
+        refused_path = self.root / 'refused.sock'
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(refused_path))
+        listener.close()
+        try:
+            refused = cc.ControllerClient(
+                str(refused_path), timeout=1).execute(self.plan_id, 'test')
+        finally:
+            os.unlink(refused_path)
+        self.assertEqual(refused['status'], 'UNAVAILABLE')
+        self.assertEqual(refused['code'], 'CONTROLLER_UNAVAILABLE')
+        self.assertIs(refused['executed'], False)
+        self.assertFalse(refused['reconciliation_required'])
+        with LocalFakeControllerServer(b'', directory=str(self.root)) as server:
+            result = cc.ControllerClient(
+                server.path, timeout=1).execute(self.plan_id, 'test')
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertEqual(result['code'], 'CONTROLLER_RESULT_UNKNOWN')
+        self.assertIsNone(result['executed'])
+        self.assertTrue(result['reconciliation_required'])
+        self.assertFalse(result['reconciled'])
+        self.assertIsNone(result['response'])
+        self.assertEqual(len(server.received), 1)
+
+    def test_truncated_reply_and_mismatched_identity_are_unknown_never_success(self):
+        def wire(data, mutate=None):
+            response = json.loads(make_controller_v2_response(
+                data, status='COMPLETED', ok=True, executed=True))
+            if mutate is not None:
+                mutate(response)
+            return (json.dumps(response, sort_keys=True) + '\n').encode()
+
+        with LocalFakeControllerServer(
+                lambda data: wire(data)[:-1], directory=str(self.root)) as server:
+            result = cc.ControllerClient(server.path, timeout=1).execute_job(
+                self.plan_id, 'FIND-001', run_id='20261220-171701')
+        self.assertEqual(result['status'], 'UNKNOWN')
+        self.assertIsNone(result['executed'])
+        self.assertTrue(result['reconciliation_required'])
+        self.assertFalse(result['reconciled'])
+        mismatches = [
+            lambda response: response.update(operation='cancel'),
+            lambda response: response.update(run_id='20261220-171799'),
+            lambda response: response.update(plan_id='b' * 64),
+            lambda response: response.update(finding_ids=['FIND-OTHER']),
+            lambda response: response.update(request_id='req-' + 'f' * 32),
+            lambda response: response.pop('request_id'),
+            lambda response: response.pop('operation'),
+            lambda response: response.pop('plan_id'),
+            lambda response: response.pop('run_id'),
+            lambda response: response.pop('finding_ids'),
+        ]
+        for index, mutate in enumerate(mismatches):
+            with self.subTest(index=index):
+                with LocalFakeControllerServer(
+                        lambda data, mutate=mutate: wire(data, mutate),
+                        directory=str(self.root)) as server:
+                    result = cc.ControllerClient(
+                        server.path, timeout=1).execute_job(
+                            self.plan_id, 'FIND-001',
+                            run_id='20261220-171701')
+                self.assertEqual(result['status'], 'UNKNOWN')
+                self.assertIn(result['code'], (
+                    'CONTROLLER_RESPONSE_MISMATCH',
+                    'CONTROLLER_PROTOCOL_ERROR'))
+                self.assertIsNone(result['executed'])
+                self.assertTrue(result['reconciliation_required'])
+                self.assertNotIn('COMPLETED', json.dumps(result))
+                self.assertEqual(len(server.received), 1)
 
     def test_cli_without_endpoint_emits_structured_unavailable_json_and_does_not_execute(self):
         out = io.StringIO()

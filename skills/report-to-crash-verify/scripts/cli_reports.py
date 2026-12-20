@@ -2338,6 +2338,30 @@ def _report_target(run_dir, ref):
     return target
 
 
+def _managed_localized_refs(manifest):
+    """Return valid localized page refs confirmed by a validated manifest."""
+    if not isinstance(manifest, Mapping):
+        return set()
+    localized = manifest.get('localized_artifacts')
+    if not isinstance(localized, Mapping):
+        return set()
+    result = set()
+    for ref, entry in localized.items():
+        if not isinstance(ref, str) or not isinstance(entry, Mapping):
+            continue
+        if ref != 'reports/summary.zh-CN.html' and re.fullmatch(
+                r'reports/findings/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.html',
+                ref) is None:
+            continue
+        if (set(entry) != {'sha256', 'size'}
+                or not isinstance(entry.get('sha256'), str)
+                or _SHA256_RE.fullmatch(entry['sha256']) is None
+                or type(entry.get('size')) is not int or entry['size'] < 0):
+            continue
+        result.add(ref)
+    return result
+
+
 def _write_regular(path, data):
     """Atomically replace one regular file in its own directory."""
     path = Path(path)
@@ -2454,10 +2478,51 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
         fp_mode, fp = _fingerprint_state(state_doc)
         evidence = _report_evidence(manifest, manifest_sha, fp_mode, fp)
 
-        # Snapshot for rollback before touching anything.
+        # Snapshot every file this transaction may touch: base report files,
+        # newly generated localized pages, and pages previously declared by a
+        # valid localized manifest (even when switching back to English).
+        old_managed_refs = set()
+        try:
+            old_manifest_target = _report_target(run_dir, REPORT_MANIFEST_REF)
+            old_manifest_bytes = old_manifest_target.read_bytes()
+        except FileNotFoundError:
+            old_manifest_bytes = None
+        except OSError:
+            raise CommandError(
+                'STATE_CONFLICT', 'a report artifact is unavailable') from None
+        old_manifest = None
+        if old_manifest_bytes is not None:
+            try:
+                old_manifest = json.loads(
+                    old_manifest_bytes.decode('utf-8'),
+                    parse_constant=state._reject_json_constant)
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                old_manifest = None
+        report_errors = [
+            issue for issue in validation['errors']
+            if str(issue.get('check', '')).startswith('report.')]
+        if not report_errors and _manifest_shape_ok(old_manifest, context['run_id']):
+            old_managed_refs = _managed_localized_refs(old_manifest)
+        delete_refs = old_managed_refs - set(extras)
+        snapshot_refs = list(REPORT_EVIDENCE_REFS)
+        for ref in extras:
+            if ref not in snapshot_refs:
+                snapshot_refs.append(ref)
+        for ref in sorted(delete_refs):
+            if ref not in snapshot_refs:
+                snapshot_refs.append(ref)
         old_files = {}
         targets = {}
-        for ref in REPORT_EVIDENCE_REFS:
+        preexisting_dirs = set()
+        snapshot_root = Path(run_dir).resolve(strict=True)
+        for ref in snapshot_refs:
+            current = (snapshot_root / ref).parent
+            while (current != snapshot_root
+                   and current.is_relative_to(snapshot_root)):
+                if current.is_dir():
+                    preexisting_dirs.add(current)
+                current = current.parent
+        for ref in snapshot_refs:
             target = _report_target(run_dir, ref)
             targets[ref] = target
             try:
@@ -2468,22 +2533,33 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
                 raise CommandError(
                     'STATE_CONFLICT', 'a report artifact is unavailable') \
                     from None
-            old_state_bytes = state_path.read_bytes()
+        old_state_bytes = state_path.read_bytes()
         old_state = copy.deepcopy(state_doc)
         changed = False
         stage_updates = []
         try:
             files_changed = False
-            for ref in extras:
-                target = _report_target(run_dir, ref)
-                parent = target.parent
-                if ref.startswith('reports/findings/'):
-                    parent.mkdir(exist_ok=True)
-                target.write_bytes(files[ref])
-            for ref in REPORT_EVIDENCE_REFS:
+            for ref in REPORT_ARTIFACT_REFS:
                 if old_files.get(ref) != files[ref]:
                     files_changed = True
                 _write_regular(targets[ref], files[ref])
+            for ref in extras:
+                if old_files.get(ref) != files[ref]:
+                    files_changed = True
+                _write_regular(targets[ref], files[ref])
+            for ref in sorted(delete_refs):
+                if old_files.get(ref) is not None:
+                    files_changed = True
+                try:
+                    targets[ref].unlink()
+                except FileNotFoundError:
+                    pass
+            if old_files.get(REPORT_MANIFEST_REF) != files[REPORT_MANIFEST_REF]:
+                files_changed = True
+            # The manifest is committed last among artifacts so it never
+            # describes a half-written report.
+            _write_regular(targets[REPORT_MANIFEST_REF],
+                           files[REPORT_MANIFEST_REF])
             for finding_id in _ordered_ids(state_doc):
                 record = state_doc['findings'][finding_id]['stages']['report']
                 if finding_id in trusted:
@@ -2516,7 +2592,7 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
                     _write_regular(state_path, old_state_bytes)
             except (OSError, ValueError):
                 pass
-            for ref in REPORT_EVIDENCE_REFS:
+            for ref in snapshot_refs:
                 try:
                     old = old_files.get(ref)
                     if old is None:
@@ -2525,6 +2601,17 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
                         _write_regular(targets[ref], old)
                 except OSError:
                     pass
+            for target in sorted(targets.values(),
+                                 key=lambda item: len(item.parts), reverse=True):
+                current = target.parent
+                while (current != snapshot_root
+                       and current.is_relative_to(snapshot_root)
+                       and current not in preexisting_dirs):
+                    try:
+                        current.rmdir()
+                    except OSError:
+                        break
+                    current = current.parent
             raise
         try:
             after_analysis = _analyse(

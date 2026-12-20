@@ -185,6 +185,36 @@ def comparable(record, *, source_sha256=None, version=None, environment=None, co
     return {'comparable': not reasons, 'reasons': reasons}
 
 
+def history_digest(index):
+    """Stable digest of the full history index (including every record)."""
+    try:
+        raw = json.dumps(index, sort_keys=True, ensure_ascii=False,
+                         allow_nan=False, separators=(',', ':')).encode('utf-8')
+    except (TypeError, ValueError, UnicodeError) as exc:
+        raise CommandError('STATE_CONFLICT', 'historical evidence index is invalid') from exc
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verdict_history_binding(run_dir, finding_id, finding_version):
+    """Return the digest of history and comparable record ids for a finding.
+
+    This binding makes an existing verdict stale when history is added or
+    changed.  It never turns a historical PASSED record into current
+    dynamic evidence.
+    """
+    index = _read_json(Path(run_dir) / HISTORY_FILE)
+    if index is None:
+        return {'history_digest': None, 'record_ids': []}
+    if not isinstance(index, dict) or not isinstance(index.get('records'), dict):
+        _conflict('historical evidence index is invalid')
+    ids = []
+    for rid, meta in sorted(index['records'].items()):
+        if not isinstance(meta, Mapping) or meta.get('version') != finding_version:
+            continue
+        ids.append(rid)
+    return {'history_digest': history_digest(index), 'record_ids': ids}
+
+
 def validate_history(run_dir, add):
     """Validate the isolated history index against its stored records."""
     run_dir = Path(run_dir)

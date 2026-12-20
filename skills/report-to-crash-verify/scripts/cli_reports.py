@@ -704,6 +704,16 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
         extensions = doc.get('extensions')
         if not isinstance(extensions, Mapping):
             extensions = {}
+        try:
+            import cli_history
+            history_binding = cli_history.verdict_history_binding(
+                run_dir, finding_id, finding.get('version') if finding else None)
+        except Exception:
+            history_binding = None
+        if history_binding is not None and extensions.get('history_binding') != history_binding:
+            add('verdict.bindings', 'VERDICT_HISTORY_CHANGED',
+                'historical evidence changed after this verdict; re-run verdict',
+                finding_id=finding_id, stage='judge')
         if extensions.get('evidence_record_ids') != expected_ids:
             add('verdict.bindings', 'VERDICT_BINDING_MISMATCH',
                 'the verdict evidence record ids do not match the branches',
@@ -996,10 +1006,18 @@ def _recompute_final(run_dir, state_doc, finding, finding_id):
         branch_statuses=statuses)
     if result['verdict'] == 'REVIEW' or result['review_required']:
         return None
-    return cli_review._build_final_document(
+    expected_doc = cli_review._build_final_document(
         finding, finding_id, branches, result, inputs['reason_set'],
         inputs['reviews'], inputs['review_records'],
         baseline=cli_review._state_baseline_snapshot(state_doc))
+    try:
+        import cli_history
+        expected_doc['extensions']['history_binding'] = (
+            cli_history.verdict_history_binding(
+                run_dir, finding_id, finding.get('version')))
+    except Exception:
+        return None
+    return expected_doc
 
 
 def _read_report_artifact(run_dir, ref):

@@ -760,8 +760,27 @@ def validate_for_mount(workspace_dir, *, plan_id, run_id, job_id=None,
     return resolved
 
 
+def validate_mount_identity(workspace_dir, *, plan_id, run_id,
+                            job_id=None, owner_token=None):
+    """Validate a mount workspace and return its canonical inode identity."""
+    resolved = validate_for_mount(
+        workspace_dir, plan_id=plan_id, run_id=run_id,
+        job_id=job_id, owner_token=owner_token)
+    try:
+        info = os.lstat(resolved)
+    except OSError:
+        raise WorkspaceError('WORKSPACE_UNAVAILABLE',
+                             'workspace directory is unavailable') from None
+    if (not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != _current_uid()):
+        raise WorkspaceError('WORKSPACE_UNSAFE',
+                             'workspace directory is not owned by the controller')
+    return {'path': resolved, 'dev': info.st_dev, 'ino': info.st_ino}
+
+
 __all__ = [
     'BuildWorkspace', 'WORKSPACE_DIR_MODE', 'WORKSPACE_LOCK_MODE',
     'WORKSPACE_MARKER_MODE', 'WORKSPACE_SCHEMA_VERSION', 'WorkspaceError',
     'lock_path', 'marker_path', 'validate_for_mount',
+    'validate_mount_identity',
 ]

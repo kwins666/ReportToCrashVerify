@@ -304,6 +304,24 @@ class FakeClock:
         self.now += seconds
 
 
+def workspace_capacity_provider(*, limit_bytes=None):
+    """Offline trusted-provider stand-in for a shared /work quota."""
+    def provider(*, workspace, limits):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               limits.temp_disk_bytes // 4))
+        value = (limits.temp_disk_bytes - tmp_bytes
+                 if limit_bytes is None else limit_bytes)
+        return {
+            'verified': True, 'limit_bytes': value,
+            'workspace': workspace['path'], 'dev': workspace['dev'],
+            'ino': workspace['ino'], 'mount_type': 'bind',
+        }
+    return provider
+
+
+DEFAULT_WORKSPACE_CAPACITY = workspace_capacity_provider()
+
+
 def raw_result(prepared, *, status='COMPLETED', code=None, outcome=None,
                outcome_code=None, exit_code=0, started=True, cleanup='CLEAN',
                ok=None, resource_ids=None, remaining=None, missing=None):
@@ -563,6 +581,7 @@ class RunHarness:
             'admin_max': admin_policy(),
             'host_capacity': host_capacity(),
             'clock': self.clock,
+            'workspace_capacity': DEFAULT_WORKSPACE_CAPACITY,
         }
         options.update(overrides)
         return ej.ExecutionJobs(**options)
@@ -1745,7 +1764,9 @@ class ReviewRegressionTests(JobsTestBase):
     def test_recipe_executor_rejects_unmarked_or_tampered_workspace_and_weakened_mounts(self):
         run = self.run_harness()
         runner = FakeDockerCliRunner()
-        executor = db.DockerExecutor(runner=runner, owner_token='owner-test-direct')
+        executor = db.DockerExecutor(
+            runner=runner, owner_token='owner-test-direct',
+            workspace_capacity=DEFAULT_WORKSPACE_CAPACITY)
         recipe = recipes.BUILTIN_RECIPE
         limits = eb.effective_limits(
             'standard', admin_max=admin_policy(), host_capacity=host_capacity())
@@ -2001,8 +2022,9 @@ class ReviewRegressionTests(JobsTestBase):
     def test_forged_prepared_job_cannot_run_shipped_recipe_steps(self):
         run = self.run_harness()
         runner = FakeDockerCliRunner()
-        executor = db.DockerExecutor(runner=runner,
-                                     owner_token='owner-test-forged')
+        executor = db.DockerExecutor(
+            runner=runner, owner_token='owner-test-forged',
+            workspace_capacity=DEFAULT_WORKSPACE_CAPACITY)
         recipe = recipes.BUILTIN_RECIPE
         limits = eb.effective_limits(
             'standard', admin_max=admin_policy(), host_capacity=host_capacity())
@@ -2040,8 +2062,9 @@ class ReviewRegressionTests(JobsTestBase):
     def test_successful_recipe_run_reports_zero_exit_code(self):
         run = self.run_harness()
         runner = FakeDockerCliRunner()
-        executor = db.DockerExecutor(runner=runner,
-                                     owner_token='owner-test-exit')
+        executor = db.DockerExecutor(
+            runner=runner, owner_token='owner-test-exit',
+            workspace_capacity=DEFAULT_WORKSPACE_CAPACITY)
         recipe = recipes.BUILTIN_RECIPE
         limits = eb.effective_limits(
             'standard', admin_max=admin_policy(), host_capacity=host_capacity())

@@ -413,8 +413,20 @@ class DockerSimulator:
             spec = create[i + 1]
             destination, options = spec.split(':', 1)
             tmpfs[destination] = options
-        mount = self._option(create, '--mount')
-        source = mount.split('source=', 1)[1].split(',', 1)[0] if mount else None
+        mounts = []
+        for mount in arg_values(create, '--mount'):
+            fields = {}
+            for part in mount.split(','):
+                if '=' in part:
+                    key, value = part.split('=', 1)
+                    fields[key] = value
+            mounts.append({
+                'Type': fields.get('type', 'bind'),
+                'Source': fields.get('source'),
+                'Destination': fields.get('target'),
+                'RW': not ('readonly' in mount.split(',') or 'ro' in fields),
+                'Propagation': 'rprivate',
+            })
         cpu_count = int((self._option(create, '--cpus') or '0'))
         memory = int((self._option(create, '--memory') or '0'))
         nano = cpu_count * 1_000_000_000
@@ -457,24 +469,38 @@ class DockerSimulator:
                 'CpuPeriod': 0,
                 'Workdir': (self._option(create, '--workdir') or ''),
             },
-            'Mounts': [{
-                'Type': 'bind',
-                'Source': source,
-                'Destination': '/src',
-                'RW': False,
-                'Propagation': 'rprivate',
-            }],
+            'Mounts': mounts,
         }
         if self.mutate_inspect is not None:
             self.mutate_inspect(doc)
         return doc
 
 
-def make_docker(runner=None, **kwargs):
+def workspace_capacity_provider(*, limit_bytes=None):
+    """Offline stand-in for a trusted backend that attests /work capacity."""
+    def provider(*, workspace, limits):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               limits.temp_disk_bytes // 4))
+        value = (limits.temp_disk_bytes - tmp_bytes
+                 if limit_bytes is None else limit_bytes)
+        return {
+            'verified': True, 'limit_bytes': value,
+            'workspace': workspace['path'], 'dev': workspace['dev'],
+            'ino': workspace['ino'], 'mount_type': 'bind',
+        }
+    return provider
+
+
+DEFAULT_WORKSPACE_CAPACITY = workspace_capacity_provider()
+
+
+def make_docker(runner=None, workspace_capacity=DEFAULT_WORKSPACE_CAPACITY,
+                **kwargs):
     sim = DockerSimulator(**kwargs)
     fake = sim.runner() if runner is None else runner
     executor = db.DockerExecutor(
-        runner=fake, command=('/bin/true',), owner_token=OWNER)
+        runner=fake, command=('/bin/true',), owner_token=OWNER,
+        workspace_capacity=workspace_capacity)
     return executor, fake, sim
 
 
@@ -1877,6 +1903,222 @@ class HostExecutor(ex.Executor):
 
     def reconcile(self, job_id):
         raise AssertionError('host backend must never be called')
+
+
+class SharedWorkspaceCapacityTests(TempWorkspaceMixin, unittest.TestCase):
+    def setUp(self):
+        self.make_temp()
+        self.persist_snapshot()
+        from tools.controller import recipes as recipe_module
+        from tools.controller import workspace as workspace_module
+        self.recipes = recipe_module
+        self.workspace_module = workspace_module
+        self.plan = frozen_plan(test_ids=['synthetic_example_test'])
+        self.limits = effective_limits()
+        jobs_dir = self.run_dir / 'execution' / 'jobs'
+        jobs_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(self.run_dir / 'execution', 0o700)
+        os.chmod(jobs_dir, 0o700)
+        self.ws_root = jobs_dir / 'workspaces'
+        self.ws = workspace_module.BuildWorkspace.create(
+            self.ws_root, job_id='job-' + 'b' * 32,
+            plan_id=self.plan.plan_id, run_id=self.plan.run_id,
+            owner_token=OWNER)
+        self.addCleanup(self.ws.cleanup)
+
+    def prepare(self, executor):
+        return executor.prepare_recipe(
+            self.plan, snapshot_dir=str(self.snapshot_dir),
+            limits=self.limits, recipe=self.recipes.BUILTIN_RECIPE,
+            phase='build', workspace_dir=str(self.ws.path))
+
+    def test_shared_workspace_without_verified_capacity_provider_never_creates(self):
+        # The directory has broad container-writable mode bits, but filesystem
+        # permissions and ownership are not evidence of a byte quota.
+        self.assertEqual(os.stat(self.ws.path).st_mode & 0o777, 0o777)
+        executor, runner, sim = make_docker(workspace_capacity=None)
+        with self.assertRaises(ex.ExecutorError) as caught:
+            self.prepare(executor)
+        self.assertEqual(caught.exception.code, 'WORKSPACE_CAPACITY_UNVERIFIED')
+        self.assertEqual(runner.calls, [])
+        self.assertNotIn('create', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_shared_workspace_claim_must_match_inode_and_mount_identity(self):
+        base = workspace_capacity_provider()
+
+        def wrong_identity(*, workspace, limits):
+            claim = base(workspace=workspace, limits=limits)
+            claim['ino'] += 1
+            return claim
+
+        executor, runner, sim = make_docker(
+            workspace_capacity=wrong_identity)
+        with self.assertRaises(ex.ExecutorError) as caught:
+            self.prepare(executor)
+        self.assertEqual(caught.exception.code, 'WORKSPACE_CAPACITY_UNVERIFIED')
+        self.assertEqual(runner.calls, [])
+        self.assertNotIn('create', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_shared_workspace_plus_tmpfs_exact_limit_runs_each_step(self):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               self.limits.temp_disk_bytes // 4))
+        exact_work = self.limits.temp_disk_bytes - tmp_bytes
+        executor, runner, sim = make_docker(
+            workspace_capacity=workspace_capacity_provider(
+                limit_bytes=exact_work))
+        prepared = self.prepare(executor)
+        self.assertGreater(len(prepared.steps), 1)
+        record = executor._jobs[prepared.job_id]
+        self.assertEqual(record['workspace_limit_bytes'], exact_work)
+        calls = []
+        original_build = executor._build_create_argv
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs.get('workspace_limit_bytes'))
+            return original_build(*args, **kwargs)
+
+        executor._build_create_argv = spy
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertEqual(result['status'], 'COMPLETED', result)
+        self.assertTrue(result['ok'])
+        self.assertEqual(calls, [exact_work] * len(prepared.steps))
+        self.assertEqual(sim.containers, {})
+
+    def test_shared_workspace_one_byte_over_total_blocks_before_create(self):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               self.limits.temp_disk_bytes // 4))
+        over_work = self.limits.temp_disk_bytes - tmp_bytes + 1
+        executor, runner, sim = make_docker(
+            workspace_capacity=workspace_capacity_provider(
+                limit_bytes=over_work))
+        with self.assertRaises(ex.ExecutorError) as caught:
+            self.prepare(executor)
+        self.assertEqual(caught.exception.code, 'WORKSPACE_CAPACITY_EXCEEDS_LIMIT')
+        self.assertEqual(runner.calls, [])
+        self.assertNotIn('create', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_shared_workspace_revoked_after_prepare_blocks_before_create(self):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               self.limits.temp_disk_bytes // 4))
+        exact_work = self.limits.temp_disk_bytes - tmp_bytes
+        base = workspace_capacity_provider(limit_bytes=exact_work)
+        state = {'revoked': False}
+
+        def provider(*, workspace, limits):
+            if state['revoked']:
+                raise RuntimeError('quota backend unavailable')
+            return base(workspace=workspace, limits=limits)
+
+        executor, runner, sim = make_docker(workspace_capacity=provider)
+        prepared = self.prepare(executor)
+        state['revoked'] = True
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertEqual(result['status'], 'BLOCKED', result)
+        self.assertEqual(result['code'], 'WORKSPACE_CAPACITY_UNVERIFIED')
+        self.assertNotIn('create', runner.subcommands())
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_shared_workspace_raised_after_first_step_blocks_next_step(self):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               self.limits.temp_disk_bytes // 4))
+        exact_work = self.limits.temp_disk_bytes - tmp_bytes
+        base = workspace_capacity_provider(limit_bytes=exact_work)
+        calls = [0]
+
+        def provider(*, workspace, limits):
+            calls[0] += 1
+            claim = base(workspace=workspace, limits=limits)
+            if calls[0] > 3:
+                claim['limit_bytes'] = exact_work + 1
+            return claim
+
+        executor, runner, sim = make_docker(workspace_capacity=provider)
+        prepared = self.prepare(executor)
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertEqual(result['status'], 'BLOCKED', result)
+        self.assertEqual(result['code'], 'WORKSPACE_CAPACITY_EXCEEDS_LIMIT')
+        self.assertEqual(runner.subcommands().count('create'), 1)
+        self.assertEqual(runner.subcommands().count('start'), 1)
+        self.assertEqual(runner.subcommands().count('wait'), 1)
+        self.assertEqual(sim.containers, {})
+
+    def test_shared_workspace_revoked_after_inspect_cleans_unstarted_container(self):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               self.limits.temp_disk_bytes // 4))
+        exact_work = self.limits.temp_disk_bytes - tmp_bytes
+        base = workspace_capacity_provider(limit_bytes=exact_work)
+        calls = [0]
+
+        def provider(*, workspace, limits):
+            calls[0] += 1
+            if calls[0] >= 3:
+                return {'verified': False}
+            return base(workspace=workspace, limits=limits)
+
+        executor, runner, sim = make_docker(workspace_capacity=provider)
+        prepared = self.prepare(executor)
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertEqual(result['status'], 'BLOCKED', result)
+        self.assertEqual(result['code'], 'WORKSPACE_CAPACITY_UNVERIFIED')
+        self.assertEqual(runner.subcommands().count('create'), 1)
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_provider_delay_at_precreate_is_rechecked_before_create(self):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               self.limits.temp_disk_bytes // 4))
+        exact_work = self.limits.temp_disk_bytes - tmp_bytes
+        base = workspace_capacity_provider(limit_bytes=exact_work)
+        state = {'calls': 0, 'now': NOW}
+
+        def provider(*, workspace, limits):
+            state['calls'] += 1
+            if state['calls'] == 2:
+                state['now'] = NOW + 3601
+            return base(workspace=workspace, limits=limits)
+
+        executor, runner, sim = make_docker(workspace_capacity=provider)
+        executor.set_clock(lambda: state['now'])
+        prepared = self.prepare(executor)
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertEqual(result['status'], 'TIMEOUT', result)
+        self.assertEqual(result['code'], 'TIMEOUT')
+        self.assertEqual(state['calls'], 2)
+        self.assertNotIn('create', runner.subcommands())
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_provider_delay_at_prestart_is_rechecked_before_start(self):
+        tmp_bytes = max(1, min(db.MAX_TMP_BYTES,
+                               self.limits.temp_disk_bytes // 4))
+        exact_work = self.limits.temp_disk_bytes - tmp_bytes
+        base = workspace_capacity_provider(limit_bytes=exact_work)
+        state = {'calls': 0, 'now': NOW}
+
+        def provider(*, workspace, limits):
+            state['calls'] += 1
+            if state['calls'] == 3:
+                state['now'] = NOW + 3601
+            return base(workspace=workspace, limits=limits)
+
+        executor, runner, sim = make_docker(workspace_capacity=provider)
+        executor.set_clock(lambda: state['now'])
+        prepared = self.prepare(executor)
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertEqual(result['status'], 'TIMEOUT', result)
+        self.assertEqual(result['code'], 'TIMEOUT')
+        self.assertEqual(state['calls'], 3)
+        self.assertEqual(runner.subcommands().count('create'), 1)
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
 
 
 class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):

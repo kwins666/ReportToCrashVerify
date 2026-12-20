@@ -44,6 +44,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
 import threading
 import time
@@ -312,7 +313,7 @@ def _parse_tmpfs_options(spec):
 
 def verify_container_isolation(document, *, plan, limits, snapshot_dir,
                                uid=CONTAINER_UID, gid=CONTAINER_GID,
-                               workspace_dir=None):
+                               workspace_dir=None, workspace_capacity=None):
     """Return sorted names of every required effective property not proven.
 
     Missing fields are treated exactly like wrong values: an unverifiable
@@ -390,6 +391,33 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
             expected_workspace = str(Path(workspace_dir).resolve(strict=True))
         except (OSError, RuntimeError, TypeError, ValueError):
             expected_workspace = None
+    capacity_limit_bytes = None
+    if workspace_dir is not None:
+        capacity = workspace_capacity
+        try:
+            limit_bytes = (capacity.get('limit_bytes')
+                           if isinstance(capacity, Mapping) else None)
+            current_info = os.lstat(expected_workspace)
+        except (OSError, TypeError, ValueError):
+            limit_bytes = None
+            current_info = None
+        if (not isinstance(capacity, Mapping)
+                or capacity.get('verified') is not True
+                or expected_workspace is None
+                or capacity.get('workspace') != expected_workspace
+                or capacity.get('mount_type') != 'bind'
+                or type(capacity.get('dev')) is not int
+                or type(capacity.get('ino')) is not int
+                or type(limit_bytes) is not int or limit_bytes < 1
+                or limit_bytes > 2 ** 63 - 1
+                or current_info is None
+                or not stat.S_ISDIR(current_info.st_mode)
+                or current_info.st_uid != os.geteuid()
+                or current_info.st_dev != capacity.get('dev')
+                or current_info.st_ino != capacity.get('ino')):
+            missing.add('workspace_capacity_unverified')
+        else:
+            capacity_limit_bytes = limit_bytes
     mounts = document.get('Mounts')
     bind_mounts = []
     extra_mounts = False
@@ -540,6 +568,8 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
             size = parsed.get('size')
             if isinstance(size, str) and _SIZE_RE.fullmatch(size):
                 total += int(size)
+        if workspace_dir is not None and capacity_limit_bytes is not None:
+            total += capacity_limit_bytes
         if total <= 0 or total > limits.temp_disk_bytes:
             missing.add('tmpfs_total_bounded')
 
@@ -579,7 +609,8 @@ class DockerExecutor(Executor):
                  gid=CONTAINER_GID, owner_token=None,
                  min_server_version=MIN_SERVER_VERSION,
                  control_timeout=DEFAULT_CONTROL_TIMEOUT,
-                 probe_timeout=DEFAULT_PROBE_TIMEOUT, clock=None):
+                 probe_timeout=DEFAULT_PROBE_TIMEOUT, clock=None,
+                 workspace_capacity=None):
         if (not isinstance(executable, str) or not executable
                 or '\x00' in executable or '\n' in executable
                 or not (executable == DOCKER_EXECUTABLE
@@ -634,6 +665,10 @@ class DockerExecutor(Executor):
             raise ExecutorError('INVALID_BACKEND_CONFIGURATION',
                                 'trusted clock must be callable or omitted')
         self._clock = clock
+        if workspace_capacity is not None and not callable(workspace_capacity):
+            raise ExecutorError('INVALID_BACKEND_CONFIGURATION',
+                                'workspace capacity provider must be callable or omitted')
+        self._workspace_capacity = workspace_capacity
         self._jobs = {}
         self._lock = threading.RLock()
         self._attempt_callback = None
@@ -651,6 +686,88 @@ class DockerExecutor(Executor):
             raise ExecutorError('INVALID_BACKEND_CONFIGURATION',
                                 'trusted clock must be callable')
         self._clock = clock
+
+    def _verify_workspace_capacity(self, workspace, limits):
+        """Require a trusted backend claim bound to this workspace inode."""
+        if not callable(self._workspace_capacity):
+            raise ExecutorError(
+                'WORKSPACE_CAPACITY_UNVERIFIED',
+                'shared workspace has no trusted capacity provider')
+        try:
+            claim = self._workspace_capacity(
+                workspace=dict(workspace), limits=limits)
+        except ExecutorError:
+            raise
+        except Exception:
+            claim = None
+        if not isinstance(claim, Mapping) or claim.get('verified') is not True:
+            raise ExecutorError(
+                'WORKSPACE_CAPACITY_UNVERIFIED',
+                'shared workspace capacity is not verified')
+        limit_bytes = claim.get('limit_bytes')
+        if (type(limit_bytes) is not int or limit_bytes < 1
+                or limit_bytes > 2 ** 63 - 1):
+            raise ExecutorError(
+                'WORKSPACE_CAPACITY_UNVERIFIED',
+                'shared workspace capacity limit is invalid')
+        if (claim.get('workspace') != workspace.get('path')
+                or claim.get('dev') != workspace.get('dev')
+                or claim.get('ino') != workspace.get('ino')
+                or claim.get('mount_type') != 'bind'):
+            raise ExecutorError(
+                'WORKSPACE_CAPACITY_UNVERIFIED',
+                'shared workspace capacity identity does not match')
+        try:
+            tmp_bytes, _derived_work = _tmpfs_allocations(limits)
+        except ExecutorError:
+            raise
+        if tmp_bytes + limit_bytes > limits.temp_disk_bytes:
+            raise ExecutorError(
+                'WORKSPACE_CAPACITY_EXCEEDS_LIMIT',
+                'shared workspace plus temporary disk exceeds the limit')
+        return {
+            'verified': True, 'limit_bytes': limit_bytes,
+            'workspace': workspace['path'], 'dev': workspace['dev'],
+            'ino': workspace['ino'], 'mount_type': 'bind',
+        }
+
+    def _revalidate_workspace_capacity(self, record):
+        """Recheck the trusted provider before every create/start boundary."""
+        if record.get('workspace_dir') is None:
+            return None
+        try:
+            workspace = _workspace.validate_mount_identity(
+                record['workspace_dir'], plan_id=record['plan'].plan_id,
+                run_id=record['plan'].run_id, owner_token=self.owner_token)
+            current = self._verify_workspace_capacity(workspace, record['limits'])
+        except ExecutorError:
+            raise
+        except Exception:
+            raise ExecutorError(
+                'WORKSPACE_CAPACITY_UNVERIFIED',
+                'shared workspace capacity is no longer verified') from None
+        if current != record.get('workspace_capacity'):
+            raise ExecutorError(
+                'WORKSPACE_CAPACITY_CHANGED',
+                'shared workspace capacity changed after preparation')
+        return current
+
+    def _capacity_no_container_locked(self, record, code):
+        record['state'] = 'BLOCKED'
+        record['outcome'] = 'BLOCKED'
+        record['outcome_code'] = code
+        record['exit_code'] = None
+        record['cleanup'] = 'NOT_APPLICABLE'
+        record['cleanup_code'] = None
+        record['resource_id'] = None
+        record['owned_ids'] = []
+        record['remaining'] = []
+        record['started'] = False
+        return self._result(
+            'BLOCKED', code=code, ok=False, outcome='BLOCKED',
+            outcome_code=code, exit_code=None, started=False,
+            job_id=record['job_id'], resource_ids=[], remaining=[],
+            cleanup='NOT_APPLICABLE')
 
     def _read_trusted_time(self):
         if not callable(self._clock):
@@ -939,8 +1056,19 @@ class DockerExecutor(Executor):
     # prepare
     # ------------------------------------------------------------------
     def _build_create_argv(self, plan, limits, snapshot_dir, job_id, job_name,
-                           *, command=None, workspace_dir=None):
+                           *, command=None, workspace_dir=None,
+                           workspace_limit_bytes=None):
         tmp_bytes, work_bytes = _tmpfs_allocations(limits)
+        if workspace_dir is not None:
+            if (type(workspace_limit_bytes) is not int
+                    or workspace_limit_bytes < 1):
+                raise ExecutorError(
+                    'WORKSPACE_CAPACITY_UNVERIFIED',
+                    'shared workspace capacity is not verified')
+            if tmp_bytes + workspace_limit_bytes > limits.temp_disk_bytes:
+                raise ExecutorError(
+                    'WORKSPACE_CAPACITY_EXCEEDS_LIMIT',
+                    'shared workspace plus temporary disk exceeds the limit')
         tmpfs_tmp = (f'rw,nosuid,nodev,noexec,size={tmp_bytes},mode=1777')
         tmpfs_work = (f'rw,nosuid,nodev,size={work_bytes},mode=0700,'
                       f'uid={self._uid},gid={self._gid}')
@@ -1133,7 +1261,7 @@ class DockerExecutor(Executor):
         _tmpfs_allocations(resolved)
         verified_snapshot = self._verify_snapshot_for_recipe(frozen, snapshot_dir)
         try:
-            verified_workspace = _workspace.validate_for_mount(
+            workspace_identity = _workspace.validate_mount_identity(
                 workspace_dir, plan_id=frozen.plan_id, run_id=frozen.run_id,
                 owner_token=self.owner_token)
         except _workspace.WorkspaceError as exc:
@@ -1141,12 +1269,16 @@ class DockerExecutor(Executor):
                 exc.code if re.fullmatch(r'[A-Z][A-Z0-9_]+', exc.code)
                 else 'WORKSPACE_UNSAFE',
                 'controller build workspace is not valid') from None
+        verified_workspace = workspace_identity['path']
+        capacity = self._verify_workspace_capacity(
+            workspace_identity, resolved)
         self._verify_local_image(frozen)
         job_id = new_job_id()
         job_name = 'rtc-' + job_id[4:]
         create_argv = self._build_create_argv(
             frozen, resolved, verified_snapshot, job_id, job_name,
-            command=steps[0], workspace_dir=verified_workspace)
+            command=steps[0], workspace_dir=verified_workspace,
+            workspace_limit_bytes=capacity['limit_bytes'])
         prepared = PreparedJob(
             backend=self.backend, synthetic=False, job_id=job_id,
             plan_id=frozen.plan_id, image_digest=frozen.image_digest,
@@ -1169,6 +1301,8 @@ class DockerExecutor(Executor):
                 'recipe': True, 'recipe_phase': phase,
                 'recipe_steps': tuple(steps), 'recipe_state': 'PREPARED',
                 'recipe_commands': [], 'workspace_dir': verified_workspace,
+                'workspace_capacity': capacity,
+                'workspace_limit_bytes': capacity['limit_bytes'],
             }
         return prepared
 
@@ -1290,7 +1424,8 @@ class DockerExecutor(Executor):
             step_argv = self._build_create_argv(
                 record['plan'], record['limits'], registered.snapshot_dir,
                 job.job_id, registered.container_name, command=step,
-                workspace_dir=registered.workspace_dir)
+                workspace_dir=registered.workspace_dir,
+                workspace_limit_bytes=record.get('workspace_limit_bytes'))
             step_prepared = PreparedJob(
                 backend=self.backend, synthetic=False, job_id=job.job_id,
                 plan_id=job.plan_id, image_digest=job.image_digest,
@@ -1695,6 +1830,10 @@ class DockerExecutor(Executor):
                     step_skipped=True)
             record['state'] = 'CREATING'
             self._record_attempt_identity(record)
+            try:
+                self._revalidate_workspace_capacity(record)
+            except ExecutorError as exc:
+                return self._capacity_no_container_locked(record, exc.code)
             boundary, _clock_remaining = self._clock_boundary(clock_state)
             if boundary in ('EXPIRED', 'UNAVAILABLE'):
                 return self._clock_no_container_locked(record, boundary)
@@ -1813,7 +1952,8 @@ class DockerExecutor(Executor):
             document, plan=record['plan'], limits=record['limits'],
             snapshot_dir=record['prepared'].snapshot_dir,
             uid=self._uid, gid=self._gid,
-            workspace_dir=record.get('workspace_dir'))
+            workspace_dir=record.get('workspace_dir'),
+            workspace_capacity=record.get('workspace_capacity'))
         with lock:
             if record['cancel_requested']:
                 return self._cancellation_result_locked(record)
@@ -1833,6 +1973,12 @@ class DockerExecutor(Executor):
                     resource_ids=list(record['owned_ids']),
                     remaining=list(record['remaining']), cleanup=cleanup,
                     missing=list(missing))
+            try:
+                self._revalidate_workspace_capacity(record)
+            except ExecutorError as exc:
+                return self._finish_with_cleanup(
+                    record, outcome='BLOCKED', outcome_code=exc.code,
+                    exit_code=None, started=False, kill=False)
             boundary, _clock_remaining = self._clock_boundary(clock_state)
             if boundary in ('EXPIRED', 'UNAVAILABLE'):
                 status = 'TIMEOUT' if boundary == 'EXPIRED' else 'BLOCKED'

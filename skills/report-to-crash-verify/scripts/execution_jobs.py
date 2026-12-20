@@ -334,7 +334,7 @@ class ExecutionJobs:
                  catalog=None, approved_tests=None, recipes_registry=None,
                  image_catalog=None, admin_max=None, host_capacity=None,
                  user_hard_caps=None, user_seconds=None, budget_config=None,
-                 snapshot_root=None, clock=None):
+                 snapshot_root=None, clock=None, workspace_capacity=None):
         for name in ('authorize', 'get_lease', 'cancel_lease', 'finish_lease'):
             if not callable(getattr(authority, name, None)):
                 raise JobsError('INVALID_CONFIGURATION',
@@ -370,6 +370,8 @@ class ExecutionJobs:
                 # In-memory/test authorities cannot persist the token; a
                 # manager with a fresh random token must not claim recovery.
                 docker_options['owner_token'] = 'owner-' + secrets.token_hex(16)
+            if workspace_capacity is not None:
+                docker_options['workspace_capacity'] = workspace_capacity
             try:
                 docker_executor = DockerExecutor(**docker_options)
             except ExecutorError as exc:

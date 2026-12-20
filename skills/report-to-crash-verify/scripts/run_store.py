@@ -51,6 +51,10 @@ environ=None) -> dict``
     Read-only run information/progress derived from the stored state.
 ``workspace_lock(workspace_root)``
     Serialize a read/modify/write of one workspace root.
+``execution_ledger_path(run_dir)``
+    Path of the v0.3 cumulative execution budget snapshot below one run
+    (``<run>/execution/ledger.json``); it creates nothing and does not change
+    any legacy v0.2 workspace path.
 ``read_managed_json(path, *, missing_code=None, missing_message=None)``
     Read one managed regular JSON file without following a symlink.  A
     missing optional file returns ``None``; malformed or unsafe files raise
@@ -576,6 +580,11 @@ def _workspace_lock(workspace_root):
 def workspace_lock(workspace_root):
     """Return the context manager that serializes workspace updates."""
     return _workspace_lock(workspace_root)
+
+
+def execution_ledger_path(run_dir):
+    """Return the cumulative execution ledger path inside one run (no I/O)."""
+    return Path(run_dir) / 'execution' / 'ledger.json'
 
 
 def _save_yaml(path, value):

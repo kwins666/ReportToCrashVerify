@@ -95,6 +95,37 @@ def _pairs_no_duplicates(pairs):
     return result
 
 
+def _overlaps_casefold(first, second):
+    """Conservative component-prefix overlap, case-folded on every platform."""
+    first_parts = tuple(part.casefold() for part in first.split('/'))
+    second_parts = tuple(part.casefold() for part in second.split('/'))
+    shorter = min(len(first_parts), len(second_parts))
+    return first_parts[:shorter] == second_parts[:shorter]
+
+
+def _existing_self_and_ancestors(path):
+    """Return stat of path (when it exists) plus every existing ancestor."""
+    self_info = None
+    chain = []
+    current = path
+    first = True
+    while True:
+        try:
+            info = os.stat(current)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        else:
+            if first:
+                self_info = info
+            chain.append(info)
+        first = False
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return self_info, chain
+
+
 def _normalize_endpoint(endpoint, workspace_root):
     if not isinstance(endpoint, str) or not endpoint:
         raise ControllerClientError('INVALID_ENDPOINT', 'endpoint must be an absolute Unix socket path')
@@ -129,15 +160,50 @@ def _normalize_endpoint(endpoint, workspace_root):
         except (TypeError, ValueError, OSError, RuntimeError):
             raise ControllerClientError('INVALID_ENDPOINT_CONFIGURATION',
                                         'workspace root is invalid') from None
-        for base, candidate in ((workspace, candidate),
-                                (resolved_workspace, resolved_candidate)):
-            folded_base = os.path.normcase(base)
-            folded_candidate = os.path.normcase(candidate)
-            if folded_candidate == folded_base or folded_candidate.startswith(
-                    folded_base.rstrip('/') + '/'):
+        # os.path.normcase is a no-op on POSIX/macOS.  Default APFS is
+        # case-insensitive, so compare case-folded components as well as
+        # resolved paths, then check filesystem identity in both directions
+        # (endpoint inside/equal workspace, or endpoint an ancestor of it).
+        # Any location that cannot be inspected fails closed.
+        for base, candidate_path in ((workspace, candidate),
+                                     (resolved_workspace, resolved_candidate)):
+            if _overlaps_casefold(base, candidate_path):
                 raise ControllerClientError(
                     'INVALID_ENDPOINT',
                     'controller endpoint must be outside the project workspace')
+        try:
+            workspace_info, workspace_chain = _existing_self_and_ancestors(
+                resolved_workspace)
+            candidate_info, candidate_chain = _existing_self_and_ancestors(
+                resolved_candidate)
+        except OSError:
+            raise ControllerClientError(
+                'INVALID_ENDPOINT_CONFIGURATION',
+                'controller endpoint location could not be verified') from None
+        if workspace_info is not None and candidate_info is not None:
+            try:
+                if os.path.samefile(resolved_workspace, resolved_candidate):
+                    raise ControllerClientError(
+                        'INVALID_ENDPOINT',
+                        'controller endpoint must be outside the project workspace')
+            except OSError:
+                raise ControllerClientError(
+                    'INVALID_ENDPOINT_CONFIGURATION',
+                    'controller endpoint location could not be verified') from None
+        if workspace_info is not None and stat.S_ISDIR(workspace_info.st_mode):
+            workspace_identity = (workspace_info.st_dev, workspace_info.st_ino)
+            for info in candidate_chain:
+                if (info.st_dev, info.st_ino) == workspace_identity:
+                    raise ControllerClientError(
+                        'INVALID_ENDPOINT',
+                        'controller endpoint must be outside the project workspace')
+        if candidate_info is not None and stat.S_ISDIR(candidate_info.st_mode):
+            candidate_identity = (candidate_info.st_dev, candidate_info.st_ino)
+            for info in workspace_chain:
+                if (info.st_dev, info.st_ino) == candidate_identity:
+                    raise ControllerClientError(
+                        'INVALID_ENDPOINT',
+                        'controller endpoint must be outside the project workspace')
     return normalized
 
 

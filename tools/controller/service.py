@@ -50,8 +50,8 @@ import policy as _legacy_policy
 import source_snapshot as _snapshot
 from tools.controller.docker_backend import DockerExecutor
 from tools.controller.executor import (
-    ExecutorError, ExecutionPlan, PreparedJob, SyntheticExecutor,
-    SYNTHETIC_ENFORCEMENT,
+    ExecutorError, ExecutionPlan, NOT_VERIFIED_ENFORCEMENT, PreparedJob,
+    SyntheticExecutor, SYNTHETIC_ENFORCEMENT,
 )
 
 RESULT_SCHEMA_VERSION = 1
@@ -199,7 +199,9 @@ class ControllerService:
             enforcement = SYNTHETIC_ENFORCEMENT
             simulated = True
         else:
-            enforcement = _DOCKER_ENFORCEMENT
+            # Enforcement is only claimed once a job actually reached the
+            # verified container lifecycle; pre-probe denials never did.
+            enforcement = NOT_VERIFIED_ENFORCEMENT
             simulated = not bool(getattr(self._executor, 'is_real_runner', False))
         result = {
             'schema_version': RESULT_SCHEMA_VERSION,
@@ -270,12 +272,89 @@ class ControllerService:
         except Exception:
             return False
 
+    @staticmethod
+    def _ledger_has_active_attempt(ledger):
+        """Conservatively detect another attempt owning the ledger."""
+        if ledger is None:
+            return False
+        try:
+            snapshot = ledger.snapshot()
+            return (isinstance(snapshot, Mapping)
+                    and snapshot.get('active_attempt') is not None)
+        except Exception:
+            return True
+
+    @staticmethod
+    def _retry_available(ledger, attempt_kind, now):
+        """Whether another attempt is actually permitted by ledger + lease."""
+        try:
+            snapshot = ledger.snapshot()
+            if (not isinstance(snapshot, Mapping)
+                    or snapshot.get('status') != _budget.LEDGER_ACTIVE
+                    or snapshot.get('active_attempt') is not None):
+                return False
+            outcomes = snapshot.get('last_outcomes')
+            retries = snapshot.get('retries')
+            limits = snapshot.get('limits')
+            if (not isinstance(outcomes, Mapping) or not isinstance(retries, Mapping)
+                    or not isinstance(limits, Mapping)):
+                return False
+            if outcomes.get(attempt_kind) not in _budget.RECOVERABLE_OUTCOMES:
+                return False
+            used = retries.get(attempt_kind)
+            allowed = limits.get(attempt_kind + '_retries')
+            if type(used) is not int or type(allowed) is not int or used >= allowed:
+                return False
+            return ledger.can_start(now) is True
+        except Exception:
+            return False
+
     def _abort_before_run(self, reply, lease_id, ledger=None, now=None):
+        if self._ledger_has_active_attempt(ledger):
+            # A duplicate/overlapping call must never cancel the lease or
+            # ledger owned by another in-flight attempt.
+            reply['lease_id'] = lease_id if isinstance(lease_id, str) else None
+            reply['lease_closed'] = False
+            return reply
         if ledger is not None and now is not None:
             self._cancel_ledger_idle(ledger, now)
         closed = self._cancel_lease(lease_id)
         reply['lease_id'] = lease_id if isinstance(lease_id, str) else None
         reply['lease_closed'] = closed
+        return reply
+
+    def _abort_reserved_attempt(self, reply, lease_id, ledger, attempt_kind,
+                                reservation, limits, now):
+        """Finalize our reserved attempt when refusing to invoke the executor."""
+        finish_now = self._read_clock(now)
+        finalized = False
+        try:
+            ledger.finish_attempt(attempt_kind, finish_now,
+                                  outcome=_budget.OUTCOME_ABNORMAL)
+            finalized = True
+        except Exception:
+            finalized = False
+        if finalized:
+            try:
+                snapshot = ledger.snapshot()
+                if (isinstance(snapshot, Mapping)
+                        and snapshot.get('status') == _budget.LEDGER_ACTIVE):
+                    ledger.finish_lease(finish_now, status=_budget.LEDGER_CANCELED)
+            except Exception:
+                pass
+        closed = self._cancel_lease(lease_id)
+        reply['lease_id'] = lease_id if isinstance(lease_id, str) else None
+        reply['lease_closed'] = closed
+        reply['budget'] = {
+            'attempt_number': (reservation.get('number')
+                               if isinstance(reservation, Mapping)
+                               and type(reservation.get('number')) is int else None),
+            'retry': (bool(reservation.get('retry'))
+                      if isinstance(reservation, Mapping) else False),
+            'outcome': _budget.OUTCOME_ABNORMAL,
+            'finalized': finalized,
+            'limits': limits.as_dict(),
+        }
         return reply
 
     # ------------------------------------------------------------------
@@ -531,10 +610,16 @@ class ControllerService:
         try:
             reservation = ledger.reserve_attempt(attempt_kind, now)
         except _budget.ExecutionBudgetError as exc:
-            return self._abort_before_run(
-                self._deny('BLOCKED', _safe_code(exc.code, 'BUDGET_BLOCKED'),
-                           plan_id=plan_id, intent=intent, job_id=prepared.job_id,
-                           lease_id=lease_id), lease_id, ledger=ledger, now=now)
+            code = _safe_code(exc.code, 'BUDGET_BLOCKED')
+            reply = self._deny(
+                'BLOCKED', code, plan_id=plan_id, intent=intent,
+                job_id=prepared.job_id, lease_id=lease_id)
+            if code == 'ATTEMPT_IN_PROGRESS':
+                # The active attempt owns the ledger and the lease; a
+                # duplicate/overlapping retry must not cancel either.
+                reply['lease_closed'] = False
+                return reply
+            return self._abort_before_run(reply, lease_id, ledger=ledger, now=now)
         except Exception:
             return self._abort_before_run(
                 self._deny('BLOCKED', 'BUDGET_UNAVAILABLE',
@@ -542,16 +627,34 @@ class ControllerService:
                            lease_id=lease_id), lease_id, ledger=ledger, now=now)
 
         # Finite timeout for this single execution step.
+        lease_expires = lease.get('expires_at')
         try:
             remaining = ledger.remaining(now)
+            if type(remaining) is not int:
+                raise TypeError('remaining budget must be an integer')
+            lease_remaining = (lease_expires - now
+                               if type(lease_expires) is int and type(now) is int else 0)
+            timeout = min(remaining, limits.step_timeout_seconds, lease_remaining)
+            if type(timeout) is not int:
+                raise TypeError('execution timeout must be an integer')
         except Exception:
-            remaining = 0
-        lease_expires = lease.get('expires_at')
-        lease_remaining = (lease_expires - now
-                           if type(lease_expires) is int and type(now) is int else 0)
-        timeout = min(remaining, limits.step_timeout_seconds, lease_remaining)
+            reply = self._deny(
+                'BLOCKED', 'BUDGET_UNAVAILABLE', plan_id=plan_id,
+                intent=intent, job_id=prepared.job_id, lease_id=lease_id)
+            return self._abort_reserved_attempt(
+                reply, lease_id, ledger, attempt_kind, reservation, limits, now)
         if timeout < 1:
-            timeout = 1
+            if remaining < 1:
+                code = 'BUDGET_EXHAUSTED'
+            elif lease_remaining < 1:
+                code = 'LEASE_EXPIRED'
+            else:
+                code = 'INVALID_TIMEOUT'
+            reply = self._deny(
+                'BLOCKED', code, plan_id=plan_id, intent=intent,
+                job_id=prepared.job_id, lease_id=lease_id)
+            return self._abort_reserved_attempt(
+                reply, lease_id, ledger, attempt_kind, reservation, limits, now)
 
         # Run the immutable prepared job; never pass commands or shell strings.
         try:
@@ -602,9 +705,11 @@ class ControllerService:
 
         retryable = bool(
             budget_outcome == _budget.OUTCOME_INFRASTRUCTURE_ERROR
+            and primary_code in ('CREATE_FAILED', 'START_FAILED', 'WAIT_FAILED')
             and cleanup in ('CLEAN', 'NOT_APPLICABLE')
             and run_result['remaining_resource_ids'] == []
-            and finalized)
+            and finalized
+            and self._retry_available(ledger, attempt_kind, finish_now))
 
         lease_closed = False
         terminal_ledger_code = None
@@ -679,6 +784,10 @@ class ControllerService:
                 return _budget.OUTCOME_INFRASTRUCTURE_ERROR
             return 'TEST_FAILED'
         if outcome in ('CREATE_FAILED', 'START_FAILED'):
+            if primary_code != outcome:
+                # Cancellation or an unverified/ambiguous start/create result
+                # is terminal and must never keep the lease retryable.
+                return _budget.OUTCOME_ABNORMAL
             return _budget.OUTCOME_INFRASTRUCTURE_ERROR
         if outcome == 'TIMEOUT':
             return _budget.OUTCOME_TIMED_OUT
@@ -699,7 +808,8 @@ class ControllerService:
             'remaining_resource_ids': [], 'missing': [],
             'synthetic': prepared.synthetic, 'simulated': True,
             'executed_real': False, 'enforcement': (
-                SYNTHETIC_ENFORCEMENT if prepared.synthetic else _DOCKER_ENFORCEMENT),
+                SYNTHETIC_ENFORCEMENT if prepared.synthetic
+                else NOT_VERIFIED_ENFORCEMENT),
         }
         if not isinstance(raw, Mapping):
             return fallback
@@ -713,6 +823,9 @@ class ControllerService:
         raw_outcome_code = raw.get('outcome_code')
         outcome_code = (None if raw_outcome_code is None else
                         _safe_code(raw_outcome_code, 'EXECUTOR_ERROR'))
+        if (outcome_code is None
+                and code in ('CREATE_FAILED', 'START_FAILED', 'WAIT_FAILED')):
+            outcome_code = code
         exit_code = raw.get('exit_code')
         if type(exit_code) is not int or exit_code < 0:
             exit_code = None
@@ -743,7 +856,9 @@ class ControllerService:
         if prepared.synthetic:
             enforcement = SYNTHETIC_ENFORCEMENT
         else:
-            enforcement = _DOCKER_ENFORCEMENT
+            enforcement = (NOT_VERIFIED_ENFORCEMENT
+                           if raw.get('enforcement') != _DOCKER_ENFORCEMENT
+                           else _DOCKER_ENFORCEMENT)
         return {
             'ok': raw.get('ok') is True,
             'status': status,

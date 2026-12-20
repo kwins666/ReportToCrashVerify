@@ -306,6 +306,20 @@ Implemented components:
   `volume prune`, `network prune` or global cleanup command exists. Results
   never include raw runner exceptions, stderr or paths. A fake runner marks
   results `simulated: true`, `executed_real: false`.
+  Cancellation during an in-flight `create` or `start` never claims `CLEAN`:
+  `cancel` records the request and returns `CLEANUP_PENDING`
+  (`CANCEL_IN_PROGRESS`). `run` re-checks the cancellation flag under the job
+  lock before publishing `STARTING`, and once an ambiguous `create`/`start`
+  returns it kills/removes only a verified owned container or reports
+  `CLEANUP_PENDING`. An ambiguous create timeout whose daemon inspect is
+  missing/errors after the timeout is `CLEANUP_PENDING` /
+  `OWNERSHIP_UNVERIFIED` (never clean or retryable); reconcile may adopt and
+  remove only a uniquely named container whose id, name and labels all match.
+  A timed-out/errored start is cleaned up if possible but reported with
+  `START_UNVERIFIED` and is never retryable. Results claim
+  `DOCKER_DAEMON_AND_CONTAINER_CONFIG` only after the job's effective
+  container configuration was verified; probe and pre-run denials report
+  `NOT_VERIFIED`.
 - `tools/controller/service.py`: `ControllerService` is the library the
   future trusted controller process would call. Its request payload is closed
   to `{"plan_id", "intent"}`; principal, trusted time, mode, legacy gate
@@ -332,6 +346,16 @@ Implemented components:
   describes the represented lifecycle only and is not proof of real
   execution: `executed`/`executed_real` stay false for synthetic and
   fake-runner contract runs.
+  `retryable` is true only while the ledger still has an unused retry for the
+  attempt kind and `can_start` permits another attempt; exhausted retries or
+  cancelled/uncertain outcomes close the ledger and task lease terminally.
+  A duplicate overlapping retry that reaches `ATTEMPT_IN_PROGRESS` does not
+  cancel the active attempt's lease or ledger. A failure/zero result from the
+  remaining-budget lookup after reservation aborts before `run` (never a
+  guessed one-second timeout), finalizes the reserved attempt as `ABNORMAL`
+  and closes the ledger and lease. Pre-probe denials report
+  `enforcement: "NOT_VERIFIED"`. `SyntheticExecutor.reconcile` keeps
+  non-empty remaining ids as `CLEANUP_PENDING`, never `CLEAN`.
 - `skills/report-to-crash-verify/scripts/controller_client.py`:
   `ControllerClient` and standalone `main` speak bounded newline-delimited
   strict JSON only over an absolute local POSIX Unix-domain socket outside an
@@ -343,6 +367,10 @@ Implemented components:
   execution. Requests carry only operation and plan id/intent; malformed,
   duplicate-key, unknown-field, wrong-type or oversized responses are
   rejected without echo. Not wired into `rtc`; no CLI execute/cancel exists.
+  Workspace exclusion uses case-folded component overlap plus filesystem
+  identity checks of existing paths/ancestors in both directions (like the
+  approval store guard), so case-variant, symlink and ancestor endpoints on
+  case-insensitive filesystems fail closed.
 
 Task 5 limitations and deployment work explicitly NOT done:
 

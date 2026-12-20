@@ -593,6 +593,25 @@ class ExecutorInterfaceTests(unittest.TestCase):
         self.assertEqual(replay['code'], 'ALREADY_CANCELED')
         self.assertTrue(replay['duplicate'])
 
+    def test_synthetic_reconcile_does_not_claim_clean_with_remaining_resources(self):
+        synthetic = ex.SyntheticExecutor(outcome='CLEANUP_PENDING')
+        plan = frozen_plan()
+        prepared = synthetic.prepare(plan, snapshot_dir='/synthetic/not-used',
+                                     limits=effective_limits())
+        result = synthetic.run(prepared, timeout_seconds=10)
+        self.assertEqual(result['status'], 'CLEANUP_PENDING')
+        self.assertEqual(result['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(result['remaining_resource_ids'],
+                         ['synthetic-owned-' + prepared.job_id])
+        reconciled = synthetic.reconcile(prepared.job_id)
+        self.assertFalse(reconciled['ok'])
+        self.assertEqual(reconciled['status'], 'CLEANUP_PENDING')
+        self.assertEqual(reconciled['cleanup'], 'CLEANUP_PENDING')
+        self.assertNotEqual(reconciled['cleanup'], 'CLEAN')
+        self.assertEqual(reconciled['remaining_resource_ids'],
+                         ['synthetic-owned-' + prepared.job_id])
+        self.assertTrue(reconciled['reconciled'])
+
 
 
 def arg_value(argv, name):
@@ -1252,6 +1271,345 @@ class DockerLifecycleTests(TempWorkspaceMixin, unittest.TestCase):
             executor.run(prepared, timeout_seconds=120)
         self.assertEqual(caught.exception.code, 'INVALID_PREPARED_JOB')
         self.assertEqual(len(runner.calls), count)
+
+
+class DockerCancellationRaceTests(TempWorkspaceMixin, unittest.TestCase):
+    """Deterministic blocking-runner races for create/start/cancel."""
+
+    def setUp(self):
+        self.make_temp()
+        self.persist_snapshot()
+
+    def prepare_with(self, sim, handler):
+        runner = ScriptedRunner(handler)
+        executor = db.DockerExecutor(
+            runner=runner, command=('/bin/true',), owner_token=OWNER)
+        prepared = executor.prepare(
+            frozen_plan(), snapshot_dir=str(self.snapshot_dir),
+            limits=effective_limits())
+        return executor, runner, prepared
+
+    @staticmethod
+    def run_in_thread(executor, prepared, holder):
+        def invoke():
+            try:
+                holder['run'] = executor.run(prepared, timeout_seconds=120)
+            except BaseException as exc:  # surfaced by the test assertion
+                holder['error'] = exc
+        thread = threading.Thread(target=invoke)
+        thread.start()
+        return thread
+
+    def test_cancel_during_blocked_create_is_pending_and_run_cleans_without_start(self):
+        sim = DockerSimulator()
+        original = sim.handle
+        entered = threading.Event()
+        release = threading.Event()
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'create'):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('create gate was not released')
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        holder = {}
+        thread = self.run_in_thread(executor, prepared, holder)
+        try:
+            self.assertTrue(entered.wait(5))
+            cancel = executor.cancel(prepared.job_id)
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', holder)
+        self.assertEqual(cancel['status'], 'CLEANUP_PENDING')
+        self.assertFalse(cancel['ok'])
+        self.assertEqual(cancel['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(cancel['outcome'], 'CANCELED')
+        result = holder['run']
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['status'], 'CANCELED')
+        self.assertEqual(result['code'], 'CANCELED')
+        self.assertEqual(result['outcome'], 'CANCELED')
+        self.assertFalse(result['started'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertEqual(result['remaining_resource_ids'], [])
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.rm_targets, [CONTAINER_ID])
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
+
+    def test_cancel_during_blocked_start_is_pending_then_run_kills_and_removes(self):
+        sim = DockerSimulator()
+        original = sim.handle
+        entered = threading.Event()
+        release = threading.Event()
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'start'):
+                outcome = original(argv, timeout, runner)
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('start gate was not released')
+                return outcome
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        holder = {}
+        thread = self.run_in_thread(executor, prepared, holder)
+        try:
+            self.assertTrue(entered.wait(5))
+            cancel = executor.cancel(prepared.job_id)
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', holder)
+        self.assertEqual(cancel['status'], 'CLEANUP_PENDING')
+        self.assertFalse(cancel['ok'])
+        self.assertEqual(cancel['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(cancel['outcome'], 'CANCELED')
+        result = holder['run']
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['status'], 'CANCELED')
+        self.assertEqual(result['code'], 'CANCELED')
+        self.assertEqual(result['outcome'], 'CANCELED')
+        self.assertTrue(result['started'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertEqual(result['remaining_resource_ids'], [])
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.kill_signal, '--signal=KILL')
+        self.assertEqual(sim.rm_targets, [CONTAINER_ID])
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
+
+    def test_cancel_during_blocked_start_then_start_failure_is_canceled_not_retryable(self):
+        sim = DockerSimulator()
+        original = sim.handle
+        entered = threading.Event()
+        release = threading.Event()
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'start'):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('start gate was not released')
+                return failed('start failed after cancellation')
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        holder = {}
+        thread = self.run_in_thread(executor, prepared, holder)
+        try:
+            self.assertTrue(entered.wait(5))
+            cancel = executor.cancel(prepared.job_id)
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', holder)
+        self.assertEqual(cancel['status'], 'CLEANUP_PENDING')
+        self.assertFalse(cancel['ok'])
+        self.assertEqual(cancel['cleanup'], 'CLEANUP_PENDING')
+        result = holder['run']
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['status'], 'CANCELED')
+        self.assertEqual(result['code'], 'CANCELED')
+        self.assertEqual(result['outcome'], 'CANCELED')
+        self.assertFalse(result['started'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertEqual(result['resource_ids'], [CONTAINER_ID])
+        self.assertEqual(result['remaining_resource_ids'], [])
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.rm_targets, [CONTAINER_ID])
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
+        replay = executor.cancel(prepared.job_id)
+        self.assertEqual(replay['code'], 'ALREADY_CANCELED')
+        self.assertEqual(replay['cleanup'], 'CLEAN')
+
+    def test_cancel_during_ownership_inspect_with_failed_rm_never_starts(self):
+        sim = DockerSimulator(fail_rm=1)
+        original = sim.handle
+        entered = threading.Event()
+        release = threading.Event()
+        blocked = [False]
+
+        def handler(argv, timeout, runner):
+            if (argv[:2] == ('docker', 'inspect') and argv[-1] == CONTAINER_ID
+                    and not blocked[0]):
+                blocked[0] = True
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('inspect gate was not released')
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        holder = {}
+        thread = self.run_in_thread(executor, prepared, holder)
+        try:
+            self.assertTrue(entered.wait(5))
+            cancel = executor.cancel(prepared.job_id)
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', holder)
+        self.assertEqual(cancel['status'], 'CLEANUP_PENDING')
+        self.assertEqual(cancel['code'], 'CLEANUP_FAILED')
+        self.assertEqual(cancel['outcome'], 'CANCELED')
+        self.assertFalse(cancel['ok'])
+        self.assertEqual(cancel['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(cancel['remaining_resource_ids'], [CONTAINER_ID])
+        result = holder['run']
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'CLEANUP_PENDING')
+        self.assertEqual(result['code'], 'CLEANUP_FAILED')
+        self.assertEqual(result['outcome'], 'CANCELED')
+        self.assertFalse(result['started'])
+        self.assertEqual(result['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(result['remaining_resource_ids'], [CONTAINER_ID])
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.running, set())
+        self.assertIn(CONTAINER_ID, sim.containers)
+        self.assertEqual(sim.rm_targets, [CONTAINER_ID])
+        reconciled = executor.reconcile(prepared.job_id)
+        self.assertEqual(reconciled['status'], 'CANCELED')
+        self.assertEqual(reconciled['code'], 'CANCELED')
+        self.assertEqual(reconciled['cleanup'], 'CLEAN')
+        self.assertEqual(reconciled['remaining_resource_ids'], [])
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
+
+    def test_ambiguous_create_timeout_missing_inspect_is_ownership_unverified_pending(self):
+        sim = DockerSimulator()
+        original = sim.handle
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'create'):
+                raise db.RunnerTimeout('create deadline exceeded')
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'CLEANUP_PENDING')
+        self.assertEqual(result['code'], 'OWNERSHIP_UNVERIFIED')
+        self.assertEqual(result['outcome'], 'CREATE_FAILED')
+        self.assertEqual(result['outcome_code'], 'OWNERSHIP_UNVERIFIED')
+        self.assertFalse(result['started'])
+        self.assertEqual(result['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(result['resource_ids'], [])
+        self.assertEqual(result['remaining_resource_ids'], [prepared.container_name])
+        self.assertEqual(sim.rm_targets, [])
+        self.assertEqual(sim.containers, {})
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        reconciled = executor.reconcile(prepared.job_id)
+        self.assertFalse(reconciled['ok'])
+        self.assertEqual(reconciled['status'], 'CLEANUP_PENDING')
+        self.assertEqual(reconciled['code'], 'OWNERSHIP_UNVERIFIED')
+        self.assertEqual(reconciled['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(reconciled['remaining_resource_ids'], [prepared.container_name])
+        self.assertEqual(sim.rm_targets, [])
+        self.assertTrue(reconciled['reconciled'])
+
+    def test_ambiguous_create_timeout_inspect_error_is_also_pending(self):
+        sim = DockerSimulator()
+        original = sim.handle
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'create'):
+                raise db.RunnerTimeout('create deadline exceeded')
+            if argv[:2] == ('docker', 'inspect') and argv[-1].startswith('rtc-'):
+                raise RuntimeError('daemon inspect exploded')
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'CLEANUP_PENDING')
+        self.assertEqual(result['code'], 'OWNERSHIP_UNVERIFIED')
+        self.assertEqual(result['outcome'], 'CREATE_FAILED')
+        self.assertEqual(result['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(result['remaining_resource_ids'], [prepared.container_name])
+        self.assertEqual(sim.rm_targets, [])
+
+    def test_cancel_during_ambiguous_create_adopts_and_cleans_owned_container(self):
+        sim = DockerSimulator()
+        original = sim.handle
+        entered = threading.Event()
+        release = threading.Event()
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'create'):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('create gate was not released')
+                original(argv, timeout, runner)
+                raise db.RunnerTimeout('create result was lost')
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        holder = {}
+        thread = self.run_in_thread(executor, prepared, holder)
+        try:
+            self.assertTrue(entered.wait(5))
+            cancel = executor.cancel(prepared.job_id)
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', holder)
+        self.assertEqual(cancel['status'], 'CLEANUP_PENDING')
+        self.assertFalse(cancel['ok'])
+        self.assertEqual(cancel['cleanup'], 'CLEANUP_PENDING')
+        result = holder['run']
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['status'], 'CANCELED')
+        self.assertEqual(result['code'], 'CANCELED')
+        self.assertEqual(result['outcome'], 'CANCELED')
+        self.assertFalse(result['started'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertEqual(result['resource_ids'], [CONTAINER_ID])
+        self.assertEqual(result['remaining_resource_ids'], [])
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.rm_targets, [CONTAINER_ID])
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
+
+    def test_start_timeout_is_cleaned_but_marked_start_unverified(self):
+        sim = DockerSimulator()
+        original = sim.handle
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'start'):
+                original(argv, timeout, runner)
+                raise db.RunnerTimeout('start deadline exceeded')
+            return original(argv, timeout, runner)
+
+        executor, runner, prepared = self.prepare_with(sim, handler)
+        result = executor.run(prepared, timeout_seconds=120)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'START_FAILED')
+        self.assertEqual(result['code'], 'START_UNVERIFIED')
+        self.assertEqual(result['outcome'], 'START_FAILED')
+        self.assertEqual(result['outcome_code'], 'START_UNVERIFIED')
+        self.assertFalse(result['started'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertEqual(result['remaining_resource_ids'], [])
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.kill_signal, '--signal=KILL')
+        self.assertEqual(sim.rm_targets, [CONTAINER_ID])
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
 
 
 def _mutate(host=None, config=None, mounts=None, tmpfs=None, top=None):
@@ -2047,6 +2405,383 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
         self.assertEqual(sim.containers, {})
         self.assertNotIn('SECRET_RAW_DIAGNOSTIC', json.dumps(result))
 
+    def test_service_ambiguous_create_timeout_is_terminal_pending_not_retryable(self):
+        self.issue()
+        sim = DockerSimulator()
+        original = sim.handle
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'create'):
+                raise db.RunnerTimeout('create deadline exceeded')
+            return original(argv, timeout, runner)
+
+        runner = ScriptedRunner(handler)
+        executor = db.DockerExecutor(
+            runner=runner, command=('/bin/true',), owner_token=OWNER)
+        service = self.make_service(executor=executor)
+        result = self.run_service(service, intent='test')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'CLEANUP_PENDING')
+        self.assertEqual(result['code'], 'OWNERSHIP_UNVERIFIED')
+        self.assertEqual(result['outcome'], 'CREATE_FAILED')
+        self.assertEqual(result['cleanup'], 'CLEANUP_PENDING')
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        self.assertEqual(len(result['remaining_resource_ids']), 1)
+        self.assertEqual(sim.rm_targets, [])
+        self.assertNotIn('SECRET_RAW_DIAGNOSTIC', json.dumps(result))
+        self.assertEqual(self.authority.get_lease(result['lease_id'])['status'],
+                         'CANCELED')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertIsNone(snapshot['active_attempt'])
+        creates = [argv for argv in runner.commands() if argv[:2] == ('docker', 'create')]
+        retry = self.run_service(service, intent='test',
+                                 lease_id=result['lease_id'])
+        self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
+        self.assertFalse(retry['executed'])
+        creates_after = [argv for argv in runner.commands()
+                         if argv[:2] == ('docker', 'create')]
+        self.assertEqual(len(creates_after), len(creates))
+        self.assertNotIn('start', runner.subcommands())
+
+    def test_service_cancel_during_blocked_start_cannot_retry_or_leave_lease_active(self):
+        self.issue()
+        sim = DockerSimulator()
+        original = sim.handle
+        entered = threading.Event()
+        release = threading.Event()
+        holder = {}
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'create'):
+                for index, token in enumerate(argv):
+                    if (token == '--label' and index + 1 < len(argv)
+                            and argv[index + 1].startswith(db.LABEL_JOB + '=')):
+                        holder['job_id'] = argv[index + 1].split('=', 1)[1]
+                return original(argv, timeout, runner)
+            if argv[:2] == ('docker', 'start'):
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError('start gate was not released')
+                return failed('start failed after cancellation')
+            return original(argv, timeout, runner)
+
+        runner = ScriptedRunner(handler)
+        executor = db.DockerExecutor(
+            runner=runner, command=('/bin/true',), owner_token=OWNER)
+        service = self.make_service(executor=executor)
+
+        def invoke():
+            try:
+                holder['result'] = self.run_service(service, intent='test')
+            except BaseException as exc:
+                holder['error'] = exc
+
+        thread = threading.Thread(target=invoke)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            cancel = service.cancel(holder['job_id'])
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', holder)
+        self.assertEqual(cancel['status'], 'CLEANUP_PENDING')
+        self.assertFalse(cancel['ok'])
+        self.assertEqual(cancel['cleanup'], 'CLEANUP_PENDING')
+        result = holder['result']
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'CANCELED')
+        self.assertEqual(result['code'], 'CANCELED')
+        self.assertEqual(result['outcome'], 'CANCELED')
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertFalse(result['started'])
+        self.assertEqual(result['remaining_resource_ids'], [])
+        self.assertEqual(self.authority.get_lease(result['lease_id'])['status'],
+                         'CANCELED')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertEqual(snapshot['attempts'], {'total': 1, 'build': 0, 'test': 1})
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
+        self.assertNotIn('wait', runner.subcommands())
+        creates = [argv for argv in runner.commands()
+                   if argv[:2] == ('docker', 'create')]
+        retry = self.run_service(service, intent='test',
+                                 lease_id=result['lease_id'])
+        self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
+        self.assertFalse(retry['executed'])
+        creates_after = [argv for argv in runner.commands()
+                         if argv[:2] == ('docker', 'create')]
+        self.assertEqual(len(creates_after), len(creates))
+
+    def test_service_start_timeout_is_not_retryable_and_closes_lease(self):
+        self.issue()
+        sim = DockerSimulator()
+        original = sim.handle
+
+        def handler(argv, timeout, runner):
+            if argv[:2] == ('docker', 'start'):
+                original(argv, timeout, runner)
+                raise db.RunnerTimeout('start deadline exceeded')
+            return original(argv, timeout, runner)
+
+        runner = ScriptedRunner(handler)
+        executor = db.DockerExecutor(
+            runner=runner, command=('/bin/true',), owner_token=OWNER)
+        service = self.make_service(executor=executor)
+        result = self.run_service(service, intent='test')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'START_FAILED')
+        self.assertEqual(result['code'], 'START_UNVERIFIED')
+        self.assertEqual(result['outcome'], 'START_FAILED')
+        self.assertEqual(result['outcome_code'], 'START_UNVERIFIED')
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertNotEqual(result['budget']['outcome'], 'INFRASTRUCTURE_ERROR')
+        self.assertEqual(self.authority.get_lease(result['lease_id'])['status'],
+                         'CANCELED')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertIsNone(snapshot['active_attempt'])
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(sim.running, set())
+        creates = [argv for argv in runner.commands()
+                   if argv[:2] == ('docker', 'create')]
+        retry = self.run_service(service, intent='test',
+                                 lease_id=result['lease_id'])
+        self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
+        self.assertFalse(retry['executed'])
+        creates_after = [argv for argv in runner.commands()
+                         if argv[:2] == ('docker', 'create')]
+        self.assertEqual(len(creates_after), len(creates))
+
+    def test_service_budget_remaining_failure_aborts_before_executor_run(self):
+        self.issue()
+        executor, runner, sim = make_docker()
+        service = self.make_service(executor=executor)
+        with mock.patch.object(eb.BudgetLedger, 'remaining',
+                               side_effect=RuntimeError('SECRET_RAW_DIAGNOSTIC remaining')):
+            result = self.run_service(service, intent='test')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'BUDGET_UNAVAILABLE')
+        self.assertFalse(result['executed'])
+        self.assertFalse(result['started'])
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        self.assertNotIn('SECRET_RAW_DIAGNOSTIC', json.dumps(result))
+        kinds = runner.subcommands()
+        self.assertNotIn('create', kinds)
+        self.assertNotIn('start', kinds)
+        self.assertNotIn('wait', kinds)
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(self.authority.get_lease(result['lease_id'])['status'],
+                         'CANCELED')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertIsNone(snapshot['active_attempt'])
+        self.assertEqual(snapshot['attempts'], {'total': 1, 'build': 0, 'test': 1})
+        self.assertEqual(snapshot['last_outcomes']['test'], 'ABNORMAL')
+        retry = self.run_service(service, intent='test',
+                                 lease_id=result['lease_id'])
+        self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
+        self.assertFalse(retry['executed'])
+        self.assertNotIn('create', runner.subcommands())
+
+    def test_service_zero_remaining_budget_never_guesses_one_second_timeout(self):
+        self.issue()
+        executor, runner, sim = make_docker()
+        service = self.make_service(executor=executor)
+        with mock.patch.object(eb.BudgetLedger, 'remaining', return_value=0):
+            result = self.run_service(service, intent='test')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'BUDGET_EXHAUSTED')
+        self.assertFalse(result['executed'])
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        kinds = runner.subcommands()
+        self.assertNotIn('create', kinds)
+        self.assertNotIn('start', kinds)
+        self.assertNotIn('wait', kinds)
+        self.assertEqual(sim.containers, {})
+        self.assertEqual(self.authority.get_lease(result['lease_id'])['status'],
+                         'CANCELED')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertIsNone(snapshot['active_attempt'])
+
+    def test_duplicate_overlapping_retry_cannot_cancel_active_attempt_lease(self):
+        self.issue()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def on_wait(container_id, sim, timeout):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('wait gate was not released')
+            return ok('0\n')
+
+        executor, runner, sim = make_docker(on_wait=on_wait)
+        service = self.make_service(executor=executor)
+        holder = {}
+        original_authorize = self.authority.authorize
+
+        def recording_authorize(*args, **kwargs):
+            decision = original_authorize(*args, **kwargs)
+            if isinstance(decision, dict) and decision.get('decision') == 'ALLOW':
+                holder['lease_id'] = decision.get('lease_id')
+            return decision
+
+        def invoke():
+            try:
+                holder['first'] = self.run_service(service, intent='test')
+            except BaseException as exc:
+                holder['error'] = exc
+
+        with mock.patch.object(self.authority, 'authorize',
+                               side_effect=recording_authorize):
+            thread = threading.Thread(target=invoke)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                lease_id = holder['lease_id']
+                second = self.run_service(service, intent='test',
+                                          lease_id=lease_id)
+                self.assertEqual(self.authority.get_lease(lease_id)['status'],
+                                 'ACTIVE')
+                active_ledger = eb.BudgetLedger.load(
+                    self.run_dir, workspace_root=self.workspace).snapshot()
+                self.assertEqual(active_ledger['status'], 'ACTIVE')
+                self.assertIsNotNone(active_ledger['active_attempt'])
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn('error', holder)
+        self.assertFalse(second['ok'])
+        self.assertEqual(second['status'], 'BLOCKED')
+        self.assertEqual(second['code'], 'ATTEMPT_IN_PROGRESS')
+        self.assertFalse(second['executed'])
+        self.assertFalse(second['retryable'])
+        self.assertFalse(second['lease_closed'])
+        first = holder['first']
+        self.assertTrue(first['ok'])
+        self.assertEqual(first['status'], 'COMPLETED')
+        self.assertEqual(first['lease_id'], lease_id)
+        self.assertEqual(self.authority.get_lease(lease_id)['status'], 'FINISHED')
+        final_ledger = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(final_ledger['status'], 'FINISHED')
+        self.assertEqual(final_ledger['attempts'], {'total': 1, 'build': 0, 'test': 1})
+        self.assertEqual(sim.containers, {})
+        kinds = runner.subcommands()
+        self.assertEqual(kinds.count('create'), 1)
+        self.assertEqual(kinds.count('start'), 1)
+        self.assertEqual(kinds.count('wait'), 1)
+
+    def test_service_retryable_false_when_no_retry_is_allowed(self):
+        plan_zero = sample_plan_dict(limits={**standard_limits(), 'test_retries': 0})
+        self.plan_dict = plan_zero
+        self.plan_id = ep.plan_id(plan_zero)
+        ep.persist_plan(self.run_dir, plan_zero)
+        self.issue()
+        executor, runner, sim = make_docker(fail_create=True)
+        service = self.make_service(executor=executor,
+                                    admin_max=admin_policy(test_retries=0))
+        result = self.run_service(service, intent='test')
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['status'], 'CREATE_FAILED')
+        self.assertEqual(result['code'], 'CREATE_FAILED')
+        self.assertEqual(result['cleanup'], 'NOT_APPLICABLE')
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        self.assertEqual(result['budget']['limits']['test_retries'], 0)
+        self.assertEqual(self.authority.get_lease(result['lease_id'])['status'],
+                         'CANCELED')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertEqual(snapshot['attempts'], {'total': 1, 'build': 0, 'test': 1})
+        creates = [argv for argv in runner.commands()
+                   if argv[:2] == ('docker', 'create')]
+        retry = self.run_service(service, intent='test',
+                                 lease_id=result['lease_id'])
+        self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
+        self.assertFalse(retry['executed'])
+        creates_after = [argv for argv in runner.commands()
+                         if argv[:2] == ('docker', 'create')]
+        self.assertEqual(len(creates_after), len(creates))
+        self.assertEqual(sim.containers, {})
+
+    def test_service_retryable_false_after_last_permitted_retry_fails(self):
+        plan_one = sample_plan_dict(limits={**standard_limits(), 'test_retries': 1})
+        self.plan_dict = plan_one
+        self.plan_id = ep.plan_id(plan_one)
+        ep.persist_plan(self.run_dir, plan_one)
+        self.issue()
+        executor, runner, sim = make_docker(fail_create=True)
+        service = self.make_service(executor=executor,
+                                    admin_max=admin_policy(test_retries=1))
+        first = self.run_service(service, intent='test')
+        self.assertEqual(first['status'], 'CREATE_FAILED')
+        self.assertTrue(first['retryable'])
+        self.assertEqual(self.authority.get_lease(first['lease_id'])['status'],
+                         'ACTIVE')
+        second = self.run_service(service, intent='test',
+                                  lease_id=first['lease_id'])
+        self.assertEqual(second['status'], 'CREATE_FAILED')
+        self.assertFalse(second['retryable'])
+        self.assertTrue(second['lease_closed'])
+        self.assertEqual(self.authority.get_lease(first['lease_id'])['status'],
+                         'CANCELED')
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertEqual(snapshot['attempts'], {'total': 2, 'build': 0, 'test': 2})
+        self.assertEqual(snapshot['retries']['test'], 1)
+        retry = self.run_service(service, intent='test',
+                                 lease_id=first['lease_id'])
+        self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
+        self.assertFalse(retry['executed'])
+        self.assertEqual(sim.containers, {})
+
+    def test_service_denied_pre_probe_results_do_not_claim_docker_enforcement(self):
+        executor, runner, sim = make_docker()
+        service = self.make_service(executor=executor)
+        missing = self.run_service(service, intent='test')
+        self.assertEqual(missing['status'], 'NEED_AUTHORIZATION')
+        self.assertEqual(missing['enforcement'], 'NOT_VERIFIED')
+        self.assertNotEqual(missing['enforcement'],
+                            'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
+        self.assertEqual(runner.calls, [])
+        self.issue()
+        info = info_document(SecurityOptions=['name=seccomp,profile=builtin'])
+        blocked_executor, blocked_runner, _sim = make_docker(info=info)
+        probe = blocked_executor.probe()
+        self.assertEqual(probe['status'], 'BLOCKED')
+        self.assertEqual(probe['enforcement'], 'NOT_VERIFIED')
+        service = self.make_service(executor=blocked_executor)
+        blocked = self.run_service(service)
+        self.assertEqual(blocked['status'], 'BLOCKED')
+        self.assertEqual(blocked['code'], 'DOCKER_ISOLATION_UNVERIFIED')
+        self.assertEqual(blocked['enforcement'], 'NOT_VERIFIED')
+        self.assertNotEqual(blocked['enforcement'],
+                            'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
+        self.assertEqual(_sim.containers, {})
+        self.assertNotIn('create', blocked_runner.subcommands())
+
 
 class LocalFakeControllerServer:
     """One-shot local AF_UNIX fake controller; no TCP/UDP/network involved."""
@@ -2189,6 +2924,36 @@ class ControllerClientTests(unittest.TestCase):
                                 workspace_root=self.workspace)
         self.assertEqual(caught.exception.code, 'INVALID_ENDPOINT')
         self.assertFalse(os.path.lexists(self.workspace / 'controller.sock'))
+
+    def test_workspace_exclusion_rejects_case_variants_and_alias_ancestors(self):
+        workspace_text = str(self.workspace)
+        case_variants = {
+            workspace_text.upper() + '/controller.sock',
+            workspace_text.swapcase() + '/controller.sock',
+            workspace_text + '/NESTED/controller.sock',
+        }
+        for endpoint in sorted(case_variants):
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaises(cc.ControllerClientError) as caught:
+                    cc.ControllerClient(endpoint, workspace_root=self.workspace)
+                self.assertEqual(caught.exception.code, 'INVALID_ENDPOINT')
+        alias = self.root / 'workspace-alias'
+        os.symlink(self.workspace, alias)
+        with self.assertRaises(cc.ControllerClientError) as caught:
+            cc.ControllerClient(str(alias / 'controller.sock'),
+                                workspace_root=self.workspace)
+        self.assertEqual(caught.exception.code, 'INVALID_ENDPOINT')
+        # An endpoint that is an ancestor of the workspace is excluded too.
+        nested_workspace = self.root / 'outer' / 'inner' / 'project'
+        nested_workspace.mkdir(parents=True)
+        with self.assertRaises(cc.ControllerClientError) as caught:
+            cc.ControllerClient(str(self.root / 'outer' / 'inner'),
+                                workspace_root=nested_workspace)
+        self.assertEqual(caught.exception.code, 'INVALID_ENDPOINT')
+        # A normalized sibling outside the workspace remains acceptable.
+        sibling = cc.ControllerClient(str(self.root / 'elsewhere.sock'),
+                                      workspace_root=self.workspace)
+        self.assertEqual(sibling.endpoint, str(self.root / 'elsewhere.sock'))
 
     def test_request_validation_rejects_commands_extra_fields_and_bad_operations(self):
         client = cc.ControllerClient(None)

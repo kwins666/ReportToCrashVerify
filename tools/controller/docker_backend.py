@@ -53,12 +53,13 @@ from pathlib import Path
 import execution_plan
 import source_snapshot
 from tools.controller.executor import (
-    Executor, ExecutorError, ExecutionPlan, PreparedJob, new_job_id,
-    result_template,
+    Executor, ExecutorError, ExecutionPlan, NOT_VERIFIED_ENFORCEMENT,
+    PreparedJob, new_job_id, result_template,
 )
 
 BACKEND = 'docker'
 RULE = 'docker-fail-closed-v1'
+DOCKER_ENFORCEMENT = 'DOCKER_DAEMON_AND_CONTAINER_CONFIG'
 MIN_SERVER_VERSION = (24, 0, 0)
 CONTAINER_UID = 65532
 CONTAINER_GID = 65532
@@ -603,9 +604,9 @@ class DockerExecutor(Executor):
     # Result and runner plumbing
     # ------------------------------------------------------------------
     def _result(self, status, **kwargs):
+        enforcement = kwargs.pop('enforcement', NOT_VERIFIED_ENFORCEMENT)
         result = result_template(backend=self.backend, synthetic=False,
-                                 status=status, **kwargs)
-        result['enforcement'] = 'DOCKER_DAEMON_AND_CONTAINER_CONFIG'
+                                 status=status, enforcement=enforcement, **kwargs)
         result['simulated'] = not self._real_runner
         result['executed_real'] = bool(
             result.get('started') and self._real_runner and not result.get('simulated'))
@@ -924,6 +925,7 @@ class DockerExecutor(Executor):
                 'job_id': job_id, 'plan': frozen, 'limits': resolved,
                 'name': job_name, 'prepared': prepared,
                 'resource_id': None, 'verified': False,
+                'isolation_verified': False, 'pending_name': None,
                 'owned_ids': [], 'remaining': [],
                 'state': 'PREPARED', 'started': False,
                 'cancel_requested': False, 'cleanup': 'NOT_APPLICABLE',
@@ -942,9 +944,37 @@ class DockerExecutor(Executor):
         if (not isinstance(resource_id, str)
                 or _HEX64_RE.fullmatch(resource_id) is None
                 or resource_id not in record.get('owned_ids', [])):
-            record['cleanup'] = 'CLEANUP_PENDING'
-            record['cleanup_code'] = 'OWNERSHIP_UNVERIFIED'
-            return record['cleanup'], record['cleanup_code']
+            pending_name = record.get('pending_name')
+            if not isinstance(pending_name, str) or not pending_name:
+                record['cleanup'] = 'CLEANUP_PENDING'
+                record['cleanup_code'] = 'OWNERSHIP_UNVERIFIED'
+                return record['cleanup'], record['cleanup_code']
+            # An ambiguous create has no id yet.  Only a uniquely named
+            # container whose id/name/labels all match this job may be
+            # adopted and removed.  A missing inspect result after a timeout
+            # is not proof that no container was or will be created.
+            kind, document = self._inspect_container(pending_name)
+            if kind != 'ok':
+                record['cleanup'] = 'CLEANUP_PENDING'
+                record['cleanup_code'] = 'OWNERSHIP_UNVERIFIED'
+                return record['cleanup'], record['cleanup_code']
+            candidate = document.get('Id')
+            if (not isinstance(candidate, str)
+                    or _HEX64_RE.fullmatch(candidate) is None
+                    or not _ownership_matches(
+                        document, resource_id=candidate,
+                        owner_token=self.owner_token, job_id=record['job_id'],
+                        plan_id=record['plan'].plan_id,
+                        container_name=record['name'])):
+                record['cleanup'] = 'CLEANUP_PENDING'
+                record['cleanup_code'] = 'OWNERSHIP_MISMATCH'
+                return record['cleanup'], record['cleanup_code']
+            resource_id = candidate
+            record['resource_id'] = candidate
+            record['owned_ids'] = [candidate]
+            record['remaining'] = [candidate]
+            record['pending_name'] = None
+            record['verified'] = True
         if not record.get('verified'):
             # Re-check a candidate returned by create, but never remove unless
             # every ownership label/name/id matches this controller's record.
@@ -1009,20 +1039,25 @@ class DockerExecutor(Executor):
         record['outcome'] = outcome
         record['outcome_code'] = outcome_code
         record['exit_code'] = exit_code
+        enforcement = (DOCKER_ENFORCEMENT if record.get('isolation_verified')
+                       else NOT_VERIFIED_ENFORCEMENT)
         if cleanup == 'CLEAN':
             record['state'] = outcome
-            ok = outcome == 'COMPLETED' and outcome_code is None
+            ok = ((outcome == 'COMPLETED' and outcome_code is None)
+                  or outcome == 'CANCELED')
             return self._result(
                 outcome, code=outcome_code, ok=ok, outcome=outcome,
                 outcome_code=outcome_code, exit_code=exit_code,
                 started=started, job_id=record['job_id'],
-                resource_ids=resource_ids, remaining=[], cleanup='CLEAN')
+                resource_ids=resource_ids, remaining=[], cleanup='CLEAN',
+                enforcement=enforcement)
         record['state'] = 'CLEANUP_PENDING'
         return self._result(
             'CLEANUP_PENDING', code=cleanup_code, ok=False, outcome=outcome,
             outcome_code=outcome_code, exit_code=exit_code, started=started,
             job_id=record['job_id'], resource_ids=resource_ids,
-            remaining=remaining, cleanup='CLEANUP_PENDING')
+            remaining=remaining, cleanup='CLEANUP_PENDING',
+            enforcement=enforcement)
 
     def _adopt_created_by_name(self, record):
         """After an ambiguous create, locate only the uniquely named own job."""
@@ -1039,6 +1074,30 @@ class DockerExecutor(Executor):
                     container_name=record['name'])):
             return None
         return candidate
+
+    def _cancellation_result_locked(self, record):
+        """Project the recorded cancellation state into a run result."""
+        enforcement = (DOCKER_ENFORCEMENT if record.get('isolation_verified')
+                       else NOT_VERIFIED_ENFORCEMENT)
+        if record['cleanup'] == 'CLEAN' and record['remaining'] == []:
+            record['state'] = 'CANCELED'
+            record['outcome'] = 'CANCELED'
+            record['outcome_code'] = 'CANCELED'
+            return self._result(
+                'CANCELED', code='CANCELED', ok=True, outcome='CANCELED',
+                outcome_code='CANCELED', started=bool(record['started']),
+                job_id=record['job_id'], resource_ids=list(record['owned_ids']),
+                remaining=[], cleanup='CLEAN', enforcement=enforcement)
+        record['state'] = 'CANCELED_PENDING'
+        record['outcome'] = 'CANCELED'
+        record['outcome_code'] = 'CANCELED'
+        return self._result(
+            'CLEANUP_PENDING', code=record.get('cleanup_code') or 'CLEANUP_FAILED',
+            ok=False, outcome='CANCELED', outcome_code='CANCELED',
+            started=bool(record['started']), job_id=record['job_id'],
+            resource_ids=list(record['owned_ids']),
+            remaining=list(record['remaining']), cleanup='CLEANUP_PENDING',
+            enforcement=enforcement)
 
     # ------------------------------------------------------------------
     # run
@@ -1061,7 +1120,7 @@ class DockerExecutor(Executor):
 
         # docker create -------------------------------------------------
         kind, result = self._invoke(job.create_argv, self._control_timeout)
-        ambiguous = kind == 'timeout'
+        ambiguous = kind != 'ok'
         resource_id = None
         if kind == 'ok' and result.returncode == 0:
             output = self._stdout(result)
@@ -1070,10 +1129,28 @@ class DockerExecutor(Executor):
                 resource_id = candidate
             else:
                 ambiguous = True
-        if resource_id is None:
-            adopted = self._adopt_created_by_name(record) if ambiguous else None
-            with lock:
-                if adopted is None:
+        adopted = False
+        if resource_id is None and ambiguous:
+            adopted_id = self._adopt_created_by_name(record)
+            if adopted_id is not None:
+                resource_id = adopted_id
+                adopted = True
+        with lock:
+            if resource_id is None:
+                if not ambiguous:
+                    # Docker refused create: no container was created.
+                    if record['cancel_requested']:
+                        record['state'] = 'CANCELED'
+                        record['outcome'] = 'CANCELED'
+                        record['outcome_code'] = 'CANCELED'
+                        record['cleanup'] = 'CLEAN'
+                        record['cleanup_code'] = None
+                        record['remaining'] = []
+                        return self._result(
+                            'CANCELED', code='CANCELED', ok=True,
+                            outcome='CANCELED', outcome_code='CANCELED',
+                            started=False, job_id=record['job_id'],
+                            resource_ids=[], remaining=[], cleanup='CLEAN')
                     record['state'] = 'CREATE_FAILED'
                     record['outcome'] = 'CREATE_FAILED'
                     record['outcome_code'] = 'CREATE_FAILED'
@@ -1082,12 +1159,41 @@ class DockerExecutor(Executor):
                         'CREATE_FAILED', code='CREATE_FAILED', ok=False,
                         outcome='CREATE_FAILED', outcome_code='CREATE_FAILED',
                         started=False, job_id=record['job_id'], cleanup='NOT_APPLICABLE')
-                resource_id = adopted
-        with lock:
+                # Timeout/runner error/invalid create output: the container
+                # may exist.  Missing inspect is not proof of absence.
+                record['pending_name'] = record['name']
+                record['resource_id'] = None
+                record['owned_ids'] = []
+                record['remaining'] = [record['name']]
+                record['verified'] = False
+                record['cleanup'] = 'CLEANUP_PENDING'
+                record['cleanup_code'] = 'OWNERSHIP_UNVERIFIED'
+                if record['cancel_requested']:
+                    record['state'] = 'CANCELED_PENDING'
+                    record['outcome'] = 'CANCELED'
+                    record['outcome_code'] = 'CANCELED'
+                else:
+                    record['state'] = 'CLEANUP_PENDING'
+                    record['outcome'] = 'CREATE_FAILED'
+                    record['outcome_code'] = 'OWNERSHIP_UNVERIFIED'
+                return self._result(
+                    'CLEANUP_PENDING', code='OWNERSHIP_UNVERIFIED', ok=False,
+                    outcome=record['outcome'], outcome_code=record['outcome_code'],
+                    started=False, job_id=record['job_id'], resource_ids=[],
+                    remaining=[record['name']], cleanup='CLEANUP_PENDING')
             record['resource_id'] = resource_id
             record['owned_ids'] = [resource_id]
             record['remaining'] = [resource_id]
             record['state'] = 'CREATED'
+            if adopted:
+                record['verified'] = True
+            if record['cancel_requested']:
+                # cancel() during in-flight CREATING could not clean up; the
+                # container is now verifiable/owned, so remove it before any
+                # start can occur.
+                return self._finish_with_cleanup(
+                    record, outcome='CANCELED', outcome_code='CANCELED',
+                    exit_code=None, started=False, kill=False)
 
         # Verify ownership and effective isolation before start ---------
         kind, document = self._inspect_container(resource_id)
@@ -1095,8 +1201,10 @@ class DockerExecutor(Executor):
             document, resource_id=resource_id,
             owner_token=self.owner_token, job_id=record['job_id'],
             plan_id=record['plan'].plan_id, container_name=record['name']))
-        if not owned:
-            with lock:
+        with lock:
+            if record['cancel_requested']:
+                return self._cancellation_result_locked(record)
+            if not owned:
                 record['verified'] = False
                 record['cleanup'] = 'CLEANUP_PENDING'
                 record['cleanup_code'] = 'OWNERSHIP_UNVERIFIED'
@@ -1114,9 +1222,10 @@ class DockerExecutor(Executor):
             snapshot_dir=record['prepared'].snapshot_dir,
             uid=self._uid, gid=self._gid)
         with lock:
+            if record['cancel_requested']:
+                return self._cancellation_result_locked(record)
             record['verified'] = True
-        if missing:
-            with lock:
+            if missing:
                 record['outcome'] = 'BLOCKED'
                 record['outcome_code'] = 'ISOLATION_UNVERIFIED'
                 cleanup, cleanup_code = self._cleanup_record_locked(record, kill=False)
@@ -1131,17 +1240,35 @@ class DockerExecutor(Executor):
                     resource_ids=list(record['owned_ids']),
                     remaining=list(record['remaining']), cleanup=cleanup,
                     missing=list(missing))
+            # Re-checked under the same lock that publishes STARTING: once
+            # cancel() observes STARTING it defers cleanup until start returns.
+            record['isolation_verified'] = True
+            record['state'] = 'STARTING'
 
         # docker start --------------------------------------------------
         kind, result = self._invoke(
             (self._docker, 'start', resource_id), self._control_timeout)
-        if kind != 'ok' or result.returncode != 0:
-            with lock:
+        start_failed = kind != 'ok' or result.returncode != 0
+        ambiguous_start = kind != 'ok'
+        with lock:
+            if record['cancel_requested']:
+                record['started'] = not start_failed
+                return self._finish_with_cleanup(
+                    record, outcome='CANCELED', outcome_code='CANCELED',
+                    exit_code=None, started=not start_failed, kill=True)
+            if start_failed:
                 record['started'] = False
+                if ambiguous_start:
+                    # The daemon may have started the container even though
+                    # the CLI failed or timed out.  Clean it up, but never let
+                    # the service retry or keep the lease active.
+                    return self._finish_with_cleanup(
+                        record, outcome='START_FAILED',
+                        outcome_code='START_UNVERIFIED', exit_code=None,
+                        started=False, kill=True)
                 return self._finish_with_cleanup(
                     record, outcome='START_FAILED', outcome_code='START_FAILED',
-                    exit_code=None, started=False, kill=(kind == 'timeout'))
-        with lock:
+                    exit_code=None, started=False, kill=False)
             record['started'] = True
             record['state'] = 'RUNNING'
 
@@ -1150,45 +1277,25 @@ class DockerExecutor(Executor):
             (self._docker, 'wait', resource_id), timeout)
         with lock:
             if record['cancel_requested']:
-                # A concurrent/triggered cancel already terminated or attempted
-                # cleanup; never start another attempt or remove twice here.
-                if record['cleanup'] == 'CLEAN':
-                    record['outcome'] = 'CANCELED'
-                    record['outcome_code'] = 'CANCELED'
-                    return self._result(
-                        'CANCELED', code='CANCELED', ok=True,
-                        outcome='CANCELED', outcome_code='CANCELED',
-                        exit_code=None, started=True, job_id=record['job_id'],
-                        resource_ids=list(record['owned_ids']), remaining=[],
-                        cleanup='CLEAN')
-                return self._result(
-                    'CLEANUP_PENDING', code=record.get('cleanup_code') or 'CLEANUP_FAILED',
-                    ok=False, outcome='CANCELED', outcome_code='CANCELED',
-                    exit_code=None, started=True, job_id=record['job_id'],
-                    resource_ids=list(record['owned_ids']),
-                    remaining=list(record['remaining']),
-                    cleanup='CLEANUP_PENDING')
-        if kind == 'timeout':
-            with lock:
+                return self._cancellation_result_locked(record)
+            if kind == 'timeout':
                 return self._finish_with_cleanup(
                     record, outcome='TIMEOUT', outcome_code='TIMEOUT',
                     exit_code=None, started=True, kill=True)
-        exit_code = None
-        if kind == 'ok' and result.returncode == 0:
-            output = self._stdout(result)
-            candidate = output.strip() if isinstance(output, str) else ''
-            if re.fullmatch(r'[0-9]{1,9}', candidate):
-                exit_code = int(candidate)
-        if exit_code is None:
-            with lock:
+            exit_code = None
+            if kind == 'ok' and result.returncode == 0:
+                output = self._stdout(result)
+                candidate = output.strip() if isinstance(output, str) else ''
+                if re.fullmatch(r'[0-9]{1,9}', candidate):
+                    exit_code = int(candidate)
+            if exit_code is None:
                 return self._finish_with_cleanup(
                     record, outcome='EXECUTION_FAILED', outcome_code='WAIT_FAILED',
                     exit_code=None, started=True, kill=True)
-        if exit_code == 0:
-            outcome, outcome_code = 'COMPLETED', None
-        else:
-            outcome, outcome_code = 'EXECUTION_FAILED', 'NONZERO_EXIT'
-        with lock:
+            if exit_code == 0:
+                outcome, outcome_code = 'COMPLETED', None
+            else:
+                outcome, outcome_code = 'EXECUTION_FAILED', 'NONZERO_EXIT'
             return self._finish_with_cleanup(
                 record, outcome=outcome, outcome_code=outcome_code,
                 exit_code=exit_code, started=True, kill=False)
@@ -1209,14 +1316,16 @@ class DockerExecutor(Executor):
                                 job_id=job_id, cleanup='NOT_APPLICABLE')
         lock = record['lock']
         with lock:
+            enforcement = (DOCKER_ENFORCEMENT if record.get('isolation_verified')
+                           else NOT_VERIFIED_ENFORCEMENT)
             if record['state'] == 'CANCELED' and record['cleanup'] == 'CLEAN':
                 return self._result(
                     'CANCELED', code='ALREADY_CANCELED', ok=True,
                     outcome='CANCELED', outcome_code='CANCELED',
                     started=bool(record['started']), job_id=job_id,
                     resource_ids=list(record['owned_ids']), remaining=[],
-                    cleanup='CLEAN', duplicate=True)
-            if record['cleanup'] == 'CLEAN' and record['remaining'] == [] and (
+                    cleanup='CLEAN', duplicate=True, enforcement=enforcement)
+            if record['cleanup'] in ('CLEAN', 'NOT_APPLICABLE') and record['remaining'] == [] and (
                     record['state'] in ('COMPLETED', 'EXECUTION_FAILED', 'BLOCKED',
                                         'CREATE_FAILED', 'START_FAILED', 'TIMEOUT')):
                 return self._result(
@@ -1224,7 +1333,8 @@ class DockerExecutor(Executor):
                     outcome=record['outcome'], outcome_code=record['outcome_code'],
                     started=bool(record['started']), job_id=job_id,
                     resource_ids=list(record['owned_ids']), remaining=[],
-                    cleanup='CLEAN', duplicate=True)
+                    cleanup=record['cleanup'], duplicate=True,
+                    enforcement=enforcement)
             if record['state'] == 'PREPARED':
                 record['cancel_requested'] = True
                 record['state'] = 'CANCELED'
@@ -1234,22 +1344,31 @@ class DockerExecutor(Executor):
                 return self._result(
                     'CANCELED', code='CANCELED', ok=True, outcome='CANCELED',
                     outcome_code='CANCELED', started=False, job_id=job_id,
-                    cleanup='CLEAN')
+                    cleanup='CLEAN', enforcement=enforcement)
             was_requested = bool(record['cancel_requested'])
             record['cancel_requested'] = True
+            if record['state'] in ('CREATING', 'STARTING'):
+                # create/start is still in flight inside the runner.  We
+                # cannot prove whether a resource exists/was started, so a
+                # clean result here would be a lie.  The run path observes
+                # cancel_requested and performs verified cleanup (or reports
+                # CLEANUP_PENDING / OWNERSHIP_UNVERIFIED) when it returns.
+                if record['state'] == 'STARTING':
+                    record['kill_pending'] = True
+                record['cleanup'] = 'CLEANUP_PENDING'
+                record['cleanup_code'] = 'CANCEL_IN_PROGRESS'
+                return self._result(
+                    'CLEANUP_PENDING', code='CANCEL_IN_PROGRESS', ok=False,
+                    outcome='CANCELED', outcome_code='CANCELED',
+                    started=bool(record['started']), job_id=job_id,
+                    resource_ids=list(record['owned_ids']),
+                    remaining=list(record['remaining']),
+                    cleanup='CLEANUP_PENDING', duplicate=was_requested,
+                    enforcement=enforcement)
             kill = bool(record['started'] or record['state'] in (
-                'STARTING', 'RUNNING', 'CANCELED_PENDING', 'CREATED'))
+                'RUNNING', 'CANCELED_PENDING'))
             if kill:
                 record['kill_pending'] = True
-            if not record.get('resource_id'):
-                record['state'] = 'CANCELED'
-                record['outcome'] = 'CANCELED'
-                record['outcome_code'] = 'CANCELED'
-                record['cleanup'] = 'CLEAN'
-                return self._result(
-                    'CANCELED', code='CANCELED', ok=True, outcome='CANCELED',
-                    outcome_code='CANCELED', started=False, job_id=job_id,
-                    cleanup='CLEAN')
             cleanup, cleanup_code = self._cleanup_record_locked(record, kill=kill)
             if cleanup == 'CLEAN':
                 record['state'] = 'CANCELED'
@@ -1260,9 +1379,10 @@ class DockerExecutor(Executor):
                     ok=True, outcome='CANCELED', outcome_code='CANCELED',
                     started=bool(record['started']), job_id=job_id,
                     resource_ids=list(record['owned_ids']), remaining=[],
-                    cleanup='CLEAN', duplicate=was_requested)
+                    cleanup='CLEAN', duplicate=was_requested,
+                    enforcement=enforcement)
             record['state'] = 'CANCELED_PENDING'
-            if record['outcome'] is None:
+            if record['outcome'] in (None, 'CREATE_FAILED', 'START_FAILED'):
                 record['outcome'] = 'CANCELED'
                 record['outcome_code'] = 'CANCELED'
             return self._result(
@@ -1271,7 +1391,8 @@ class DockerExecutor(Executor):
                 started=bool(record['started']), job_id=job_id,
                 resource_ids=list(record['owned_ids']),
                 remaining=list(record['remaining']),
-                cleanup='CLEANUP_PENDING', duplicate=was_requested)
+                cleanup='CLEANUP_PENDING', duplicate=was_requested,
+                enforcement=enforcement)
 
     # ------------------------------------------------------------------
     # reconcile
@@ -1289,13 +1410,15 @@ class DockerExecutor(Executor):
                                 job_id=job_id, cleanup='NOT_APPLICABLE')
         lock = record['lock']
         with lock:
-            if record['state'] in ('RUNNING', 'STARTING', 'CREATING'):
+            enforcement = (DOCKER_ENFORCEMENT if record.get('isolation_verified')
+                           else NOT_VERIFIED_ENFORCEMENT)
+            if record['state'] in ('RUNNING', 'STARTING', 'CREATING', 'CREATED'):
                 return self._result(
                     'BLOCKED', code='JOB_STILL_ACTIVE', ok=False, job_id=job_id,
                     started=bool(record['started']),
                     resource_ids=list(record['owned_ids']),
                     remaining=list(record['remaining']),
-                    cleanup=record['cleanup'])
+                    cleanup=record['cleanup'], enforcement=enforcement)
             if record['cleanup'] == 'CLEAN' and not record['remaining']:
                 outcome = record['outcome'] or record['state']
                 return self._result(
@@ -1305,7 +1428,7 @@ class DockerExecutor(Executor):
                     exit_code=record['exit_code'],
                     started=bool(record['started']), job_id=job_id,
                     resource_ids=list(record['owned_ids']), remaining=[],
-                    cleanup='CLEAN', reconciled=True)
+                    cleanup='CLEAN', reconciled=True, enforcement=enforcement)
             cleanup, cleanup_code = self._cleanup_record_locked(
                 record, kill=bool(record.get('kill_pending')))
             if cleanup == 'CLEAN':
@@ -1320,7 +1443,7 @@ class DockerExecutor(Executor):
                     exit_code=record['exit_code'],
                     started=bool(record['started']), job_id=job_id,
                     resource_ids=list(record['owned_ids']), remaining=[],
-                    cleanup='CLEAN', reconciled=True)
+                    cleanup='CLEAN', reconciled=True, enforcement=enforcement)
             outcome = record['outcome'] or 'EXECUTION_FAILED'
             return self._result(
                 'CLEANUP_PENDING', code=cleanup_code or 'CLEANUP_FAILED',
@@ -1328,7 +1451,7 @@ class DockerExecutor(Executor):
                 exit_code=record['exit_code'], started=bool(record['started']),
                 job_id=job_id, resource_ids=list(record['owned_ids']),
                 remaining=list(record['remaining']), cleanup='CLEANUP_PENDING',
-                reconciled=True)
+                reconciled=True, enforcement=enforcement)
 
 
 # Convenient explicit alias used by controller composition code.

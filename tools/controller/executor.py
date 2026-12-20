@@ -47,6 +47,7 @@ UNKNOWN_JOB = 'UNKNOWN_JOB'
 INVALID_REQUEST = 'INVALID_REQUEST'
 
 SYNTHETIC_ENFORCEMENT = 'NONE_SYNTHETIC'
+NOT_VERIFIED_ENFORCEMENT = 'NOT_VERIFIED'
 SYNTHETIC_OUTCOMES = (
     'COMPLETED', 'EXECUTION_FAILED', 'TIMEOUT', 'CANCELED', 'CREATE_FAILED',
     'START_FAILED', 'BLOCKED', 'CLEANUP_PENDING',
@@ -342,7 +343,7 @@ def result_template(*, backend, synthetic, status, code=None, ok=False,
         result['executed_real'] = False
         result['simulated'] = True
     else:
-        result['enforcement'] = 'DOCKER_DAEMON_AND_CONTAINER_CONFIG'
+        result['enforcement'] = NOT_VERIFIED_ENFORCEMENT
         result['executed_real'] = False
         result['simulated'] = False
     result.update(extra)
@@ -401,7 +402,7 @@ class SyntheticExecutor(Executor):
             create_argv=(), fixed_command=())
         self._records[job_id] = {
             'prepared': prepared, 'status': 'PREPARED', 'cleanup': 'CLEAN',
-            'remaining': [], 'canceled': False,
+            'remaining': [], 'resources': [], 'canceled': False,
         }
         return prepared
 
@@ -455,6 +456,7 @@ class SyntheticExecutor(Executor):
         record['status'] = result['status']
         record['cleanup'] = result['cleanup']
         record['remaining'] = list(result['remaining_resource_ids'])
+        record['resources'] = list(result['resource_ids'])
         if result['status'] == 'CANCELED':
             record['canceled'] = True
         return result
@@ -484,6 +486,12 @@ class SyntheticExecutor(Executor):
         record = self._records.get(job_id)
         if record is None:
             return self._result('NOT_FOUND', code=UNKNOWN_JOB, ok=False, job_id=job_id)
+        if record['remaining']:
+            return self._result(
+                'CLEANUP_PENDING', code='CLEANUP_FAILED', ok=False,
+                job_id=job_id, cleanup='CLEANUP_PENDING',
+                resource_ids=list(record['resources']),
+                remaining=list(record['remaining']), reconciled=True)
         return self._result(record['status'], code=None, ok=record['status'] == 'COMPLETED',
                             job_id=job_id, cleanup='CLEAN',
-                            remaining=record['remaining'], reconciled=True)
+                            remaining=[], reconciled=True)

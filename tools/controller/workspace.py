@@ -365,44 +365,119 @@ class BuildWorkspace:
             self.validate()
         except WorkspaceError:
             return 'CLEANUP_PENDING'
-        # Remove children without following symlinks.  The private parent and
-        # marker identity were verified immediately above.
+        # The mounted leaf is writable by the container, so every descendant
+        # may be attacker-controlled and can be renamed concurrently.  Never
+        # traverse or delete by a host pathname: open each directory with a
+        # dirfd-relative O_NOFOLLOW|O_DIRECTORY descriptor, verify it is a real
+        # directory owned by the controller with the expected identity, and
+        # unlink/rmdir entries only relative to that already-open dirfd.  Any
+        # mismatch refuses cleanup and leaves the handle usable for retry.
+        if not (hasattr(os, 'O_NOFOLLOW') and hasattr(os, 'O_DIRECTORY')
+                and hasattr(os, 'O_CLOEXEC')):
+            return 'CLEANUP_PENDING'
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        parent_fd = None
+        root_fd = None
         try:
-            root_info = os.lstat(self.path)
-            for directory, dirnames, filenames in os.walk(
-                    self.path, topdown=False, followlinks=False):
-                current = Path(directory)
-                # Refuse to traverse/remove through a symlinked directory.
-                for name in filenames + dirnames:
-                    candidate = current / name
-                    try:
-                        info = os.lstat(candidate)
-                    except FileNotFoundError:
-                        continue
-                    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                        continue
-                    os.unlink(candidate)
-                for name in dirnames:
-                    candidate = current / name
-                    try:
-                        info = os.lstat(candidate)
-                    except FileNotFoundError:
-                        continue
-                    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-                        os.rmdir(candidate)
-            final_info = os.lstat(self.path)
-            if ((final_info.st_dev, final_info.st_ino)
+            parent_fd = os.open(self.workspaces_root, dir_flags)
+            parent_fd_info = os.fstat(parent_fd)
+            try:
+                parent_path_info = os.lstat(self.workspaces_root)
+            except OSError:
+                return 'CLEANUP_PENDING'
+            if (not stat.S_ISDIR(parent_fd_info.st_mode)
+                    or stat.S_ISLNK(parent_fd_info.st_mode)
+                    or parent_fd_info.st_uid != _current_uid()
+                    or stat.S_IMODE(parent_fd_info.st_mode) != 0o700
+                    or (parent_fd_info.st_dev, parent_fd_info.st_ino)
+                    != (parent_path_info.st_dev, parent_path_info.st_ino)):
+                return 'CLEANUP_PENDING'
+            root_fd = os.open(self.job_id, dir_flags, dir_fd=parent_fd)
+            root_info = os.fstat(root_fd)
+            if (not stat.S_ISDIR(root_info.st_mode)
+                    or stat.S_ISLNK(root_info.st_mode)
+                    or root_info.st_uid != _current_uid()
+                    or (root_info.st_dev, root_info.st_ino)
+                    != (self._dir_identity[0], self._dir_identity[1])):
+                return 'CLEANUP_PENDING'
+            self._remove_descendants(root_fd, _current_uid())
+            # Re-verify the leaf name still denotes the same opened directory
+            # before removing it relative to the verified private parent fd.
+            try:
+                final_info = os.stat(self.job_id, dir_fd=parent_fd,
+                                     follow_symlinks=False)
+            except OSError:
+                return 'CLEANUP_PENDING'
+            if (stat.S_ISLNK(final_info.st_mode)
+                    or not stat.S_ISDIR(final_info.st_mode)
+                    or (final_info.st_dev, final_info.st_ino)
                     != (root_info.st_dev, root_info.st_ino)):
                 return 'CLEANUP_PENDING'
-            os.rmdir(self.path)
-            os.unlink(self.marker_path)
+            os.rmdir(self.job_id, dir_fd=parent_fd)
+            try:
+                os.unlink(self.marker_path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
         except OSError:
             return 'CLEANUP_PENDING'
         finally:
-            pass
+            for fd in (root_fd, parent_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
         self._cleaned = True
         self._release_lock()
         return 'CLEAN'
+
+    @staticmethod
+    def _remove_descendants(dir_fd, owner_uid):
+        """Clear one verified directory fd without pathname traversal."""
+        dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        for name in os.listdir(dir_fd):
+            if (not isinstance(name, str) or name in ('', '.', '..')
+                    or '/' in name or '\x00' in name):
+                raise PermissionError('unsafe workspace entry name')
+            try:
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                # Remove the symlink itself; never dereference it.
+                os.unlink(name, dir_fd=dir_fd)
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
+                try:
+                    child_info = os.fstat(child_fd)
+                    if (not stat.S_ISDIR(child_info.st_mode)
+                            or stat.S_ISLNK(child_info.st_mode)
+                            or child_info.st_uid != owner_uid
+                            or (child_info.st_dev, child_info.st_ino)
+                            != (info.st_dev, info.st_ino)):
+                        raise PermissionError('unsafe workspace descendant')
+                    BuildWorkspace._remove_descendants(child_fd, owner_uid)
+                finally:
+                    os.close(child_fd)
+                try:
+                    again = os.stat(name, dir_fd=dir_fd,
+                                    follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if (stat.S_ISLNK(again.st_mode)
+                        or not stat.S_ISDIR(again.st_mode)
+                        or (again.st_dev, again.st_ino)
+                        != (child_info.st_dev, child_info.st_ino)):
+                    raise PermissionError('workspace entry changed during cleanup')
+                os.rmdir(name, dir_fd=dir_fd)
+                continue
+            # Regular files, FIFOs, sockets and other non-directory entries
+            # are unlinked relative to this already-open directory fd.
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
 
     def _release_lock(self):
         fd, self._lock_fd = self._lock_fd, None

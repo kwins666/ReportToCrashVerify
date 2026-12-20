@@ -426,10 +426,16 @@ Implemented components:
   `<run>/execution/jobs/workspaces` directory, has a `0600` ownership marker
   and `0600` `flock` lock file outside the mounted tree, and is removed only
   after re-verifying marker, owner and directory inode/dev identity using
-  symlink-safe operations. The leaf mounted at `/work` is writable by the
-  container's mapped non-root uid while the private parent keeps other host
-  accounts out. Arbitrary caller host directories are rejected (no marker or
-  wrong plan/run/owner token). Real rootless UID mapping remains unverified.
+  dirfd-relative `O_NOFOLLOW|O_DIRECTORY` traversal: every descended
+  directory must be a real directory owned by the controller with unchanged
+  identity, symlinks are unlinked without dereference, and any mismatch
+  refuses cleanup with `CLEANUP_PENDING` while keeping the handle/lock for
+  retry. The leaf mounted at `/work` is writable by the container's mapped
+  non-root uid while the private parent keeps other host accounts out.
+  Arbitrary caller host directories are rejected (no marker or wrong
+  plan/run/owner token). Because a real container mapping may create host
+  descendants owned by a mapped subuid, such trees are refused rather than
+  risked; real rootless UID mapping remains unverified.
 - `tools/controller/docker_backend.py` adds the recipe-aware
   `DockerExecutor.prepare_recipe(plan, snapshot_dir=..., limits=..., recipe=...,
   phase='build'|'test', workspace_dir=...)` and `run(prepared, ...)` handling
@@ -448,6 +454,15 @@ Implemented components:
   `prepare`/`run` path with its default `/bin/true` placeholder is retained
   only for backward compatibility of existing Task 5 service tests; the
   Task 6 jobs path never uses it.
+  Execution is bound to the exact immutable `PreparedJob` object registered
+  by this executor; a caller-forged job reusing a registered id or supplying
+  its own step argv is rejected with `INVALID_PREPARED_JOB` before any
+  Docker command. Cancellation intent is phase-level state preserved across
+  step transitions: cancellation between steps stops further creates/starts
+  and returns a `CANCELED` summary with per-step `COMPLETED`/`NOT_RUN`,
+  exit_code, cleanup, commands and verified enforcement history (no
+  `INVALID_PREPARED_JOB` exception). A successful recipe phase reports
+  top-level `exit_code: 0` consistently with `COMPLETED`/`ok: true`.
 - `skills/report-to-crash-verify/scripts/execution_jobs.py` now constructs a
   real `DockerExecutor` for both phases when no explicit executor is given
   (optionally with a trusted injected `runner` / `docker_runner`, used by
@@ -479,7 +494,12 @@ Implemented components:
   instances in the same process or after restart load terminal jobs eagerly
   and lazily, so a second finding attaches to the existing completed job with
   no new authorization, grant consumption, budget reservation or executor
-  invocation. A second distinct plan/config in the same run whose Task-3
+  invocation. Attachment reloads and merges the latest persisted associations
+  under a per-job lock before adding/persisting, so a stale manager cannot
+  overwrite another fresh instance's Finding associations. `jobs`/`get`
+  reload persisted terminal state and fail closed with `JobsError` on
+  registry tampering instead of returning stale or partial snapshots.
+  A second distinct plan/config in the same run whose Task-3
   single ledger is bound to another plan/lease returns structured `CONFLICT` /
   `LEDGER_CONFLICT` rather than reusing any result. Loosened permissions or
   symlinked registry/execution paths fail closed with
@@ -487,6 +507,13 @@ Implemented components:
   Task-8 crash-recovery journal: an interrupted non-terminal job is not
   persisted as completed and durable reconciliation of in-flight attempts
   remains Task 8.
+- Workspace cleanup is deferred while any owned container is not proven
+  removed (`CLEANUP_PENDING`); the live workspace handle, marker and lock are
+  retained. `ExecutionJobs.reconcile(job_id)` retries only the recorded
+  owned-container cleanup through the retained executor and, once every
+  container is proven removed, retries the same workspace handle; the job
+  snapshot then becomes `CLEAN` with reconciled phase commands/status.
+  Cross-restart workspace/container reconciliation remains Task 8.
 - CLI: `rtc execute --plan-id ID --finding-id ID [--run ID]` and
   `rtc cancel --plan-id ID [--run ID]` (plus common `--project/--output` and
   optional `--endpoint PATH`) resolve project/run identity locally where
@@ -518,9 +545,10 @@ Task 6 limitations explicitly NOT_RUN or not implemented:
 - The persistent registry is not a full durable journal: only terminal jobs
   are persisted, non-terminal crash/restart reconciliation, adopted Docker
   containers and workspace cleanup after a process crash belong to Task 8.
-  Cross-instance coordination relies on atomic files and lazy reload, not a
-  distributed lock; simultaneous duplicate submissions from two fresh
-  instances are not claimed linearisable.
+  Cross-instance coordination in one process uses a shared per-job lock with
+  atomic files and reload/merge before attach; there is no cross-process
+  distributed lock, and simultaneous duplicate execution submissions from
+  two fresh instances are not claimed linearisable.
 - Workspace leaf permissions (`0777` below the private `0700` parent) and
   real container UID write access are unverified against a live daemon;
   production must validate rootless/rootful mapping and may need a dedicated

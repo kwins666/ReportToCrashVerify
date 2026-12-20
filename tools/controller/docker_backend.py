@@ -1090,36 +1090,53 @@ class DockerExecutor(Executor):
             }
         return prepared
 
-    def _run_recipe(self, job, timeout):
+    def _run_recipe(self, job, timeout, record=None):
         """Execute every fixed step of one phase in its own isolated container.
 
         Each step reuses the existing single-container fail-closed lifecycle
         (create -> ownership/isolation inspect -> start -> wait -> owned
         removal) while sharing the verified controller workspace at /work.
         A failed, blocked, timed-out or cancelled step stops the phase; later
-        steps are recorded as NOT_RUN.  Phase commands, per-step status,
-        exit_code and cleanup are returned in ``commands``.
+        steps are recorded as NOT_RUN.  Cancellation intent is phase-level
+        state and is preserved across step transitions.  Phase commands,
+        per-step status, exit_code and cleanup are returned in ``commands``.
         """
-        with self._lock:
-            record = self._jobs.get(job.job_id)
+        if record is None:
+            with self._lock:
+                record = self._jobs.get(job.job_id)
         if record is None:
             raise ExecutorError('INVALID_PREPARED_JOB',
                                 'prepared job is not registered')
         lock = record['lock']
-        steps = tuple(job.steps)
         with lock:
-            if record.get('recipe_state') != 'PREPARED' or record['state'] != 'PREPARED':
+            registered = record.get('prepared')
+            if registered is not job:
+                raise ExecutorError('INVALID_PREPARED_JOB',
+                                    'prepared job is not registered')
+            if record.get('recipe_state') != 'PREPARED':
                 raise ExecutorError('INVALID_PREPARED_JOB',
                                     'prepared job was already run')
+            canceled_before_start = bool(record.get('cancel_requested'))
+            if (record['state'] == 'CANCELED'
+                    and not canceled_before_start) or record['state'] not in (
+                        'PREPARED', 'CANCELED'):
+                raise ExecutorError('INVALID_PREPARED_JOB',
+                                    'prepared job was already run')
+            steps = tuple(registered.steps)
             record['recipe_state'] = 'RUNNING'
-            canceled_before_start = bool(record['cancel_requested'])
+            record['recipe_enforcement_verified'] = False
+            record['recipe_started'] = False
             if canceled_before_start:
                 record['recipe_state'] = 'DONE'
                 record['state'] = 'CANCELED'
                 record['outcome'] = 'CANCELED'
                 record['outcome_code'] = 'CANCELED'
+                record['exit_code'] = None
                 record['cleanup'] = 'CLEAN'
+                record['cleanup_code'] = None
                 record['remaining'] = []
+                record['started'] = False
+                record['isolation_verified'] = False
         summaries = []
         if canceled_before_start:
             for index, step in enumerate(steps):
@@ -1129,16 +1146,21 @@ class DockerExecutor(Executor):
                     'cleanup': 'NOT_APPLICABLE', 'started': False,
                     'ok': False,
                 })
+            with lock:
+                record['recipe_commands'] = [dict(item) for item in summaries]
             return self._result(
                 'CANCELED', code='CANCELED', ok=True, outcome='CANCELED',
                 outcome_code='CANCELED', exit_code=None, started=False,
                 job_id=job.job_id, resource_ids=[], remaining=[],
-                cleanup='CLEAN', enforcement=NOT_VERIFIED_ENFORCEMENT,
+                cleanup='CLEAN',
+                enforcement=NOT_VERIFIED_ENFORCEMENT,
                 phase=record.get('recipe_phase'), commands=summaries)
 
         deadline = time.monotonic() + timeout
         overall_status = 'COMPLETED'
         overall_code = None
+        overall_outcome = 'COMPLETED'
+        overall_outcome_code = None
         overall_exit = None
         overall_cleanup = 'CLEAN'
         any_started = False
@@ -1149,17 +1171,26 @@ class DockerExecutor(Executor):
         for index, step in enumerate(steps):
             with lock:
                 if record['cancel_requested']:
-                    overall_status, overall_code = 'CANCELED', 'CANCELED'
+                    overall_status = 'CANCELED'
+                    overall_code = 'CANCELED'
+                    overall_outcome = 'CANCELED'
+                    overall_outcome_code = 'CANCELED'
+                    overall_exit = None
                     overall_cleanup = 'CLEAN'
                     break
                 remaining_time = int(deadline - time.monotonic())
                 if remaining_time < 1:
-                    overall_status, overall_code = 'TIMEOUT', 'TIMEOUT'
+                    overall_status = 'TIMEOUT'
+                    overall_code = 'TIMEOUT'
+                    overall_outcome = 'TIMEOUT'
+                    overall_outcome_code = 'TIMEOUT'
+                    overall_exit = None
                     overall_cleanup = 'CLEAN'
                     break
-                # Reset the embedded single-container record for this step.
-                # Container name/id are reused only because the previous
-                # container was verified removed by owned cleanup.
+                # Reset only per-container step fields.  cancel_requested and
+                # the verified-enforcement history belong to the whole phase
+                # and must survive every step transition so cancellation
+                # between steps is never forgotten or overwritten.
                 record['state'] = 'PREPARED'
                 record['cleanup'] = 'NOT_APPLICABLE'
                 record['cleanup_code'] = None
@@ -1174,24 +1205,37 @@ class DockerExecutor(Executor):
                 record['exit_code'] = None
                 record['started'] = False
                 record['kill_pending'] = False
-                record['cancel_requested'] = False
             step_argv = self._build_create_argv(
-                record['plan'], record['limits'], job.snapshot_dir,
-                job.job_id, job.container_name, command=step,
-                workspace_dir=job.workspace_dir)
+                record['plan'], record['limits'], registered.snapshot_dir,
+                job.job_id, registered.container_name, command=step,
+                workspace_dir=registered.workspace_dir)
             step_prepared = PreparedJob(
                 backend=self.backend, synthetic=False, job_id=job.job_id,
                 plan_id=job.plan_id, image_digest=job.image_digest,
-                snapshot_dir=job.snapshot_dir, limits=job.limits,
-                owner_token=self.owner_token, container_name=job.container_name,
+                snapshot_dir=registered.snapshot_dir, limits=registered.limits,
+                owner_token=self.owner_token,
+                container_name=registered.container_name,
                 create_argv=step_argv, fixed_command=step)
-            raw = self.run(step_prepared, timeout_seconds=remaining_time)
+            raw = self._run_single(step_prepared, remaining_time, record)
             if not isinstance(raw, Mapping):
                 raw = {
                     'ok': False, 'status': 'EXECUTION_FAILED',
-                    'code': 'EXECUTOR_PROTOCOL_ERROR', 'exit_code': None,
-                    'cleanup': 'CLEANUP_PENDING', 'started': False,
+                    'code': 'EXECUTOR_PROTOCOL_ERROR',
+                    'outcome': 'EXECUTION_FAILED',
+                    'outcome_code': 'EXECUTOR_PROTOCOL_ERROR',
+                    'exit_code': None, 'cleanup': 'CLEANUP_PENDING',
+                    'started': False,
                 }
+            if raw.get('step_skipped') is True and raw.get('status') == 'CANCELED':
+                # The between-steps handoff was canceled before this step
+                # created any container.  Record it as NOT_RUN below.
+                overall_status = 'CANCELED'
+                overall_code = 'CANCELED'
+                overall_outcome = 'CANCELED'
+                overall_outcome_code = 'CANCELED'
+                overall_exit = None
+                overall_cleanup = 'CLEAN'
+                break
             status_value = raw.get('status')
             if not isinstance(status_value, str) or re.fullmatch(
                     r'[A-Z][A-Z0-9_]{0,127}', status_value) is None:
@@ -1200,8 +1244,23 @@ class DockerExecutor(Executor):
             code_value = (raw_code if isinstance(raw_code, str)
                           and re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', raw_code)
                           else None)
+            raw_outcome = raw.get('outcome')
+            outcome_value = (
+                raw_outcome if isinstance(raw_outcome, str)
+                and re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', raw_outcome)
+                is not None else status_value)
+            raw_outcome_code = raw.get('outcome_code')
+            if raw_outcome_code is None:
+                outcome_code_value = None
+            elif (isinstance(raw_outcome_code, str)
+                  and re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}',
+                                   raw_outcome_code) is not None):
+                outcome_code_value = raw_outcome_code
+            else:
+                outcome_code_value = 'EXECUTOR_ERROR'
             raw_exit = raw.get('exit_code')
-            exit_value = raw_exit if type(raw_exit) is int and raw_exit >= 0 else None
+            exit_value = (raw_exit if type(raw_exit) is int and raw_exit >= 0
+                          else None)
             cleanup_value = raw.get('cleanup')
             if cleanup_value not in ('CLEAN', 'CLEANUP_PENDING', 'NOT_APPLICABLE'):
                 cleanup_value = 'CLEANUP_PENDING'
@@ -1226,17 +1285,33 @@ class DockerExecutor(Executor):
                 'started': started,
                 'ok': raw.get('ok') is True,
             })
+            with lock:
+                record['recipe_enforcement_verified'] = bool(
+                    any_attempted and all_verified)
+                record['recipe_started'] = any_started
             if (status_value == 'COMPLETED' and raw.get('ok') is True
                     and exit_value == 0 and cleanup_value == 'CLEAN'):
+                overall_status = 'COMPLETED'
+                overall_code = None
+                overall_outcome = 'COMPLETED'
+                overall_outcome_code = None
+                overall_exit = exit_value
+                overall_cleanup = 'CLEAN'
                 with lock:
                     cancel_after_step = bool(record['cancel_requested'])
                 if cancel_after_step:
-                    overall_status, overall_code = 'CANCELED', 'CANCELED'
+                    overall_status = 'CANCELED'
+                    overall_code = 'CANCELED'
+                    overall_outcome = 'CANCELED'
+                    overall_outcome_code = 'CANCELED'
+                    overall_exit = None
                     overall_cleanup = 'CLEAN'
                     break
                 continue
             overall_status = status_value
             overall_code = code_value
+            overall_outcome = outcome_value
+            overall_outcome_code = outcome_code_value
             overall_exit = exit_value
             overall_cleanup = cleanup_value
             break
@@ -1251,7 +1326,10 @@ class DockerExecutor(Executor):
             overall_cleanup = 'CLEANUP_PENDING'
         with lock:
             if record['cancel_requested'] and overall_status == 'COMPLETED':
-                overall_status, overall_code = 'CANCELED', 'CANCELED'
+                overall_status = 'CANCELED'
+                overall_code = 'CANCELED'
+                overall_outcome = 'CANCELED'
+                overall_outcome_code = 'CANCELED'
                 overall_exit = None
                 overall_cleanup = 'CLEAN'
             enforcement = (
@@ -1265,16 +1343,22 @@ class DockerExecutor(Executor):
                       and overall_cleanup == 'CLEAN'))
             result = self._result(
                 overall_status, code=overall_code, ok=ok,
-                outcome=overall_status, outcome_code=overall_code,
+                outcome=overall_outcome,
+                outcome_code=overall_outcome_code,
                 exit_code=overall_exit, started=any_started,
                 job_id=job.job_id, resource_ids=resource_ids,
                 remaining=(remaining if overall_cleanup == 'CLEANUP_PENDING'
                            else []),
                 cleanup=overall_cleanup, enforcement=enforcement,
                 phase=record.get('recipe_phase'), commands=summaries)
-            record['state'] = overall_status
-            record['outcome'] = overall_status
-            record['outcome_code'] = overall_code
+            if overall_cleanup == 'CLEANUP_PENDING':
+                record['state'] = ('CANCELED_PENDING'
+                                   if overall_outcome == 'CANCELED'
+                                   else 'CLEANUP_PENDING')
+            else:
+                record['state'] = overall_status
+            record['outcome'] = overall_outcome
+            record['outcome_code'] = overall_outcome_code
             record['exit_code'] = overall_exit
             record['cleanup'] = overall_cleanup
             record['cleanup_code'] = (overall_code
@@ -1284,7 +1368,12 @@ class DockerExecutor(Executor):
                                    if overall_cleanup == 'CLEANUP_PENDING'
                                    else [])
             record['recipe_state'] = 'DONE'
-            record['recipe_commands'] = summaries
+            record['recipe_commands'] = [dict(item) for item in summaries]
+            record['started'] = any_started
+            record['isolation_verified'] = bool(any_attempted and all_verified)
+            record['recipe_enforcement_verified'] = bool(
+                any_attempted and all_verified)
+            record['recipe_started'] = any_started
         return result
 
     # ------------------------------------------------------------------
@@ -1460,16 +1549,62 @@ class DockerExecutor(Executor):
             timeout_seconds = min(job.limits.step_timeout_seconds,
                                   job.limits.max_duration_seconds)
         timeout = self.require_timeout(timeout_seconds)
-        if job.steps:
-            return self._run_recipe(job, timeout)
         with self._lock:
             record = self._jobs.get(job.job_id)
         if record is None:
             raise ExecutorError('INVALID_PREPARED_JOB', 'prepared job is not registered')
+        # Bind execution to the exact immutable object returned by this
+        # executor's own prepare/prepare_recipe.  A caller-forged PreparedJob
+        # reusing a registered job id (for example with attacker-chosen step
+        # argv) must never reach the runner.
+        if record.get('prepared') is not job:
+            raise ExecutorError('INVALID_PREPARED_JOB',
+                                'prepared job is not registered')
+        if record.get('recipe'):
+            return self._run_recipe(job, timeout, record)
+        return self._run_single(job, timeout, record)
+
+    def _run_single(self, job, timeout, record):
+        """Single-container lifecycle used by Task 5 jobs and recipe steps."""
         lock = record['lock']
         with lock:
             if record['state'] != 'PREPARED':
+                if (record.get('recipe')
+                        and record.get('recipe_state') == 'RUNNING'
+                        and record['state'] == 'CANCELED'
+                        and record['cancel_requested']
+                        and record.get('cleanup') in ('CLEAN', 'NOT_APPLICABLE')
+                        and not record.get('remaining')):
+                    # Cancellation arrived between recipe steps after the
+                    # handoff was prepared.  Nothing was created for this
+                    # step; let _run_recipe summarize it as NOT_RUN.
+                    return self._result(
+                        'CANCELED', code='CANCELED', ok=True,
+                        outcome='CANCELED', outcome_code='CANCELED',
+                        exit_code=None, started=False,
+                        job_id=record['job_id'], resource_ids=[],
+                        remaining=[], cleanup='CLEAN',
+                        enforcement=NOT_VERIFIED_ENFORCEMENT,
+                        step_skipped=True)
                 raise ExecutorError('INVALID_PREPARED_JOB', 'prepared job was already run')
+            if (record.get('recipe')
+                    and record.get('recipe_state') == 'RUNNING'
+                    and record['cancel_requested']):
+                # Between-steps cancellation observed before creating any
+                # container for this step.  Stop cleanly without side effects.
+                record['state'] = 'CANCELED'
+                record['outcome'] = 'CANCELED'
+                record['outcome_code'] = 'CANCELED'
+                record['exit_code'] = None
+                record['cleanup'] = 'CLEAN'
+                record['cleanup_code'] = None
+                record['remaining'] = []
+                return self._result(
+                    'CANCELED', code='CANCELED', ok=True, outcome='CANCELED',
+                    outcome_code='CANCELED', exit_code=None, started=False,
+                    job_id=record['job_id'], resource_ids=[], remaining=[],
+                    cleanup='CLEAN', enforcement=NOT_VERIFIED_ENFORCEMENT,
+                    step_skipped=True)
             record['state'] = 'CREATING'
 
         # docker create -------------------------------------------------
@@ -1681,18 +1816,32 @@ class DockerExecutor(Executor):
                 record['cancel_requested'] = True
                 between_steps = (
                     record.get('recipe_state') == 'RUNNING'
-                    and record.get('state') in (
-                        'COMPLETED', 'EXECUTION_FAILED', 'BLOCKED',
-                        'CREATE_FAILED', 'START_FAILED', 'TIMEOUT')
-                    and record.get('cleanup') in ('CLEAN', 'NOT_APPLICABLE')
-                    and not record.get('remaining'))
+                    and (
+                        (record.get('state') in (
+                            'COMPLETED', 'EXECUTION_FAILED', 'BLOCKED',
+                            'CREATE_FAILED', 'START_FAILED', 'TIMEOUT')
+                         and record.get('cleanup') in ('CLEAN', 'NOT_APPLICABLE')
+                         and not record.get('remaining'))
+                        # Handoff window: per-step fields were reset for the
+                        # next step but no container has been created yet.
+                        or (record.get('state') == 'PREPARED'
+                            and record.get('cleanup') in ('CLEAN', 'NOT_APPLICABLE')
+                            and not record.get('remaining'))
+                    )
+                )
                 if between_steps:
+                    recipe_enforcement = (
+                        DOCKER_ENFORCEMENT
+                        if (record.get('isolation_verified')
+                            or record.get('recipe_enforcement_verified'))
+                        else NOT_VERIFIED_ENFORCEMENT)
                     return self._result(
                         'CANCELED', code='CANCELED', ok=True,
                         outcome='CANCELED', outcome_code='CANCELED',
-                        started=bool(record['started']), job_id=job_id,
+                        started=bool(record.get('recipe_started')
+                                     or record['started']), job_id=job_id,
                         resource_ids=list(record['owned_ids']), remaining=[],
-                        cleanup='CLEAN', enforcement=enforcement)
+                        cleanup='CLEAN', enforcement=recipe_enforcement)
             if record['state'] == 'CANCELED' and record['cleanup'] == 'CLEAN':
                 return self._result(
                     'CANCELED', code='ALREADY_CANCELED', ok=True,
@@ -1787,23 +1936,47 @@ class DockerExecutor(Executor):
         with lock:
             enforcement = (DOCKER_ENFORCEMENT if record.get('isolation_verified')
                            else NOT_VERIFIED_ENFORCEMENT)
-            if record['state'] in ('RUNNING', 'STARTING', 'CREATING', 'CREATED'):
+            if (record['state'] in ('RUNNING', 'STARTING', 'CREATING', 'CREATED')
+                    or (record.get('recipe')
+                        and record.get('recipe_state') == 'RUNNING')):
                 return self._result(
                     'BLOCKED', code='JOB_STILL_ACTIVE', ok=False, job_id=job_id,
                     started=bool(record['started']),
                     resource_ids=list(record['owned_ids']),
                     remaining=list(record['remaining']),
                     cleanup=record['cleanup'], enforcement=enforcement)
+
+            def recipe_fields(outcome):
+                if not record.get('recipe'):
+                    return {}, False
+                commands = [dict(item) for item in record.get('recipe_commands', ())]
+                for item in commands:
+                    if item.get('cleanup') == 'CLEANUP_PENDING':
+                        item['cleanup'] = 'CLEAN'
+                        item['status'] = outcome
+                        item['code'] = record.get('outcome_code')
+                        item['exit_code'] = record.get('exit_code')
+                        item['ok'] = outcome in ('COMPLETED', 'CANCELED')
+                record['recipe_commands'] = commands
+                record['recipe_state'] = 'DONE'
+                extra = {'phase': record.get('recipe_phase'),
+                         'commands': commands}
+                return extra, True
+
             if record['cleanup'] == 'CLEAN' and not record['remaining']:
                 outcome = record['outcome'] or record['state']
+                extra, is_recipe = recipe_fields(outcome)
+                ok = ((outcome == 'COMPLETED' and record['outcome_code'] is None)
+                      or (is_recipe and outcome == 'CANCELED'))
                 return self._result(
                     outcome, code=record['outcome_code'],
-                    ok=(outcome == 'COMPLETED' and record['outcome_code'] is None),
+                    ok=ok,
                     outcome=outcome, outcome_code=record['outcome_code'],
                     exit_code=record['exit_code'],
                     started=bool(record['started']), job_id=job_id,
                     resource_ids=list(record['owned_ids']), remaining=[],
-                    cleanup='CLEAN', reconciled=True, enforcement=enforcement)
+                    cleanup='CLEAN', reconciled=True, enforcement=enforcement,
+                    **extra)
             cleanup, cleanup_code = self._cleanup_record_locked(
                 record, kill=bool(record.get('kill_pending')))
             if cleanup == 'CLEAN':
@@ -1811,14 +1984,18 @@ class DockerExecutor(Executor):
                 if record.get('cancel_requested'):
                     outcome = record['outcome'] or 'CANCELED'
                 record['state'] = outcome
+                extra, is_recipe = recipe_fields(outcome)
+                ok = ((outcome == 'COMPLETED' and record['outcome_code'] is None)
+                      or (is_recipe and outcome == 'CANCELED'))
                 return self._result(
                     outcome, code=record['outcome_code'],
-                    ok=(outcome == 'COMPLETED' and record['outcome_code'] is None),
+                    ok=ok,
                     outcome=outcome, outcome_code=record['outcome_code'],
                     exit_code=record['exit_code'],
                     started=bool(record['started']), job_id=job_id,
                     resource_ids=list(record['owned_ids']), remaining=[],
-                    cleanup='CLEAN', reconciled=True, enforcement=enforcement)
+                    cleanup='CLEAN', reconciled=True, enforcement=enforcement,
+                    **extra)
             outcome = record['outcome'] or 'EXECUTION_FAILED'
             return self._result(
                 'CLEANUP_PENDING', code=cleanup_code or 'CLEANUP_FAILED',

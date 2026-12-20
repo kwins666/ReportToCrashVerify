@@ -82,6 +82,18 @@ _ALLOWED_CONTEXT_KEYS = frozenset({'build_config'})
 _WORKSPACE_CLEANUP_STATES = frozenset({'CLEAN', 'CLEANUP_PENDING'})
 _ACTION_BUILD = 'build'
 _ACTION_TEST = 'test'
+_REGISTRY_LOCKS_GUARD = threading.Lock()
+_REGISTRY_LOCKS = {}
+
+
+def _job_registry_lock(job_id):
+    """Per-job reentrant lock shared by every in-process manager instance."""
+    with _REGISTRY_LOCKS_GUARD:
+        lock = _REGISTRY_LOCKS.get(job_id)
+        if lock is None:
+            lock = threading.RLock()
+            _REGISTRY_LOCKS[job_id] = lock
+        return lock
 
 
 class JobsError(ValueError):
@@ -301,6 +313,8 @@ class _JobRecord:
         self.recipe_commands_digest = None
         self.workspace_cleanup = None
         self.workspace = None
+        self.pending_cleanups = {}
+        self.pending_terminal = None
 
     def add_findings(self, finding_ids):
         self.finding_ids.update(finding_ids)
@@ -425,23 +439,21 @@ class ExecutionJobs:
     # ------------------------------------------------------------------
     @property
     def jobs(self):
+        # Registry tampering is never swallowed for listings: any unsafe,
+        # malformed or missing persisted state raises JobsError.
+        self._refresh_all_from_disk()
         with self._condition:
-            try:
-                self._refresh_all_from_disk()
-            except JobsError:
-                pass
             return tuple(self._snapshot(record)
                          for record in sorted(
                              self._jobs.values(), key=lambda item: item.job_id))
 
     def get(self, job_id):
+        if not isinstance(job_id, str):
+            return None
+        if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is not None:
+            self._load_job_from_disk(job_id)
         with self._condition:
             record = self._jobs.get(job_id)
-            if record is None and isinstance(job_id, str):
-                try:
-                    record = self._load_job_from_disk(job_id)
-                except JobsError:
-                    record = None
             return None if record is None else self._snapshot(record)
 
     def job_id_for(self, plan_id, *, context=None):
@@ -661,8 +673,10 @@ class ExecutionJobs:
             raise JobsError('JOBS_REGISTRY_UNSAFE',
                             'job registry directory is unavailable or unsafe') from None
 
-    def _load_job_from_disk(self, job_id):
+    def _read_job_record_from_disk(self, job_id):
         if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
+            return None
+        if not os.path.lexists(self._run_dir / 'execution'):
             return None
         self._validate_registry_chain()
         if not os.path.lexists(self._jobs_dir):
@@ -680,8 +694,49 @@ class ExecutionJobs:
         if record is None:
             raise JobsError('JOBS_REGISTRY_INVALID',
                             'job registry entry is invalid')
-        self._jobs[job_id] = record
         return record
+
+    @staticmethod
+    def _merge_persisted_into(target, fresh):
+        """Merge a freshly loaded persisted snapshot into a live record.
+
+        Associations are unioned and never dropped; runtime-only state on the
+        live record (workspace handle, pending owned-container reconciliation)
+        is preserved so stale managers cannot lose peers' attachments or the
+        ability to finish safe cleanup.
+        """
+        target.finding_ids.update(fresh.finding_ids)
+        for attr in ('status', 'code', 'ok', 'executed', 'executed_real',
+                     'simulated', 'synthetic', 'backend', 'build', 'test',
+                     'attempts', 'budget', 'gaps', 'lease_id',
+                     'recipe_version', 'recipe_commands_digest',
+                     'workspace_cleanup'):
+            try:
+                value = getattr(fresh, attr)
+            except AttributeError:
+                continue
+            setattr(target, attr, copy.deepcopy(value))
+        target.terminal = True
+
+    def _load_job_from_disk(self, job_id):
+        if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
+            return None
+        with _job_registry_lock(job_id):
+            fresh = self._read_job_record_from_disk(job_id)
+            if fresh is None:
+                return None
+            with self._condition:
+                existing = self._jobs.get(job_id)
+                if existing is None:
+                    self._jobs[job_id] = fresh
+                    return fresh
+                if existing.terminal:
+                    self._merge_persisted_into(existing, fresh)
+                else:
+                    # Never overwrite an active in-process record with a
+                    # persisted snapshot; keep both sets of associations.
+                    existing.finding_ids.update(fresh.finding_ids)
+                return existing
 
     def _load_persisted_jobs(self):
         if not os.path.lexists(self._jobs_dir):
@@ -713,18 +768,34 @@ class ExecutionJobs:
 
     def _refresh_all_from_disk(self):
         if not os.path.lexists(self._jobs_dir):
+            if os.path.lexists(self._run_dir / 'execution'):
+                self._validate_registry_chain()
             return
         self._validate_registry_chain()
-        for name in sorted(os.listdir(self._jobs_dir)):
+        try:
+            names = sorted(os.listdir(self._jobs_dir))
+        except OSError:
+            raise JobsError('JOBS_REGISTRY_UNSAFE',
+                            'job registry directory is unavailable or unsafe') from None
+        for name in names:
             if not name.endswith('.json'):
                 continue
             job_id = name[:-5]
             if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
-                continue
-            record = self._jobs.get(job_id)
-            if record is not None and record.terminal:
-                continue
-            self._load_job_from_disk(job_id)
+                raise JobsError('JOBS_REGISTRY_UNSAFE',
+                                'job registry entry name is invalid')
+            with _job_registry_lock(job_id):
+                fresh = self._read_job_record_from_disk(job_id)
+                if fresh is None:
+                    continue
+                with self._condition:
+                    existing = self._jobs.get(job_id)
+                    if existing is None:
+                        self._jobs[job_id] = fresh
+                    elif existing.terminal:
+                        self._merge_persisted_into(existing, fresh)
+                    else:
+                        existing.finding_ids.update(fresh.finding_ids)
 
     def _record_from_persisted(self, job_id, doc):
         try:
@@ -793,6 +864,12 @@ class ExecutionJobs:
             return None
 
     def _persist_record(self, record):
+        if not record.terminal or record.job_id is None:
+            return
+        with _job_registry_lock(record.job_id):
+            self._persist_record_locked(record)
+
+    def _persist_record_locked(self, record):
         if not record.terminal or record.job_id is None:
             return
         self._ensure_jobs_dir()
@@ -1196,6 +1273,43 @@ class ExecutionJobs:
             return 'RECIPE_PROJECT_FILE_NOT_IN_SNAPSHOT', None
         return None, path
 
+    def _sanitize_commands(self, raw_commands):
+        commands = []
+        if isinstance(raw_commands, (list, tuple)):
+            for item in list(raw_commands)[:64]:
+                if not isinstance(item, Mapping):
+                    continue
+                argv = item.get('argv')
+                if (not isinstance(argv, (list, tuple)) or not argv
+                        or any(not isinstance(token, str) or not token
+                               or len(token) > 256 or '\x00' in token
+                               for token in argv)):
+                    continue
+                item_status = _safe_code(item.get('status'), 'EXECUTION_FAILED')
+                item_code_raw = item.get('code')
+                item_code = (None if item_code_raw is None else
+                             _safe_code(item_code_raw, 'EXECUTOR_ERROR'))
+                item_exit = item.get('exit_code')
+                if type(item_exit) is not int or item_exit < 0:
+                    item_exit = None
+                item_cleanup = item.get('cleanup')
+                if item_cleanup not in _CLEANUP_STATES:
+                    item_cleanup = 'CLEANUP_PENDING'
+                index = item.get('index')
+                if type(index) is not int or index < 0:
+                    index = len(commands)
+                commands.append({
+                    'index': index,
+                    'argv': list(argv),
+                    'status': item_status,
+                    'code': item_code,
+                    'exit_code': item_exit,
+                    'cleanup': item_cleanup,
+                    'started': item.get('started') is True,
+                    'ok': item.get('ok') is True,
+                })
+        return commands
+
     def _sanitize_run_result(self, raw, prepared):
         """Project raw executor output onto fixed JSON-safe fields only."""
         fallback = {
@@ -1259,41 +1373,7 @@ class ExecutionJobs:
             enforcement = (NOT_VERIFIED_ENFORCEMENT
                            if raw.get('enforcement') != _DOCKER_ENFORCEMENT
                            else _DOCKER_ENFORCEMENT)
-        commands = []
-        raw_commands = raw.get('commands')
-        if isinstance(raw_commands, (list, tuple)):
-            for item in list(raw_commands)[:64]:
-                if not isinstance(item, Mapping):
-                    continue
-                argv = item.get('argv')
-                if (not isinstance(argv, (list, tuple)) or not argv
-                        or any(not isinstance(token, str) or not token
-                               or len(token) > 256 or '\x00' in token
-                               for token in argv)):
-                    continue
-                item_status = _safe_code(item.get('status'), 'EXECUTION_FAILED')
-                item_code_raw = item.get('code')
-                item_code = (None if item_code_raw is None else
-                             _safe_code(item_code_raw, 'EXECUTOR_ERROR'))
-                item_exit = item.get('exit_code')
-                if type(item_exit) is not int or item_exit < 0:
-                    item_exit = None
-                item_cleanup = item.get('cleanup')
-                if item_cleanup not in _CLEANUP_STATES:
-                    item_cleanup = 'CLEANUP_PENDING'
-                index = item.get('index')
-                if type(index) is not int or index < 0:
-                    index = len(commands)
-                commands.append({
-                    'index': index,
-                    'argv': list(argv),
-                    'status': item_status,
-                    'code': item_code,
-                    'exit_code': item_exit,
-                    'cleanup': item_cleanup,
-                    'started': item.get('started') is True,
-                    'ok': item.get('ok') is True,
-                })
+        commands = self._sanitize_commands(raw.get('commands'))
         phase = prepared.phase if prepared.phase in ('build', 'test') else None
         return {
             'ok': raw.get('ok') is True,
@@ -1483,16 +1563,26 @@ class ExecutionJobs:
                     executor.cancel(prepared.job_id)
                 except Exception:
                     pass
-                raw_run = {
-                    'ok': True, 'status': 'CANCELED', 'code': 'CANCELED',
-                    'outcome': 'CANCELED', 'outcome_code': 'CANCELED',
-                    'exit_code': None, 'started': False,
-                    'job_id': prepared.job_id, 'cleanup': 'CLEAN',
-                    'resource_ids': [], 'remaining_resource_ids': [],
-                    'missing': [], 'synthetic': prepared.synthetic,
-                    'simulated': True, 'executed_real': False,
-                    'backend': prepared.backend,
-                }
+                raw_run = None
+                if isinstance(executor, DockerExecutor) and prepared.steps:
+                    # Recipe-aware executor projects the canceled phase with
+                    # its full per-step NOT_RUN summary and verified state.
+                    try:
+                        raw_run = executor.run(
+                            prepared, timeout_seconds=timeout)
+                    except Exception:
+                        raw_run = None
+                if not isinstance(raw_run, Mapping):
+                    raw_run = {
+                        'ok': True, 'status': 'CANCELED', 'code': 'CANCELED',
+                        'outcome': 'CANCELED', 'outcome_code': 'CANCELED',
+                        'exit_code': None, 'started': False,
+                        'job_id': prepared.job_id, 'cleanup': 'CLEAN',
+                        'resource_ids': [], 'remaining_resource_ids': [],
+                        'missing': [], 'synthetic': prepared.synthetic,
+                        'simulated': True, 'executed_real': False,
+                        'backend': prepared.backend,
+                    }
             else:
                 try:
                     raw_run = executor.run(prepared, timeout_seconds=timeout)
@@ -1578,6 +1668,10 @@ class ExecutionJobs:
                 else:
                     record.test = result
                 record.backend = prepared.backend
+                if (cleanup == 'CLEANUP_PENDING'
+                        or result.get('remaining_resource_ids')):
+                    record.pending_cleanups[phase] = (executor,
+                                                      prepared.job_id)
             success = (status_res == 'COMPLETED' and run_result['ok'] is True
                        and cleanup == 'CLEAN'
                        and budget_outcome == _budget.OUTCOME_COMPLETED)
@@ -1647,46 +1741,77 @@ class ExecutionJobs:
         return 'EXECUTION_FAILED', _safe_code(
             result.get('code'), 'EXECUTION_FAILED')
 
+    def _containers_proven_removed(self, record):
+        """True only when every owned container of this job is known gone."""
+        if getattr(record, 'pending_cleanups', None):
+            return False
+        for phase in ('build', 'test'):
+            result = getattr(record, phase, None)
+            if not isinstance(result, Mapping):
+                continue
+            cleanup = result.get('cleanup')
+            if cleanup not in ('CLEAN', 'NOT_APPLICABLE'):
+                return False
+            remaining = result.get('remaining_resource_ids')
+            if isinstance(remaining, (list, tuple)) and remaining:
+                return False
+        return True
+
     def _cleanup_record_workspace(self, record):
         handle = getattr(record, 'workspace', None)
         if handle is None:
+            return
+        if not self._containers_proven_removed(record):
+            # A mounted workspace must never be removed while an owned
+            # container may still be running or its REMOVAL is unproven.
+            # Keep the live handle for a later safe reconcile retry.
+            record.workspace_cleanup = 'CLEANUP_PENDING'
             return
         try:
             cleanup = handle.cleanup()
         except Exception:
             cleanup = 'CLEANUP_PENDING'
-        if cleanup not in _WORKSPACE_CLEANUP_STATES:
-            cleanup = 'CLEANUP_PENDING'
-        record.workspace_cleanup = cleanup
-        record.workspace = None
+        if cleanup == 'CLEAN':
+            record.workspace_cleanup = 'CLEAN'
+            record.workspace = None
+        else:
+            # Refused/unsafe/incomplete cleanup keeps the handle so retry
+            # cannot silently lose the only lock/marker owner.
+            record.workspace_cleanup = 'CLEANUP_PENDING'
 
     def _finalize_record(self, record, status, code, ok, ledger):
-        self._cleanup_record_workspace(record)
-        if record.workspace_cleanup == 'CLEANUP_PENDING' and status == 'COMPLETED':
-            status = 'CLEANUP_PENDING'
-            code = 'WORKSPACE_CLEANUP_FAILED'
-            ok = False
-        with self._condition:
-            record.status = status
-            record.code = code
-            record.ok = bool(ok)
-            record.terminal = True
-            self._capture_budget(record, ledger)
-            try:
-                self._persist_record(record)
-            except JobsError as exc:
-                # Do not return a completed snapshot when durable state could
-                # not be committed (for example a planted symlink or unsafe
-                # registry permissions); fail closed.
-                code_value = _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE')
-                record.status = 'BLOCKED'
-                record.code = code_value
-                record.ok = False
-                record.gaps.append({
-                    'code': code_value,
-                    'message': 'terminal job state could not be persisted',
-                })
-            self._condition.notify_all()
+        with _job_registry_lock(record.job_id):
+            self._cleanup_record_workspace(record)
+            pending_terminal = None
+            if (record.workspace_cleanup == 'CLEANUP_PENDING'
+                    and status == 'COMPLETED'):
+                pending_terminal = ('COMPLETED', None, True)
+                status = 'CLEANUP_PENDING'
+                code = 'WORKSPACE_CLEANUP_FAILED'
+                ok = False
+            with self._condition:
+                if pending_terminal is not None:
+                    record.pending_terminal = pending_terminal
+                record.status = status
+                record.code = code
+                record.ok = bool(ok)
+                record.terminal = True
+                self._capture_budget(record, ledger)
+                try:
+                    self._persist_record(record)
+                except JobsError as exc:
+                    # Do not return a completed snapshot when durable state could
+                    # not be committed (for example a planted symlink or unsafe
+                    # registry permissions); fail closed.
+                    code_value = _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE')
+                    record.status = 'BLOCKED'
+                    record.code = code_value
+                    record.ok = False
+                    record.gaps.append({
+                        'code': code_value,
+                        'message': 'terminal job state could not be persisted',
+                    })
+                self._condition.notify_all()
 
     # ------------------------------------------------------------------
     # Public submit / execute
@@ -1767,52 +1892,46 @@ class ExecutionJobs:
                                 finding_ids=normalized_findings)
         # Existing job for this run + cache identity: attach without any
         # additional authorization, probe, prepare, reserve or execution.
-        with self._condition:
-            existing = self._jobs.get(job_id)
-            if existing is None:
-                try:
-                    existing = self._load_job_from_disk(job_id)
-                except JobsError as exc:
-                    return self._denial('BLOCKED', exc.code, plan_id=plan_id,
-                                        run_id=frozen.run_id,
-                                        project_id=frozen.project_id,
-                                        recipe_id=frozen.recipe_id,
-                                        finding_ids=normalized_findings,
-                                        build_key=identity['build_key'],
-                                        test_key=identity['test_key'])
-            if existing is not None:
-                while self._jobs.get(job_id) is existing and not existing.terminal:
-                    self._condition.wait(timeout=5)
+        # Terminal attach always reloads and merges persisted associations
+        # under the shared per-job lock before persisting, so a stale manager
+        # can never overwrite another fresh instance's attachments.
+        while True:
+            with self._condition:
                 existing = self._jobs.get(job_id)
-                if existing is not None:
-                    added = [item for item in normalized_findings
-                             if item not in existing.finding_ids]
-                    existing.add_findings(normalized_findings)
-                    if existing.terminal:
-                        try:
-                            self._persist_record(existing)
-                        except JobsError as exc:
-                            existing.finding_ids.difference_update(added)
-                            return self._denial(
-                                'BLOCKED',
-                                _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE'),
-                                plan_id=plan_id, run_id=frozen.run_id,
-                                project_id=frozen.project_id,
-                                recipe_id=frozen.recipe_id,
-                                finding_ids=normalized_findings,
-                                build_key=existing.build_key,
-                                test_key=existing.test_key)
-                    return self._snapshot(existing)
-            record = _JobRecord(
-                job_id=job_id, run_id=frozen.run_id,
-                project_id=frozen.project_id, plan_id=plan_id,
-                recipe_id=frozen.recipe_id,
-                build_key=identity['build_key'], test_key=identity['test_key'],
-                lease_id=None, finding_ids=normalized_findings)
-            record.recipe_version = identity.get('recipe_version')
-            record.recipe_commands_digest = identity.get('recipe_commands_digest')
-            record.status = 'AWAITING_APPROVAL'
-            self._jobs[job_id] = record
+                if existing is not None and not existing.terminal:
+                    self._condition.wait(timeout=5)
+                    continue
+            if existing is not None:
+                return self._attach_existing(
+                    job_id, normalized_findings, frozen, identity, plan_id)
+            try:
+                loaded = self._load_job_from_disk(job_id)
+            except JobsError as exc:
+                return self._denial('BLOCKED', exc.code, plan_id=plan_id,
+                                    run_id=frozen.run_id,
+                                    project_id=frozen.project_id,
+                                    recipe_id=frozen.recipe_id,
+                                    finding_ids=normalized_findings,
+                                    build_key=identity['build_key'],
+                                    test_key=identity['test_key'])
+            if loaded is not None:
+                continue
+            with self._condition:
+                if job_id in self._jobs:
+                    continue
+                record = _JobRecord(
+                    job_id=job_id, run_id=frozen.run_id,
+                    project_id=frozen.project_id, plan_id=plan_id,
+                    recipe_id=frozen.recipe_id,
+                    build_key=identity['build_key'],
+                    test_key=identity['test_key'],
+                    lease_id=None, finding_ids=normalized_findings)
+                record.recipe_version = identity.get('recipe_version')
+                record.recipe_commands_digest = identity.get(
+                    'recipe_commands_digest')
+                record.status = 'AWAITING_APPROVAL'
+                self._jobs[job_id] = record
+                break
         try:
             return self._execute_new_job(
                 record, frozen, plan_dict, recipe, normalized_findings,
@@ -1828,10 +1947,11 @@ class ExecutionJobs:
                         self._cancel_idle_ledger(record.ledger, finish_now)
                         if record.lease_id is not None:
                             self._cancel_lease(record.lease_id)
-                    try:
-                        self._cleanup_record_workspace(record)
-                    except Exception:
-                        pass
+                    if self._containers_proven_removed(record):
+                        try:
+                            self._cleanup_record_workspace(record)
+                        except Exception:
+                            pass
                     del self._jobs[job_id]
                     record.status = 'BLOCKED'
                     record.code = 'INTERNAL_ERROR'
@@ -1844,6 +1964,66 @@ class ExecutionJobs:
                                 finding_ids=normalized_findings)
 
     execute = submit
+
+    def _attach_existing(self, job_id, normalized_findings, frozen, identity,
+                         plan_id):
+        """Attach findings to a terminal job after reloading latest disk state."""
+        with _job_registry_lock(job_id):
+            try:
+                fresh = self._read_job_record_from_disk(job_id)
+            except JobsError as exc:
+                return self._denial(
+                    'BLOCKED',
+                    _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE'),
+                    plan_id=plan_id, run_id=frozen.run_id,
+                    project_id=frozen.project_id, recipe_id=frozen.recipe_id,
+                    finding_ids=normalized_findings,
+                    build_key=identity['build_key'],
+                    test_key=identity['test_key'])
+            with self._condition:
+                existing = self._jobs.get(job_id)
+                if existing is not None and not existing.terminal:
+                    # A concurrently active local record is the authority;
+                    # merge the attachment in memory and let its final
+                    # persistence include it.
+                    existing.add_findings(normalized_findings)
+                    return self._snapshot(existing)
+                if fresh is not None:
+                    if existing is None:
+                        self._jobs[job_id] = fresh
+                        canonical = fresh
+                    else:
+                        self._merge_persisted_into(existing, fresh)
+                        canonical = existing
+                else:
+                    canonical = existing
+                if canonical is None:
+                    return self._denial(
+                        'BLOCKED', 'JOBS_REGISTRY_UNAVAILABLE',
+                        plan_id=plan_id, run_id=frozen.run_id,
+                        project_id=frozen.project_id,
+                        recipe_id=frozen.recipe_id,
+                        finding_ids=normalized_findings,
+                        build_key=identity['build_key'],
+                        test_key=identity['test_key'])
+                added = [item for item in normalized_findings
+                         if item not in canonical.finding_ids]
+                canonical.add_findings(normalized_findings)
+                if canonical.terminal and added:
+                    try:
+                        self._persist_record(canonical)
+                    except JobsError as exc:
+                        canonical.finding_ids.difference_update(added)
+                        return self._denial(
+                            'BLOCKED',
+                            _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE'),
+                            plan_id=plan_id, run_id=frozen.run_id,
+                            project_id=frozen.project_id,
+                            recipe_id=frozen.recipe_id,
+                            finding_ids=normalized_findings,
+                            build_key=canonical.build_key,
+                            test_key=canonical.test_key)
+                return self._snapshot(canonical)
 
     def _no_test_available(self, code, message, *, plan_id, run_id,
                            project_id, recipe_id, finding_ids):
@@ -2022,6 +2202,163 @@ class ExecutionJobs:
         status, code = self._map_test_failure(phase)
         self._finalize_record(record, status, code, False, ledger)
         return self._snapshot(record)
+
+    def _apply_reconciled_phase(self, record, phase, raw):
+        existing = getattr(record, phase, None)
+        if not isinstance(existing, Mapping):
+            return
+        updated = copy.deepcopy(dict(existing))
+        status = _safe_code(raw.get('status'), 'EXECUTION_FAILED')
+        raw_code = raw.get('code')
+        code = None if raw_code is None else _safe_code(raw_code, 'EXECUTOR_ERROR')
+        outcome = _safe_code(raw.get('outcome'), status)
+        raw_outcome_code = raw.get('outcome_code')
+        outcome_code = (None if raw_outcome_code is None else
+                        _safe_code(raw_outcome_code, 'EXECUTOR_ERROR'))
+        exit_code = raw.get('exit_code')
+        if type(exit_code) is not int or exit_code < 0:
+            exit_code = None
+        cleanup = raw.get('cleanup')
+        if cleanup not in _CLEANUP_STATES:
+            cleanup = 'CLEANUP_PENDING'
+        updated.update({
+            'status': status, 'code': code, 'outcome': outcome,
+            'outcome_code': outcome_code, 'exit_code': exit_code,
+            'cleanup': cleanup, 'ok': raw.get('ok') is True,
+        })
+        if isinstance(raw.get('started'), bool):
+            updated['started'] = raw['started']
+
+        def ids(value):
+            if not isinstance(value, (list, tuple)):
+                return None
+            return [item for item in value
+                    if isinstance(item, str) and _RESOURCE_ID_RE.fullmatch(item)]
+
+        remaining = ids(raw.get('remaining_resource_ids'))
+        if remaining is not None:
+            updated['remaining_resource_ids'] = remaining
+        resource_ids = ids(raw.get('resource_ids'))
+        if resource_ids:
+            updated['resource_ids'] = resource_ids
+        raw_enforcement = raw.get('enforcement')
+        if raw_enforcement == _DOCKER_ENFORCEMENT:
+            updated['enforcement'] = _DOCKER_ENFORCEMENT
+        elif raw_enforcement is not None:
+            updated['enforcement'] = NOT_VERIFIED_ENFORCEMENT
+        if isinstance(raw.get('commands'), (list, tuple)):
+            updated['commands'] = self._sanitize_commands(raw.get('commands'))
+        with self._condition:
+            setattr(record, phase, updated)
+
+    def _resolve_terminal_after_reconcile(self, record):
+        if record.pending_terminal is not None:
+            return tuple(record.pending_terminal)
+        if record.status != 'CLEANUP_PENDING':
+            return record.status, record.code, bool(record.ok)
+
+        def phase_success(result):
+            return (isinstance(result, Mapping)
+                    and result.get('status') == 'COMPLETED'
+                    and result.get('ok') is True
+                    and result.get('cleanup') == 'CLEAN'
+                    and not result.get('remaining_resource_ids'))
+
+        test = record.test
+        build = record.build
+        if isinstance(test, Mapping):
+            if phase_success(test):
+                return 'COMPLETED', None, True
+            status, code = self._map_test_failure(
+                {'kind': 'terminal', 'result': test})
+            return status, code, False
+        if isinstance(build, Mapping):
+            if phase_success(build):
+                # The build itself succeeded, but its pending container
+                # cleanup made the job terminal before the test phase could
+                # start.  Do not claim the project test ran.
+                return 'EXECUTION_FAILED', 'TEST_NOT_EXECUTED', False
+            status, code = self._map_build_failure(
+                {'kind': 'terminal', 'result': build})
+            return status, code, False
+        return record.status, record.code, bool(record.ok)
+
+    def reconcile(self, job_id):
+        """Retry owned container cleanup, then safely clean its workspace.
+
+        Only container ids already recorded as owned are delegated to the
+        retained executor.  Workspace deletion is attempted only after every
+        owned container has been proven removed; otherwise the live workspace
+        handle is kept for another retry.
+        """
+        if not isinstance(job_id, str) or not job_id:
+            return self._denial('REJECTED', 'INVALID_REQUEST')
+        if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is not None:
+            with self._condition:
+                present = self._jobs.get(job_id)
+            if present is None:
+                try:
+                    self._load_job_from_disk(job_id)
+                except JobsError as exc:
+                    return self._denial('BLOCKED', exc.code)
+        with _job_registry_lock(job_id):
+            with self._condition:
+                record = self._jobs.get(job_id)
+                if record is None:
+                    return self._denial('NOT_FOUND', 'UNKNOWN_JOB')
+                if not record.terminal:
+                    return self._denial(
+                        'BLOCKED', 'JOB_STILL_ACTIVE', plan_id=record.plan_id,
+                        run_id=record.run_id, project_id=record.project_id,
+                        recipe_id=record.recipe_id,
+                        finding_ids=tuple(sorted(record.finding_ids)))
+                pending_items = list(
+                    getattr(record, 'pending_cleanups', {}).items())
+            unresolved = False
+            for phase, (executor, prepared_id) in pending_items:
+                try:
+                    raw = executor.reconcile(prepared_id)
+                except Exception:
+                    raw = None
+                if (isinstance(raw, Mapping)
+                        and raw.get('cleanup') == 'CLEAN'
+                        and not raw.get('remaining_resource_ids')):
+                    self._apply_reconciled_phase(record, phase, raw)
+                    with self._condition:
+                        record.pending_cleanups.pop(phase, None)
+                else:
+                    unresolved = True
+            with self._condition:
+                pending_left = bool(getattr(record, 'pending_cleanups', None))
+            if not unresolved and not pending_left:
+                self._cleanup_record_workspace(record)
+            with self._condition:
+                if (not getattr(record, 'pending_cleanups', None)
+                        and record.workspace_cleanup != 'CLEANUP_PENDING'):
+                    status, code, ok = self._resolve_terminal_after_reconcile(
+                        record)
+                    record.status = status
+                    record.code = code
+                    record.ok = bool(ok)
+                    record.pending_terminal = None
+                else:
+                    record.ok = False
+                    if record.workspace_cleanup not in (None, 'CLEAN'):
+                        record.workspace_cleanup = 'CLEANUP_PENDING'
+                try:
+                    self._persist_record(record)
+                except JobsError as exc:
+                    code_value = _safe_code(exc.code,
+                                            'JOBS_REGISTRY_UNAVAILABLE')
+                    record.status = 'BLOCKED'
+                    record.code = code_value
+                    record.ok = False
+                    record.gaps.append({
+                        'code': code_value,
+                        'message': 'reconciled job state could not be persisted',
+                    })
+                self._condition.notify_all()
+            return self._snapshot(record)
 
     # ------------------------------------------------------------------
     # Cancellation

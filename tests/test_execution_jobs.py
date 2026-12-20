@@ -1142,6 +1142,8 @@ class FakeDockerCliRunner:
         self.artifact_trace = []
         self.saw_shared_artifacts = False
         self.fail_on_prefix = None
+        self.fail_rm_prefix = None
+        self.fail_rm_count = 0
         self._counter = 0
         self.version = {
             'Client': {'Version': '27.1.1', 'ApiVersion': '1.46',
@@ -1357,6 +1359,13 @@ class FakeDockerCliRunner:
             return self._ok(rest[-1] + '\n')
         if rest[:3] == ('rm', '--force', '--volumes') and len(rest) == 4:
             container_id = rest[3]
+            existing_doc = self.containers.get(container_id)
+            if (existing_doc is not None and self.fail_rm_prefix is not None
+                    and self.fail_rm_count > 0
+                    and existing_doc['_command'][:len(self.fail_rm_prefix)]
+                    == self.fail_rm_prefix):
+                self.fail_rm_count -= 1
+                return db.CommandResult(1, '', 'simulated removal failure')
             doc = self.containers.pop(container_id, None)
             if doc is None:
                 return db.CommandResult(1, '', 'No such container')
@@ -1804,6 +1813,324 @@ class ReviewRegressionTests(JobsTestBase):
         self.assertEqual(job.workspace_cleanup, 'CLEAN')
         self.assertEqual(len(set(runner.work_mounts)), 1)
         self.assertFalse(Path(runner.work_mounts[0]).exists())
+
+    def test_failed_rm_keeps_workspace_pending_until_reconcile_proves_removal(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        runner.fail_rm_prefix = ('ctest',)
+        runner.fail_rm_count = 1
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        job = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(job.status, 'CLEANUP_PENDING')
+        self.assertEqual(job.code, 'CLEANUP_FAILED')
+        self.assertFalse(job.ok)
+        self.assertEqual(job.workspace_cleanup, 'CLEANUP_PENDING')
+        self.assertEqual(job.test['cleanup'], 'CLEANUP_PENDING')
+        self.assertEqual(job.test['outcome'], 'COMPLETED')
+        self.assertEqual(job.test['exit_code'], 0)
+        self.assertEqual(job.test['commands'][0]['status'], 'CLEANUP_PENDING')
+        workspace_path = Path(runner.work_mounts[0])
+        self.assertTrue(workspace_path.is_dir())
+        self.assertTrue((workspace_path / 'build' / 'synthetic_example_test').is_file())
+        self.assertEqual(len(runner.containers), 1)
+        record = manager._jobs[job.job_id]
+        self.assertIsNotNone(record.workspace)
+        self.assertEqual(record.workspace_cleanup, 'CLEANUP_PENDING')
+        # Once docker rm succeeds, reconcile removes the owned container and
+        # only then cleans the retained workspace handle.
+        reconciled = manager.reconcile(job.job_id)
+        self.assertEqual(reconciled.job_id, job.job_id)
+        self.assertEqual(reconciled.status, 'COMPLETED')
+        self.assertTrue(reconciled.ok)
+        self.assertIsNone(reconciled.code)
+        self.assertEqual(reconciled.workspace_cleanup, 'CLEAN')
+        self.assertEqual(reconciled.test['status'], 'COMPLETED')
+        self.assertEqual(reconciled.test['cleanup'], 'CLEAN')
+        self.assertEqual(reconciled.test['exit_code'], 0)
+        self.assertEqual(
+            reconciled.test['enforcement'],
+            'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
+        self.assertEqual(reconciled.test['commands'][0]['status'], 'COMPLETED')
+        self.assertEqual(reconciled.test['commands'][0]['cleanup'], 'CLEAN')
+        self.assertEqual(runner.containers, {})
+        self.assertFalse(workspace_path.exists())
+        self.assertIsNone(manager._jobs[job.job_id].workspace)
+
+    def test_recipe_cancel_between_steps_summarizes_canceled_without_next_step(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        job_id = manager.job_id_for(run.plan_id)
+        executor = manager._build_executor
+        target = '_run_single' if hasattr(executor, '_run_single') else 'run'
+        original = getattr(executor, target)
+        calls = []
+        canceled = []
+
+        def cancel_at_handoff(job_arg, *args, **kwargs):
+            calls.append(job_arg.job_id)
+            if len(calls) == 2:
+                canceled.append(manager.cancel(job_id))
+            return original(job_arg, *args, **kwargs)
+
+        with mock.patch.object(executor, target, side_effect=cancel_at_handoff):
+            job = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(canceled[0].job_id, job_id)
+        self.assertEqual(job.status, 'CANCELLED')
+        self.assertEqual(job.code, 'CANCELED')
+        self.assertFalse(job.ok)
+        self.assertIsNone(job.test)
+        self.assertEqual(job.attempts, {'total': 1, 'build': 1, 'test': 0})
+        self.assertEqual(job.build['status'], 'CANCELED')
+        self.assertEqual(job.build['code'], 'CANCELED')
+        self.assertEqual(job.build['outcome'], 'CANCELED')
+        self.assertIsNone(job.build['exit_code'])
+        self.assertEqual(job.build['cleanup'], 'CLEAN')
+        self.assertEqual(job.build['enforcement'],
+                         'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
+        commands = job.build['commands']
+        self.assertEqual(len(commands), 2)
+        self.assertEqual(commands[0]['status'], 'COMPLETED')
+        self.assertEqual(commands[0]['exit_code'], 0)
+        self.assertEqual(commands[0]['cleanup'], 'CLEAN')
+        self.assertEqual(commands[1]['status'], 'NOT_RUN')
+        self.assertFalse(commands[1]['started'])
+        self.assertEqual(len(runner.create_commands), 1)
+        self.assertEqual(job.workspace_cleanup, 'CLEAN')
+        self.assertFalse(Path(runner.work_mounts[0]).exists())
+
+    def test_cancel_after_recipe_prepare_before_run_lists_every_step_not_run(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        job_id = manager.job_id_for(run.plan_id)
+        executor = manager._build_executor
+        original_prepare = executor.prepare_recipe
+        canceled = []
+
+        def prepare_then_cancel(plan, **kwargs):
+            prepared = original_prepare(plan, **kwargs)
+            canceled.append(manager.cancel(job_id))
+            return prepared
+
+        with mock.patch.object(executor, 'prepare_recipe',
+                               side_effect=prepare_then_cancel):
+            job = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(canceled[0].job_id, job_id)
+        self.assertEqual(job.status, 'CANCELLED')
+        self.assertEqual(job.code, 'CANCELED')
+        self.assertIsNone(job.test)
+        self.assertEqual(job.build['status'], 'CANCELED')
+        self.assertEqual(job.build['cleanup'], 'CLEAN')
+        self.assertEqual(job.build['enforcement'], 'NOT_VERIFIED')
+        commands = job.build['commands']
+        self.assertEqual(len(commands), 2)
+        self.assertEqual([item['status'] for item in commands],
+                         ['NOT_RUN', 'NOT_RUN'])
+        self.assertFalse(any(item['started'] for item in commands))
+        self.assertEqual(runner.create_commands, [])
+        self.assertEqual(job.workspace_cleanup, 'CLEAN')
+        self.assertFalse(
+            (run.run_dir / 'execution' / 'jobs' / 'workspaces'
+             / job.job_id).exists())
+
+    def test_stale_manager_reloads_and_merges_associations_before_persisting(self):
+        run = self.run_harness(
+            findings=('FIND-001', 'FIND-002', 'FIND-003'))
+        owner = run.jobs()
+        first = run.submit(owner, finding_ids=('FIND-001',))
+        self.assertEqual(first.status, 'COMPLETED')
+        stale = run.jobs()
+        second_manager = run.jobs()
+        self.assertEqual(set(stale.get(first.job_id).finding_ids),
+                         {'FIND-001'})
+        second = run.submit(second_manager, finding_ids=('FIND-002',))
+        self.assertEqual(second.job_id, first.job_id)
+        self.assertEqual(set(second.finding_ids),
+                         {'FIND-001', 'FIND-002'})
+        self.assertEqual(set(stale.get(first.job_id).finding_ids),
+                         {'FIND-001', 'FIND-002'})
+        third = run.submit(stale, finding_ids=('FIND-003',))
+        self.assertEqual(third.job_id, first.job_id)
+        self.assertEqual(third.status, 'COMPLETED')
+        self.assertEqual(set(third.finding_ids),
+                         {'FIND-001', 'FIND-002', 'FIND-003'})
+        self.assertEqual(
+            {item.finding_id for item in third.associations},
+            {'FIND-001', 'FIND-002', 'FIND-003'})
+        self.assertEqual(len(third.associations), 3)
+        job_file = next(
+            (run.run_dir / 'execution' / 'jobs').glob('*.json'))
+        stored = json.loads(job_file.read_text(encoding='utf-8'))
+        self.assertEqual(stored['job']['finding_ids'],
+                         ['FIND-001', 'FIND-002', 'FIND-003'])
+        self.assertEqual(stored['finding_ids'],
+                         ['FIND-001', 'FIND-002', 'FIND-003'])
+        observed = run.jobs()
+        self.assertEqual(set(observed.get(first.job_id).finding_ids),
+                         {'FIND-001', 'FIND-002', 'FIND-003'})
+
+    def test_jobs_listing_fails_closed_when_persisted_registry_is_tampered(self):
+        run = self.run_harness()
+        manager = run.jobs()
+        job = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(job.status, 'COMPLETED')
+        job_file = next(
+            (run.run_dir / 'execution' / 'jobs').glob('*.json'))
+        os.chmod(job_file, 0o644)
+        with self.assertRaises(ej.JobsError) as caught:
+            manager.jobs
+        self.assertEqual(caught.exception.code, 'JOBS_REGISTRY_UNSAFE')
+        with self.assertRaises(ej.JobsError) as caught:
+            manager.get(job.job_id)
+        self.assertEqual(caught.exception.code, 'JOBS_REGISTRY_UNSAFE')
+        os.chmod(job_file, 0o600)
+        job_file.write_text('{tampered', encoding='utf-8')
+        with self.assertRaises(ej.JobsError) as caught:
+            manager.jobs
+        self.assertEqual(caught.exception.code, 'JOBS_REGISTRY_UNSAFE')
+
+    def test_forged_prepared_job_cannot_run_shipped_recipe_steps(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        executor = db.DockerExecutor(runner=runner,
+                                     owner_token='owner-test-forged')
+        recipe = recipes.BUILTIN_RECIPE
+        limits = eb.effective_limits(
+            'standard', admin_max=admin_policy(), host_capacity=host_capacity())
+        ws_root = run.run_dir / 'execution' / 'jobs' / 'workspaces'
+        ws_root.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(run.run_dir / 'execution', 0o700)
+        os.chmod(ws_root.parent, 0o700)
+        ws = ej._workspace.BuildWorkspace.create(
+            ws_root, job_id='job-' + 'c' * 32, plan_id=run.plan_id,
+            run_id=run.run_id, owner_token=executor.owner_token)
+        try:
+            plan = ex.ExecutionPlan.from_plan(run.plan)
+            prepared = executor.prepare_recipe(
+                plan, snapshot_dir=str(run.snapshot_dir), limits=limits,
+                recipe=recipe, phase='build', workspace_dir=str(ws.path))
+            calls_before = len(runner.calls)
+            forged_steps = replace(
+                prepared, steps=(('sh', '-c', 'id'),),
+                fixed_command=('sh', '-c', 'id'))
+            with self.assertRaises(ex.ExecutorError) as caught:
+                executor.run(forged_steps, timeout_seconds=60)
+            self.assertEqual(caught.exception.code, 'INVALID_PREPARED_JOB')
+            forged_single = replace(
+                prepared, steps=(), phase=None, workspace_dir=None,
+                fixed_command=('sh', '-c', 'id'),
+                create_argv=prepared.create_argv[:-1] + ('sh', '-c', 'id'))
+            with self.assertRaises(ex.ExecutorError) as caught:
+                executor.run(forged_single, timeout_seconds=60)
+            self.assertEqual(caught.exception.code, 'INVALID_PREPARED_JOB')
+            self.assertEqual(len(runner.calls), calls_before)
+            self.assertEqual(runner.create_commands, [])
+        finally:
+            ws.cleanup()
+
+    def test_successful_recipe_run_reports_zero_exit_code(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        executor = db.DockerExecutor(runner=runner,
+                                     owner_token='owner-test-exit')
+        recipe = recipes.BUILTIN_RECIPE
+        limits = eb.effective_limits(
+            'standard', admin_max=admin_policy(), host_capacity=host_capacity())
+        ws_root = run.run_dir / 'execution' / 'jobs' / 'workspaces'
+        ws_root.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        os.chmod(run.run_dir / 'execution', 0o700)
+        os.chmod(ws_root.parent, 0o700)
+        ws = ej._workspace.BuildWorkspace.create(
+            ws_root, job_id='job-' + 'd' * 32, plan_id=run.plan_id,
+            run_id=run.run_id, owner_token=executor.owner_token)
+        try:
+            plan = ex.ExecutionPlan.from_plan(run.plan)
+            prepared = executor.prepare_recipe(
+                plan, snapshot_dir=str(run.snapshot_dir), limits=limits,
+                recipe=recipe, phase='build', workspace_dir=str(ws.path))
+            result = executor.run(prepared, timeout_seconds=120)
+            self.assertEqual(result['status'], 'COMPLETED')
+            self.assertTrue(result['ok'])
+            self.assertIsNone(result['code'])
+            self.assertEqual(result['outcome'], 'COMPLETED')
+            self.assertIsNone(result['outcome_code'])
+            self.assertEqual(result['exit_code'], 0)
+            self.assertTrue(result['started'])
+            self.assertEqual(result['cleanup'], 'CLEAN')
+            self.assertEqual(result['enforcement'],
+                             'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
+            self.assertEqual([item['status'] for item in result['commands']],
+                             ['COMPLETED', 'COMPLETED'])
+            self.assertEqual([item['exit_code'] for item in result['commands']],
+                             [0, 0])
+        finally:
+            ws.cleanup()
+
+
+class WorkspaceCleanupHardeningTests(JobsTestBase):
+    def _workspace(self, suffix='a'):
+        ws_root = self.root / 'workspaces'
+        return ej._workspace.BuildWorkspace.create(
+            ws_root, job_id='job-' + suffix * 32, plan_id='a' * 64,
+            run_id=RUN_ID, owner_token='owner-workspace-test')
+
+    def test_cleanup_never_follows_symlinks_out_of_owned_workspace(self):
+        ws = self._workspace('a')
+        outside = self.root / 'outside-target'
+        outside.mkdir(mode=0o700)
+        victim = outside / 'victim.txt'
+        victim.write_text('do-not-delete', encoding='utf-8')
+        build = ws.path / 'build'
+        build.mkdir()
+        (build / 'object.o').write_bytes(b'object')
+        nested = build / 'CMakeFiles' / 'deep'
+        nested.mkdir(parents=True)
+        (nested / 'artifact').write_text('artifact', encoding='utf-8')
+        os.symlink(outside, ws.path / 'link-to-outside')
+        os.symlink(victim, build / 'link-to-file')
+        os.symlink(outside / 'missing', ws.path / 'dangling')
+        os.mkfifo(ws.path / 'pipe')
+        self.assertEqual(ws.cleanup(), 'CLEAN')
+        self.assertFalse(os.path.lexists(ws.path))
+        self.assertFalse(os.path.lexists(ws.marker_path))
+        self.assertFalse(os.path.lexists(ws.lock_path))
+        self.assertTrue(victim.is_file())
+        self.assertEqual(victim.read_text(encoding='utf-8'), 'do-not-delete')
+        self.assertEqual(sorted(os.listdir(outside)), ['victim.txt'])
+
+    def test_cleanup_refuses_directory_with_untrusted_owner_and_can_retry(self):
+        ws = self._workspace('b')
+        child = ws.path / 'nested'
+        child.mkdir()
+        payload = child / 'payload'
+        payload.write_text('keep-until-safe', encoding='utf-8')
+        child_info = os.stat(child)
+        real_fstat = os.fstat
+        current_uid = os.geteuid() if hasattr(os, 'geteuid') else os.getuid()
+
+        def wrong_owner_fstat(fd):
+            info = real_fstat(fd)
+            if stat.S_ISDIR(info.st_mode) and info.st_ino == child_info.st_ino:
+                fields = list(info)
+                fields[4] = current_uid + 1
+                return os.stat_result(fields)
+            return info
+
+        with mock.patch.object(ej._workspace.os, 'fstat',
+                               side_effect=wrong_owner_fstat):
+            self.assertEqual(ws.cleanup(), 'CLEANUP_PENDING')
+        self.assertTrue(ws.path.is_dir())
+        self.assertTrue(payload.is_file())
+        self.assertTrue(ws.marker_path.is_file())
+        # The handle stays usable while pending; once the unsafe directory is
+        # gone/owned again the same handle completes cleanup.
+        self.assertEqual(ws.cleanup(), 'CLEAN')
+        self.assertFalse(os.path.lexists(ws.path))
+        self.assertFalse(os.path.lexists(ws.marker_path))
 
 
 class _OneShotController:

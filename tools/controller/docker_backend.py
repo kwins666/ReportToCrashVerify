@@ -579,7 +579,7 @@ class DockerExecutor(Executor):
                  gid=CONTAINER_GID, owner_token=None,
                  min_server_version=MIN_SERVER_VERSION,
                  control_timeout=DEFAULT_CONTROL_TIMEOUT,
-                 probe_timeout=DEFAULT_PROBE_TIMEOUT):
+                 probe_timeout=DEFAULT_PROBE_TIMEOUT, clock=None):
         if (not isinstance(executable, str) or not executable
                 or '\x00' in executable or '\n' in executable
                 or not (executable == DOCKER_EXECUTABLE
@@ -630,6 +630,10 @@ class DockerExecutor(Executor):
         self._min_version = min_server_version
         self._control_timeout = control_timeout
         self._probe_timeout = probe_timeout
+        if clock is not None and not callable(clock):
+            raise ExecutorError('INVALID_BACKEND_CONFIGURATION',
+                                'trusted clock must be callable or omitted')
+        self._clock = clock
         self._jobs = {}
         self._lock = threading.RLock()
         self._attempt_callback = None
@@ -640,6 +644,76 @@ class DockerExecutor(Executor):
             raise ExecutorError('INVALID_BACKEND_CONFIGURATION',
                                 'attempt callback must be callable')
         self._attempt_callback = callback
+
+    def set_clock(self, clock):
+        """Install the controller's trusted clock for lifecycle boundary checks."""
+        if not callable(clock):
+            raise ExecutorError('INVALID_BACKEND_CONFIGURATION',
+                                'trusted clock must be callable')
+        self._clock = clock
+
+    def _read_trusted_time(self):
+        if not callable(self._clock):
+            return None
+        try:
+            reading = self._clock()
+        except Exception:
+            return None
+        if type(reading) is not int or reading < 0 or reading > 2 ** 63 - 1:
+            return None
+        return reading
+
+    def _new_clock_state(self, timeout, deadline=None, highwater=None):
+        if self._clock is None:
+            return None
+        if deadline is not None or highwater is not None:
+            if (type(deadline) is not int or deadline < 0
+                    or type(highwater) is not int or highwater < 0
+                    or deadline < highwater):
+                return {'unavailable': True, 'deadline': 0, 'highwater': 0}
+            return {'unavailable': False, 'deadline': deadline,
+                    'highwater': highwater}
+        initial = self._read_trusted_time()
+        if initial is None:
+            return {'unavailable': True, 'deadline': 0, 'highwater': 0}
+        return {'unavailable': False, 'deadline': initial + timeout,
+                'highwater': initial}
+
+    def _clock_boundary(self, state):
+        """Return (OK|EXPIRED|UNAVAILABLE|UNTRACKED, remaining seconds)."""
+        if state is None:
+            return 'UNTRACKED', None
+        if state.get('unavailable'):
+            return 'UNAVAILABLE', None
+        reading = self._read_trusted_time()
+        if reading is None:
+            return 'UNAVAILABLE', None
+        if reading < state['highwater']:
+            reading = state['highwater']
+        else:
+            state['highwater'] = reading
+        remaining = state['deadline'] - reading
+        if remaining < 1:
+            return 'EXPIRED', remaining
+        return 'OK', remaining
+
+    def _clock_no_container_locked(self, record, boundary):
+        status = 'TIMEOUT' if boundary == 'EXPIRED' else 'BLOCKED'
+        code = 'TIMEOUT' if boundary == 'EXPIRED' else 'CLOCK_UNAVAILABLE'
+        record['state'] = status
+        record['outcome'] = status
+        record['outcome_code'] = code
+        record['exit_code'] = None
+        record['cleanup'] = 'NOT_APPLICABLE'
+        record['cleanup_code'] = None
+        record['resource_id'] = None
+        record['owned_ids'] = []
+        record['remaining'] = []
+        record['started'] = False
+        return self._result(
+            status, code=code, ok=False, outcome=status, outcome_code=code,
+            exit_code=None, started=False, job_id=record['job_id'],
+            resource_ids=[], remaining=[], cleanup='NOT_APPLICABLE')
 
     @property
     def is_real_runner(self):
@@ -1098,7 +1172,7 @@ class DockerExecutor(Executor):
             }
         return prepared
 
-    def _run_recipe(self, job, timeout, record=None):
+    def _run_recipe(self, job, timeout, record=None, clock_state=None):
         """Execute every fixed step of one phase in its own isolated container.
 
         Each step reuses the existing single-container fail-closed lifecycle
@@ -1224,7 +1298,8 @@ class DockerExecutor(Executor):
                 owner_token=self.owner_token,
                 container_name=registered.container_name,
                 create_argv=step_argv, fixed_command=step)
-            raw = self._run_single(step_prepared, remaining_time, record)
+            raw = self._run_single(
+                step_prepared, remaining_time, record, clock_state)
             if not isinstance(raw, Mapping):
                 raw = {
                     'ok': False, 'status': 'EXECUTION_FAILED',
@@ -1553,7 +1628,8 @@ class DockerExecutor(Executor):
     # ------------------------------------------------------------------
     # run
     # ------------------------------------------------------------------
-    def run(self, prepared, *, timeout_seconds=None):
+    def run(self, prepared, *, timeout_seconds=None, clock_deadline=None,
+            clock_highwater=None):
         job = self.require_prepared(prepared)
         if timeout_seconds is None:
             timeout_seconds = min(job.limits.step_timeout_seconds,
@@ -1570,11 +1646,13 @@ class DockerExecutor(Executor):
         if record.get('prepared') is not job:
             raise ExecutorError('INVALID_PREPARED_JOB',
                                 'prepared job is not registered')
+        clock_state = self._new_clock_state(
+            timeout, deadline=clock_deadline, highwater=clock_highwater)
         if record.get('recipe'):
-            return self._run_recipe(job, timeout, record)
-        return self._run_single(job, timeout, record)
+            return self._run_recipe(job, timeout, record, clock_state)
+        return self._run_single(job, timeout, record, clock_state)
 
-    def _run_single(self, job, timeout, record):
+    def _run_single(self, job, timeout, record, clock_state=None):
         """Single-container lifecycle used by Task 5 jobs and recipe steps."""
         lock = record['lock']
         with lock:
@@ -1617,6 +1695,9 @@ class DockerExecutor(Executor):
                     step_skipped=True)
             record['state'] = 'CREATING'
             self._record_attempt_identity(record)
+            boundary, _clock_remaining = self._clock_boundary(clock_state)
+            if boundary in ('EXPIRED', 'UNAVAILABLE'):
+                return self._clock_no_container_locked(record, boundary)
 
         # docker create -------------------------------------------------
         kind, result = self._invoke(job.create_argv, self._control_timeout)
@@ -1698,6 +1779,13 @@ class DockerExecutor(Executor):
                 return self._finish_with_cleanup(
                     record, outcome='CANCELED', outcome_code='CANCELED',
                     exit_code=None, started=False, kill=False)
+            boundary, _clock_remaining = self._clock_boundary(clock_state)
+            if boundary in ('EXPIRED', 'UNAVAILABLE'):
+                status = 'TIMEOUT' if boundary == 'EXPIRED' else 'BLOCKED'
+                code = 'TIMEOUT' if boundary == 'EXPIRED' else 'CLOCK_UNAVAILABLE'
+                return self._finish_with_cleanup(
+                    record, outcome=status, outcome_code=code,
+                    exit_code=None, started=False, kill=False)
 
         # Verify ownership and effective isolation before start ---------
         kind, document = self._inspect_container(resource_id)
@@ -1745,6 +1833,13 @@ class DockerExecutor(Executor):
                     resource_ids=list(record['owned_ids']),
                     remaining=list(record['remaining']), cleanup=cleanup,
                     missing=list(missing))
+            boundary, _clock_remaining = self._clock_boundary(clock_state)
+            if boundary in ('EXPIRED', 'UNAVAILABLE'):
+                status = 'TIMEOUT' if boundary == 'EXPIRED' else 'BLOCKED'
+                code = 'TIMEOUT' if boundary == 'EXPIRED' else 'CLOCK_UNAVAILABLE'
+                return self._finish_with_cleanup(
+                    record, outcome=status, outcome_code=code,
+                    exit_code=None, started=False, kill=False)
             # Re-checked under the same lock that publishes STARTING: once
             # cancel() observes STARTING it defers cleanup until start returns.
             record['isolation_verified'] = True
@@ -1776,13 +1871,30 @@ class DockerExecutor(Executor):
                     exit_code=None, started=False, kill=False)
             record['started'] = True
             record['state'] = 'RUNNING'
+            boundary, _clock_remaining = self._clock_boundary(clock_state)
+            if boundary in ('EXPIRED', 'UNAVAILABLE'):
+                status = 'TIMEOUT' if boundary == 'EXPIRED' else 'BLOCKED'
+                code = 'TIMEOUT' if boundary == 'EXPIRED' else 'CLOCK_UNAVAILABLE'
+                return self._finish_with_cleanup(
+                    record, outcome=status, outcome_code=code,
+                    exit_code=None, started=True, kill=True)
+            wait_timeout = timeout
+            if boundary == 'OK' and _clock_remaining is not None:
+                wait_timeout = min(wait_timeout, _clock_remaining)
 
         # docker wait ---------------------------------------------------
         kind, result = self._invoke(
-            (self._docker, 'wait', resource_id), timeout)
+            (self._docker, 'wait', resource_id), wait_timeout)
         with lock:
             if record['cancel_requested']:
                 return self._cancellation_result_locked(record)
+            boundary, _clock_remaining = self._clock_boundary(clock_state)
+            if boundary in ('EXPIRED', 'UNAVAILABLE'):
+                status = 'TIMEOUT' if boundary == 'EXPIRED' else 'BLOCKED'
+                code = 'TIMEOUT' if boundary == 'EXPIRED' else 'CLOCK_UNAVAILABLE'
+                return self._finish_with_cleanup(
+                    record, outcome=status, outcome_code=code,
+                    exit_code=None, started=True, kill=True)
             if kind == 'timeout':
                 return self._finish_with_cleanup(
                     record, outcome='TIMEOUT', outcome_code='TIMEOUT',

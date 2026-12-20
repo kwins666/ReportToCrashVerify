@@ -1910,6 +1910,8 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
             approved_tests=self.approved, admin_max=admin_policy(),
             host_capacity=host_capacity())
         options.update(kwargs)
+        if 'clock' not in kwargs:
+            options['clock'] = lambda: NOW
         return ControllerService(**options)
 
     def run_service(self, service, *, intent='test', mode='auto', gate=None,
@@ -1946,6 +1948,7 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
             dict(approved_tests={'example-unit': ''}),
             dict(approved_tests=['example-unit']),
             dict(clock='not-callable'),
+            dict(clock=None),
         ]
         for overrides in cases:
             with self.subTest(overrides=overrides):
@@ -2590,8 +2593,10 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
             self.run_dir, workspace_root=self.workspace).snapshot()
         self.assertEqual(snapshot['status'], 'CANCELED')
         self.assertIsNone(snapshot['active_attempt'])
-        self.assertEqual(snapshot['attempts'], {'total': 1, 'build': 0, 'test': 1})
-        self.assertEqual(snapshot['last_outcomes']['test'], 'ABNORMAL')
+        # The refreshed pre-reservation deadline check now fails before an
+        # attempt is reserved, so no attempt is charged or recorded.
+        self.assertEqual(snapshot['attempts'], {'total': 0, 'build': 0, 'test': 0})
+        self.assertIsNone(snapshot['last_outcomes']['test'])
         retry = self.run_service(service, intent='test',
                                  lease_id=result['lease_id'])
         self.assertEqual(retry['status'], 'NEED_AUTHORIZATION')
@@ -2781,6 +2786,211 @@ class ControllerServiceTests(TempWorkspaceMixin, unittest.TestCase):
                             'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
         self.assertEqual(_sim.containers, {})
         self.assertNotIn('create', blocked_runner.subcommands())
+
+
+    def test_service_invalid_clock_grants_nothing(self):
+        self.issue()
+        executor = ex.SyntheticExecutor()
+        service = self.make_service(
+            executor=executor, clock=lambda: 'not-a-trusted-time')
+        result = self.run_service(service, intent='test', now=NOW)
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'CLOCK_UNAVAILABLE')
+        self.assertFalse(result['executed'])
+        self.assertEqual(executor._records, {})
+
+    def test_service_preparation_crossing_deadline_never_starts(self):
+        self.issue(expires_at=NOW + 100_000)
+        clock = [NOW]
+        executor = ex.SyntheticExecutor()
+        original_prepare = executor.prepare
+        run_calls = []
+
+        def prepare(*args, **kwargs):
+            prepared = original_prepare(*args, **kwargs)
+            clock[0] = NOW + 3600
+            return prepared
+
+        def run(*args, **kwargs):
+            run_calls.append((args, kwargs))
+            return original_run(*args, **kwargs)
+
+        original_run = executor.run
+        executor.prepare = prepare
+        executor.run = run
+        service = self.make_service(executor=executor, clock=lambda: clock[0])
+        result = self.run_service(service, intent='test', now=NOW)
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'BUDGET_EXHAUSTED')
+        self.assertEqual(run_calls, [])
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['attempts'],
+                         {'total': 0, 'build': 0, 'test': 0})
+        self.assertEqual(snapshot['status'], 'CANCELED')
+
+    def _clocked_docker_service(self, after_call):
+        clock = {'now': NOW}
+        sim = DockerSimulator()
+        base_handle = sim.handle
+
+        def handle(argv, timeout, runner):
+            result = base_handle(argv, timeout, runner)
+            after_call(argv, clock)
+            return result
+
+        runner = ScriptedRunner(handle)
+        executor = db.DockerExecutor(
+            runner=runner, command=('/bin/true',), owner_token=OWNER)
+        service = self.make_service(
+            executor=executor, clock=lambda: clock['now'])
+        return service, runner, sim, clock
+
+    def test_docker_clock_jump_after_create_prevents_start(self):
+        self.issue(expires_at=NOW + 600)
+
+        def after_call(argv, clock):
+            if argv[:2] == ('docker', 'create'):
+                clock['now'] = NOW + 601
+
+        service, runner, sim, _clock = self._clocked_docker_service(after_call)
+        result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'TIMEOUT')
+        self.assertEqual(result['code'], 'TIMEOUT')
+        self.assertFalse(result['started'])
+        self.assertFalse(result['executed'])
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertEqual(snapshot['attempts']['test'], 1)
+
+    def test_docker_clock_jump_after_inspect_prevents_start(self):
+        self.issue(expires_at=NOW + 600)
+        inspected = [False]
+
+        def after_call(argv, clock):
+            if (not inspected[0]
+                    and argv[:3] == ('docker', 'inspect', '--type')):
+                inspected[0] = True
+                clock['now'] = NOW + 601
+
+        service, runner, sim, _clock = self._clocked_docker_service(after_call)
+        result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'TIMEOUT')
+        self.assertEqual(result['code'], 'TIMEOUT')
+        self.assertFalse(result['started'])
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_docker_wait_receives_remaining_trusted_timeout(self):
+        self.issue(expires_at=NOW + 600)
+
+        def after_call(argv, clock):
+            if argv[:2] == ('docker', 'start'):
+                clock['now'] += 250
+            elif argv[:2] == ('docker', 'wait'):
+                clock['now'] = NOW + 601
+
+        service, runner, sim, _clock = self._clocked_docker_service(after_call)
+        result = self.run_service(service, intent='test')
+        self.assertEqual(sim.wait_timeout, 350)
+        self.assertEqual(result['status'], 'TIMEOUT')
+        self.assertEqual(result['code'], 'TIMEOUT')
+        self.assertTrue(result['started'])
+        self.assertEqual(sim.containers, {})
+        self.assertIn('wait', runner.subcommands())
+
+    def test_docker_deadline_is_not_restarted_at_executor_entry(self):
+        self.issue(expires_at=NOW + 600)
+        service, runner, sim, clock = self._clocked_docker_service(
+            lambda _argv, _clock: None)
+        original_run = service._executor.run
+
+        def run_entry(prepared, **kwargs):
+            clock['now'] = NOW + 601
+            return original_run(prepared, **kwargs)
+
+        service._executor.run = run_entry
+        result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'TIMEOUT')
+        self.assertEqual(result['code'], 'TIMEOUT')
+        self.assertNotIn('create', runner.subcommands())
+        self.assertNotIn('start', runner.subcommands())
+        self.assertNotIn('wait', runner.subcommands())
+        self.assertEqual(sim.containers, {})
+
+    def test_service_finish_clock_failure_blocks_success(self):
+        self.issue()
+
+        class FlippingClock:
+            def __init__(self):
+                self.fail_once = False
+
+            def __call__(self):
+                if self.fail_once:
+                    self.fail_once = False
+                    return None
+                return NOW
+
+        clock = FlippingClock()
+        executor = ex.SyntheticExecutor()
+        original_run = executor.run
+
+        def run(*args, **kwargs):
+            result = original_run(*args, **kwargs)
+            clock.fail_once = True
+            return result
+
+        executor.run = run
+        service = self.make_service(executor=executor, clock=clock)
+        result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'CLOCK_UNAVAILABLE')
+        self.assertFalse(result['ok'])
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertEqual(snapshot['attempts']['test'], 1)
+
+    def test_service_finish_clock_failure_suppresses_retry(self):
+        self.issue()
+
+        class FlippingClock:
+            def __init__(self):
+                self.fail_once = False
+
+            def __call__(self):
+                if self.fail_once:
+                    self.fail_once = False
+                    return None
+                return NOW
+
+        clock = FlippingClock()
+        executor = ex.SyntheticExecutor(outcome='CREATE_FAILED')
+        original_run = executor.run
+
+        def run(*args, **kwargs):
+            result = original_run(*args, **kwargs)
+            clock.fail_once = True
+            return result
+
+        executor.run = run
+        service = self.make_service(executor=executor, clock=clock)
+        result = self.run_service(service, intent='test')
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertEqual(result['code'], 'CLOCK_UNAVAILABLE')
+        self.assertFalse(result['retryable'])
+        self.assertTrue(result['lease_closed'])
+        snapshot = eb.BudgetLedger.load(
+            self.run_dir, workspace_root=self.workspace).snapshot()
+        self.assertEqual(snapshot['status'], 'CANCELED')
+        self.assertEqual(snapshot['attempts']['test'], 1)
 
 
 class LocalFakeControllerServer:

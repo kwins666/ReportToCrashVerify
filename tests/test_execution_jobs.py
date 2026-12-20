@@ -2326,5 +2326,234 @@ class CliExecuteCancelTests(unittest.TestCase):
         reply = json.loads(out.getvalue())
         self.assertEqual(reply['errors'][0]['code'], 'BAD_ARGUMENTS')
 
+class TrustedClockExecutionTests(JobsTestBase):
+    def test_missing_clock_is_rejected_at_configuration(self):
+        run = self.run_harness(issue=False)
+        with self.assertRaises(ej.JobsError) as caught:
+            run.jobs(clock=None)
+        self.assertEqual(caught.exception.code, 'INVALID_CONFIGURATION')
+
+    def test_invalid_or_failing_clock_grants_no_work(self):
+        bad_clocks = [
+            lambda: (_ for _ in ()).throw(RuntimeError('clock unavailable')),
+            lambda: True,
+            lambda: -1,
+            lambda: '1700000000',
+            lambda: 2 ** 63,
+        ]
+        for index, bad in enumerate(bad_clocks):
+            with self.subTest(index=index):
+                run = self.run_harness(run_id=f'20261220-1313{index:02d}')
+                manager = run.jobs(clock=bad)
+                job = run.submit(manager)
+                self.assertEqual(job.status, 'BLOCKED')
+                self.assertEqual(job.code, 'CLOCK_UNAVAILABLE')
+                self.assertFalse(job.ok)
+                self.assertIsNone(job.lease_id)
+                self.assertEqual(run.build_fake.prepare_count, 0)
+                self.assertEqual(run.build_fake.run_count, 0)
+                self.assertEqual(run.test_fake.prepare_count, 0)
+                self.assertEqual(run.test_fake.run_count, 0)
+                self.assertFalse(os.path.lexists(run.ledger_path))
+
+    def test_preparation_crossing_deadline_starts_nothing(self):
+        run = self.run_harness(issue=False)
+        run.issue(expires_at=NOW + 100_000)
+        manager = run.jobs()
+        original_prepare = run.build_fake.prepare
+
+        def prepare(*args, **kwargs):
+            prepared = original_prepare(*args, **kwargs)
+            run.clock.now = NOW + 3600
+            return prepared
+
+        run.build_fake.prepare = prepare
+        job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'BUDGET_EXHAUSTED')
+        self.assertEqual(run.build_fake.prepare_count, 1)
+        self.assertEqual(run.build_fake.run_count, 0)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(run.test_fake.run_count, 0)
+        self.assertEqual(job.attempts['total'], 0)
+        self.assertEqual(
+            run.authority.get_lease(job.lease_id)['status'], 'CANCELED')
+
+    def test_build_crossing_deadline_prevents_test_start(self):
+        run = self.run_harness(issue=False)
+        run.issue(expires_at=NOW + 100_000)
+        manager = run.jobs()
+        run.build_fake.on_run = lambda _executor, _prepared: setattr(
+            run.clock, 'now', NOW + 3600)
+        job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'BUDGET_EXHAUSTED')
+        self.assertEqual(run.build_fake.run_count, 1)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(run.test_fake.run_count, 0)
+        self.assertEqual(job.attempts, {'total': 1, 'build': 1, 'test': 0})
+        self.assertEqual(
+            run.authority.get_lease(job.lease_id)['status'], 'CANCELED')
+
+    def test_infrastructure_retry_does_not_start_after_deadline(self):
+        run = self.run_harness(issue=False)
+        run.issue(expires_at=NOW + 100_000)
+        manager = run.jobs()
+        run.build_fake.outcomes = ['CREATE_FAILED']
+        run.build_fake.on_run = lambda _executor, _prepared: setattr(
+            run.clock, 'now', NOW + 3600)
+        job = run.submit(manager)
+        self.assertEqual(run.build_fake.prepare_count, 1)
+        self.assertEqual(run.build_fake.run_count, 1)
+        self.assertEqual(job.attempts['build'], 1)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(run.test_fake.run_count, 0)
+        self.assertFalse(job.ok)
+
+    def test_clock_failure_after_prepare_finishes_no_new_work(self):
+        run = self.run_harness()
+        manager = run.jobs()
+        original_prepare = run.build_fake.prepare
+
+        def prepare(*args, **kwargs):
+            prepared = original_prepare(*args, **kwargs)
+            run.clock.now = 'invalid-after-prepare'
+            return prepared
+
+        run.build_fake.prepare = prepare
+        job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'CLOCK_UNAVAILABLE')
+        self.assertEqual(run.build_fake.prepare_count, 1)
+        self.assertEqual(run.build_fake.run_count, 0)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(job.attempts['total'], 0)
+        ledger = run.authority.get_lease(job.lease_id)
+        self.assertEqual(ledger['status'], 'CANCELED')
+
+    def test_clock_rollback_uses_ledger_high_water_not_extra_time(self):
+        run = self.run_harness(issue=False)
+        run.issue(expires_at=NOW + 100_000)
+        manager = run.jobs()
+        original_run_phase = manager._run_phase
+
+        def run_phase(record, phase, *args, **kwargs):
+            result = original_run_phase(record, phase, *args, **kwargs)
+            if phase == 'build':
+                run.clock.now = NOW + 100
+            return result
+
+        def finish_build_at_deadline(_executor, _prepared):
+            run.clock.now = NOW + 3600
+
+        manager._run_phase = run_phase
+        run.build_fake.on_run = finish_build_at_deadline
+        job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'BUDGET_EXHAUSTED')
+        self.assertEqual(run.build_fake.run_count, 1)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(run.test_fake.run_count, 0)
+        ledger = manager._jobs[job.job_id].ledger.snapshot()
+        self.assertTrue(ledger['clock_rollback_detected'])
+        self.assertGreaterEqual(ledger['clock_rollback_events'], 1)
+        self.assertEqual(ledger['last_trusted_at'], NOW + 3600)
+        self.assertEqual(job.attempts['total'], 1)
+
+    def test_submit_exception_removes_placeholder_and_returns_blocked(self):
+        run = self.run_harness()
+        manager = run.jobs()
+        seen = []
+
+        def crash(record, *args, **kwargs):
+            seen.append(record)
+            raise RuntimeError('injected internal execution failure')
+
+        with mock.patch.object(manager, '_execute_new_job', side_effect=crash):
+            reply = run.submit(manager)
+        self.assertEqual(reply['status'], 'BLOCKED')
+        self.assertEqual(reply['code'], 'INTERNAL_ERROR')
+        self.assertTrue(seen)
+        self.assertNotIn(seen[0].job_id, manager._jobs)
+        self.assertTrue(seen[0].terminal)
+        self.assertEqual(run.build_fake.run_count, 0)
+
+    def test_finish_clock_failure_blocks_completed_build_from_test_phase(self):
+        class FlippingClock:
+            def __init__(self):
+                self.fail_once = False
+
+            def __call__(self):
+                if self.fail_once:
+                    self.fail_once = False
+                    return None
+                return NOW
+
+        clock = FlippingClock()
+        run = self.run_harness()
+        manager = run.jobs(clock=clock)
+        run.build_fake.on_run = lambda _executor, _prepared: setattr(
+            clock, 'fail_once', True)
+        job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'CLOCK_UNAVAILABLE')
+        self.assertEqual(run.build_fake.run_count, 1)
+        self.assertEqual(run.test_fake.prepare_count, 0)
+        self.assertEqual(run.test_fake.run_count, 0)
+        self.assertEqual(job.attempts, {'total': 1, 'build': 1, 'test': 0})
+        self.assertEqual(
+            run.authority.get_lease(job.lease_id)['status'], 'CANCELED')
+
+    def test_finish_clock_failure_suppresses_recoverable_retry(self):
+        class FlippingClock:
+            def __init__(self):
+                self.fail_once = False
+
+            def __call__(self):
+                if self.fail_once:
+                    self.fail_once = False
+                    return None
+                return NOW
+
+        clock = FlippingClock()
+        run = self.run_harness()
+        manager = run.jobs(clock=clock)
+        run.build_fake.outcomes = ['CREATE_FAILED']
+        run.build_fake.on_run = lambda _executor, _prepared: setattr(
+            clock, 'fail_once', True)
+        job = run.submit(manager)
+        self.assertEqual(job.status, 'BLOCKED')
+        self.assertEqual(job.code, 'CLOCK_UNAVAILABLE')
+        self.assertEqual(run.build_fake.prepare_count, 1)
+        self.assertEqual(run.build_fake.run_count, 1)
+        self.assertEqual(job.attempts['build'], 1)
+        self.assertEqual(run.test_fake.run_count, 0)
+        self.assertEqual(
+            run.authority.get_lease(job.lease_id)['status'], 'CANCELED')
+
+    def test_docker_deadline_is_not_restarted_at_executor_entry(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        executor = manager._build_executor
+        original_run = executor.run
+        jumped = [False]
+
+        def run_entry(prepared, **kwargs):
+            if not jumped[0]:
+                jumped[0] = True
+                run.clock.now = NOW + 601
+            return original_run(prepared, **kwargs)
+
+        executor.run = run_entry
+        job = run.submit(manager)
+        self.assertTrue(jumped[0])
+        self.assertEqual(job.status, 'TIMEOUT')
+        self.assertEqual(job.code, 'TIMEOUT')
+        self.assertEqual(runner.create_argvs, [])
+        self.assertEqual(job.attempts['build'], 1)
+
+
 if __name__ == '__main__':
     unittest.main()

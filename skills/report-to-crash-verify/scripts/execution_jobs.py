@@ -422,10 +422,13 @@ class ExecutionJobs:
         except Exception:
             raise JobsError('INVALID_CONFIGURATION',
                             'trusted image catalog is unavailable') from None
-        if clock is not None and not callable(clock):
+        if not callable(clock):
             raise JobsError('INVALID_CONFIGURATION',
-                            'clock must be callable or omitted')
+                            'a trusted callable clock is required')
         self._clock = clock
+        for candidate in (self._build_executor, self._test_executor):
+            if isinstance(candidate, DockerExecutor):
+                candidate.set_clock(clock)
         try:
             self._admin_max = copy.deepcopy(admin_max)
             self._host_capacity = copy.deepcopy(host_capacity)
@@ -611,16 +614,46 @@ class ExecutionJobs:
             'recipe_commands_digest': recipe_commands_digest,
         }
 
-    def _read_clock(self, fallback):
-        if self._clock is None:
-            return fallback
+    def _read_clock(self):
+        if not callable(self._clock):
+            return None
         try:
             reading = self._clock()
         except Exception:
-            return fallback
-        if type(reading) is not int or reading < 0:
-            return fallback
+            return None
+        if type(reading) is not int or reading < 0 or reading > 2 ** 63 - 1:
+            return None
         return reading
+
+    def _finish_time(self, ledger):
+        return self._finish_reading(ledger)[0]
+
+    def _finish_reading(self, ledger):
+        """Return (time, sampled); unsampled high-water is cleanup-only."""
+        reading = self._read_clock()
+        if reading is not None:
+            return reading, True
+        if ledger is not None:
+            try:
+                snapshot = ledger.snapshot()
+                high_water = snapshot.get('last_trusted_at')
+                if type(high_water) is int and high_water >= 0:
+                    return high_water, False
+            except Exception:
+                pass
+        return None, False
+
+    def _effective_now(self, ledger, reading):
+        """Record this reading and return (high-water time, remaining seconds)."""
+        snapshot = ledger.snapshot()
+        remaining = 0
+        if snapshot.get('status') == _budget.LEDGER_ACTIVE:
+            remaining = ledger.remaining(reading)
+            snapshot = ledger.snapshot()
+        high_water = snapshot.get('last_trusted_at')
+        if type(high_water) is int and high_water >= 0:
+            return max(reading, high_water), remaining
+        return reading, remaining
 
     def _normalize_findings(self, finding_ids):
         if (isinstance(finding_ids, (str, bytes, bytearray))
@@ -1145,15 +1178,15 @@ class ExecutionJobs:
         except Exception:
             return False
 
-    def _abort_before_run(self, ledger, lease_id, now):
+    def _abort_before_run(self, ledger, lease_id, now=None):
         if self._ledger_has_active_attempt(ledger):
             return False
-        finish_now = self._read_clock(now)
+        finish_now = self._finish_time(ledger)
         self._cancel_idle_ledger(ledger, finish_now)
         return self._cancel_lease(lease_id)
 
-    def _abort_reserved_attempt(self, ledger, lease_id, kind, now):
-        finish_now = self._read_clock(now)
+    def _abort_reserved_attempt(self, ledger, lease_id, kind, now=None):
+        finish_now = self._finish_time(ledger)
         finalized = False
         try:
             ledger.finish_attempt(kind, finish_now,
@@ -1456,12 +1489,35 @@ class ExecutionJobs:
                    workspace=None):
         kind = 'build' if phase == 'build' else 'test'
         while True:
-            current_now = self._read_clock(now)
+            reading = self._read_clock()
+            if reading is None:
+                self._cancel_idle_ledger(ledger, self._finish_time(ledger))
+                self._cancel_lease(lease_id)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'CLOCK_UNAVAILABLE', 'result': None}
+            try:
+                current_now, remaining_now = self._effective_now(
+                    ledger, reading)
+            except Exception:
+                self._cancel_idle_ledger(ledger, self._finish_time(ledger))
+                self._cancel_lease(lease_id)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'BUDGET_UNAVAILABLE', 'result': None}
+            lease_expires = lease.get('expires_at')
+            if (remaining_now < 1
+                    or type(lease_expires) is not int
+                    or current_now >= lease_expires):
+                code = ('BUDGET_EXHAUSTED' if remaining_now < 1
+                        else 'LEASE_EXPIRED')
+                self._cancel_idle_ledger(ledger, current_now)
+                self._cancel_lease(lease_id)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': code, 'result': None}
             checked, status, code = self._authorize(
                 plan_dict, kind, principal, current_now, mode, gate_request,
                 lease_id=lease_id)
             if checked is None:
-                finish_now = self._read_clock(now)
+                finish_now = self._finish_time(ledger)
                 self._cancel_idle_ledger(ledger, finish_now)
                 self._cancel_lease(lease_id)
                 return {'kind': 'denied', 'status': status, 'code': code,
@@ -1469,7 +1525,7 @@ class ExecutionJobs:
             lease = checked
             probe, status, code = self._probe(executor, plan)
             if probe is None:
-                finish_now = self._read_clock(now)
+                finish_now = self._finish_time(ledger)
                 self._cancel_idle_ledger(ledger, finish_now)
                 self._cancel_lease(lease_id)
                 return {'kind': 'blocked', 'status': status, 'code': code,
@@ -1511,7 +1567,22 @@ class ExecutionJobs:
                 record.status = 'BUILDING'
             else:
                 record.status = 'TESTING'
-            current_now = self._read_clock(now)
+            reading = self._read_clock()
+            if reading is None:
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'CLOCK_UNAVAILABLE', 'result': None}
+            try:
+                current_now, remaining_now = self._effective_now(
+                    ledger, reading)
+            except Exception:
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'BUDGET_UNAVAILABLE', 'result': None}
+            if remaining_now < 1:
+                self._abort_before_run(ledger, lease_id, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'BUDGET_EXHAUSTED', 'result': None}
             try:
                 reservation = ledger.reserve_attempt(kind, current_now)
             except _budget.ExecutionBudgetError as exc:
@@ -1528,6 +1599,33 @@ class ExecutionJobs:
                 return {'kind': 'blocked', 'status': 'BLOCKED',
                         'code': 'BUDGET_UNAVAILABLE', 'result': None}
             lease_expires = lease.get('expires_at')
+            reading = self._read_clock()
+            if reading is None:
+                finalized, _closed = self._abort_reserved_attempt(
+                    ledger, lease_id, kind, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'CLOCK_UNAVAILABLE', 'result': None,
+                        'budget': {
+                            'attempt_number': reservation.get('number'),
+                            'retry': bool(reservation.get('retry')),
+                            'outcome': _budget.OUTCOME_ABNORMAL,
+                            'finalized': finalized,
+                            'limits': limits.as_dict()}}
+            try:
+                start_now, _placeholder_remaining = self._effective_now(
+                    ledger, reading)
+                current_now = start_now
+            except Exception:
+                finalized, _closed = self._abort_reserved_attempt(
+                    ledger, lease_id, kind, now)
+                return {'kind': 'blocked', 'status': 'BLOCKED',
+                        'code': 'BUDGET_UNAVAILABLE', 'result': None,
+                        'budget': {
+                            'attempt_number': reservation.get('number'),
+                            'retry': bool(reservation.get('retry')),
+                            'outcome': _budget.OUTCOME_ABNORMAL,
+                            'finalized': finalized,
+                            'limits': limits.as_dict()}}
             try:
                 remaining = ledger.remaining(current_now)
                 if type(remaining) is not int:
@@ -1584,7 +1682,9 @@ class ExecutionJobs:
                     # its full per-step NOT_RUN summary and verified state.
                     try:
                         raw_run = executor.run(
-                            prepared, timeout_seconds=timeout)
+                            prepared, timeout_seconds=timeout,
+                            clock_deadline=current_now + timeout,
+                            clock_highwater=current_now)
                     except Exception:
                         raw_run = None
                 if not isinstance(raw_run, Mapping):
@@ -1600,7 +1700,14 @@ class ExecutionJobs:
                     }
             else:
                 try:
-                    raw_run = executor.run(prepared, timeout_seconds=timeout)
+                    if isinstance(executor, DockerExecutor):
+                        raw_run = executor.run(
+                            prepared, timeout_seconds=timeout,
+                            clock_deadline=current_now + timeout,
+                            clock_highwater=current_now)
+                    else:
+                        raw_run = executor.run(
+                            prepared, timeout_seconds=timeout)
                 except Exception:
                     try:
                         reconciled = executor.reconcile(prepared.job_id)
@@ -1650,7 +1757,7 @@ class ExecutionJobs:
                 outcome = 'CANCELED'
                 primary_code = 'CANCELED'
             budget_outcome = self._budget_outcome(outcome, primary_code)
-            finish_now = self._read_clock(now)
+            finish_now, finish_sampled = self._finish_reading(ledger)
             finalized = False
             finish_code = None
             try:
@@ -1660,13 +1767,14 @@ class ExecutionJobs:
                 finish_code = _safe_code(exc.code, 'BUDGET_FINALIZATION_FAILED')
             except Exception:
                 finish_code = 'BUDGET_FINALIZATION_FAILED'
-            retryable = bool(
+            would_retry = bool(
                 budget_outcome == _budget.OUTCOME_INFRASTRUCTURE_ERROR
                 and primary_code in ('CREATE_FAILED', 'START_FAILED', 'WAIT_FAILED')
                 and cleanup in ('CLEAN', 'NOT_APPLICABLE')
                 and run_result['remaining_resource_ids'] == []
                 and finalized
                 and self._retry_available(ledger, kind, finish_now))
+            retryable = would_retry and finish_sampled
             budget_info = {
                 'attempt_number': reservation.get('number')
                 if type(reservation.get('number')) is int else None,
@@ -1679,6 +1787,15 @@ class ExecutionJobs:
                 budget_info['code'] = finish_code
             result = dict(run_result)
             result['budget'] = budget_info
+            success = (status_res == 'COMPLETED' and run_result['ok'] is True
+                       and cleanup == 'CLEAN'
+                       and budget_outcome == _budget.OUTCOME_COMPLETED)
+            clock_blocked = bool(
+                not finish_sampled and (success or would_retry))
+            if clock_blocked:
+                result['status'] = 'BLOCKED'
+                result['code'] = 'CLOCK_UNAVAILABLE'
+                result['ok'] = False
             with self._condition:
                 if phase == 'build':
                     record.build = result
@@ -1689,20 +1806,17 @@ class ExecutionJobs:
                         or result.get('remaining_resource_ids')):
                     record.pending_cleanups[phase] = (executor,
                                                       prepared.job_id)
-            success = (status_res == 'COMPLETED' and run_result['ok'] is True
-                       and cleanup == 'CLEAN'
-                       and budget_outcome == _budget.OUTCOME_COMPLETED)
             if retryable:
                 # Same active lease and ledger; the next loop iteration
                 # rechecks action authorization and consumes one retry.
                 continue
-            if success:
+            if success and finish_sampled:
                 # Keep ledger and lease ACTIVE for the next phase/final close.
                 return {'kind': 'success', 'result': result,
                         'budget_outcome': budget_outcome}
             closing_status = (
                 _budget.LEDGER_FINISHED
-                if (cleanup == 'CLEAN'
+                if (finish_sampled and cleanup == 'CLEAN'
                     and budget_outcome in (_budget.OUTCOME_COMPLETED, 'TEST_FAILED'))
                 else _budget.LEDGER_CANCELED)
             _lease_closed, ledger_code = self._close_final_ledger_and_lease(
@@ -1714,7 +1828,8 @@ class ExecutionJobs:
                 else:
                     record.test = result
             return {'kind': 'terminal', 'result': result,
-                    'status': status_res, 'code': primary_code,
+                    'status': 'BLOCKED' if clock_blocked else status_res,
+                    'code': 'CLOCK_UNAVAILABLE' if clock_blocked else primary_code,
                     'cleanup': cleanup, 'budget_outcome': budget_outcome}
 
     def _map_build_failure(self, outcome):
@@ -1995,7 +2110,7 @@ class ExecutionJobs:
                 if self._jobs.get(job_id) is record and not record.terminal:
                     # Unexpected internal failure: fail closed, never leave a
                     # placeholder that a later Finding could mistake as done.
-                    finish_now = self._read_clock(now)
+                    finish_now = self._finish_time(record.ledger)
                     if not self._ledger_has_active_attempt(record.ledger):
                         self._cancel_idle_ledger(record.ledger, finish_now)
                         if record.lease_id is not None:
@@ -2426,8 +2541,35 @@ class ExecutionJobs:
         project_id = frozen.project_id
         recipe_id = frozen.recipe_id
         # 1. Independent approval authority + legacy gate, single-use grant.
+        current_now = self._read_clock()
+        if current_now is None:
+            self._discard_placeholder(record)
+            return self._denial(
+                'BLOCKED', 'CLOCK_UNAVAILABLE', plan_id=plan_id,
+                run_id=run_id, project_id=project_id, recipe_id=recipe_id,
+                finding_ids=finding_ids, build_key=record.build_key,
+                test_key=record.test_key)
+        ledger_path = self._run_dir / 'execution' / 'ledger.json'
+        if os.path.lexists(ledger_path):
+            try:
+                tentative_ledger = _budget.BudgetLedger(
+                    self._run_dir, workspace_root=self._workspace_root)
+                prior = tentative_ledger.snapshot()
+                if prior.get('status') == _budget.LEDGER_ACTIVE:
+                    tentative_ledger.remaining(current_now)
+                    prior = tentative_ledger.snapshot()
+                high_water = prior.get('last_trusted_at')
+                if type(high_water) is int and high_water >= 0:
+                    current_now = max(current_now, high_water)
+            except Exception:
+                self._discard_placeholder(record)
+                return self._denial(
+                    'BLOCKED', 'BUDGET_UNAVAILABLE', plan_id=plan_id,
+                    run_id=run_id, project_id=project_id, recipe_id=recipe_id,
+                    finding_ids=finding_ids, build_key=record.build_key,
+                    test_key=record.test_key)
         lease, status, code = self._authorize(
-            plan_dict, _ACTION_BUILD, principal, now, mode, gate_request)
+            plan_dict, _ACTION_BUILD, principal, current_now, mode, gate_request)
         if lease is None:
             self._discard_placeholder(record)
             return self._denial(status, code, plan_id=plan_id, run_id=run_id,
@@ -2490,10 +2632,19 @@ class ExecutionJobs:
                                   build_key=record.build_key,
                                   test_key=record.test_key, gaps=gaps)
             return denied
+        current_now = self._read_clock()
+        if current_now is None:
+            self._cancel_lease(lease_id)
+            self._discard_placeholder(record)
+            return self._denial(
+                'BLOCKED', 'CLOCK_UNAVAILABLE', plan_id=plan_id,
+                run_id=run_id, project_id=project_id, recipe_id=recipe_id,
+                finding_ids=finding_ids, build_key=record.build_key,
+                test_key=record.test_key)
         try:
             ledger = _budget.BudgetLedger.open_lease(
                 self._run_dir, workspace_root=self._workspace_root,
-                plan=plan_dict, lease=lease, limits=limits, now=now)
+                plan=plan_dict, lease=lease, limits=limits, now=current_now)
         except _budget.ExecutionBudgetError as exc:
             self._cancel_lease(lease_id)
             self._discard_placeholder(record)
@@ -2539,7 +2690,7 @@ class ExecutionJobs:
                 record.workspace = workspace
             except _workspace.WorkspaceError as exc:
                 if not self._ledger_has_active_attempt(ledger):
-                    self._cancel_idle_ledger(ledger, self._read_clock(now))
+                    self._cancel_idle_ledger(ledger, self._finish_time(ledger))
                     self._cancel_lease(lease_id)
                 self._finalize_record(
                     record, 'BLOCKED',
@@ -2547,7 +2698,7 @@ class ExecutionJobs:
                 return self._snapshot(record)
             except Exception:
                 if not self._ledger_has_active_attempt(ledger):
-                    self._cancel_idle_ledger(ledger, self._read_clock(now))
+                    self._cancel_idle_ledger(ledger, self._finish_time(ledger))
                     self._cancel_lease(lease_id)
                 self._finalize_record(
                     record, 'BLOCKED', 'WORKSPACE_UNAVAILABLE', False, ledger)
@@ -2570,7 +2721,7 @@ class ExecutionJobs:
         with self._condition:
             canceled_between = record.cancel_requested
         if canceled_between:
-            finish_now = self._read_clock(now)
+            finish_now = self._finish_time(ledger)
             self._close_final_ledger_and_lease(
                 ledger, lease_id, finish_now, _budget.LEDGER_CANCELED)
             self._finalize_record(record, 'CANCELLED', 'CANCELED', False,
@@ -2588,7 +2739,7 @@ class ExecutionJobs:
             snapshot_path, limits, ledger, lease, lease_id, principal, now,
             mode, gate_request, recipe=recipe, workspace=record.workspace)
         if phase['kind'] == 'success':
-            finish_now = self._read_clock(now)
+            finish_now = self._finish_time(ledger)
             self._close_final_ledger_and_lease(
                 ledger, lease_id, finish_now, _budget.LEDGER_FINISHED)
             self._finalize_record(record, 'COMPLETED', None, True, ledger)

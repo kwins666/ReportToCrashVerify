@@ -153,10 +153,12 @@ class ControllerService:
         self._run_dir = _path_arg(run_dir)
         self._workspace_root = _path_arg(workspace_root)
         self._approved_tests = _validated_test_catalog(approved_tests)
-        if clock is not None and not callable(clock):
+        if not callable(clock):
             raise ControllerError('INVALID_SERVICE_CONFIGURATION',
-                                  'clock must be callable or omitted')
+                                  'a trusted callable clock is required')
         self._clock = clock
+        if isinstance(executor, DockerExecutor):
+            executor.set_clock(clock)
         try:
             self._admin_max = copy.deepcopy(admin_max)
             self._host_capacity = copy.deepcopy(host_capacity)
@@ -238,16 +240,63 @@ class ControllerService:
     def _deny(self, status, code, **extra):
         return self._base(status, code=_safe_code(code, 'CONTROLLER_ERROR'), **extra)
 
-    def _read_clock(self, fallback):
-        if self._clock is None:
-            return fallback
+    def _read_clock(self):
+        if not callable(self._clock):
+            return None
         try:
             reading = self._clock()
         except Exception:
-            return fallback
-        if type(reading) is not int or reading < 0:
-            return fallback
+            return None
+        if type(reading) is not int or reading < 0 or reading > 2 ** 63 - 1:
+            return None
         return reading
+
+    def _finish_time(self, ledger):
+        return self._finish_reading(ledger)[0]
+
+    def _finish_reading(self, ledger):
+        reading = self._read_clock()
+        if reading is not None:
+            return reading, True
+        if ledger is not None:
+            try:
+                high_water = ledger.snapshot().get('last_trusted_at')
+                if type(high_water) is int and high_water >= 0:
+                    return high_water, False
+            except Exception:
+                pass
+        return None, False
+
+    def _effective_now(self, ledger, reading):
+        snapshot = ledger.snapshot()
+        remaining = 0
+        if snapshot.get('status') == _budget.LEDGER_ACTIVE:
+            remaining = ledger.remaining(reading)
+            snapshot = ledger.snapshot()
+        high_water = snapshot.get('last_trusted_at')
+        if type(high_water) is int and high_water >= 0:
+            return max(reading, high_water), remaining
+        return reading, remaining
+
+    def _initial_clock(self):
+        reading = self._read_clock()
+        if reading is None:
+            return None, 'CLOCK_UNAVAILABLE'
+        ledger_path = self._run_dir / 'execution' / 'ledger.json'
+        if os.path.lexists(ledger_path):
+            try:
+                tentative = _budget.BudgetLedger(
+                    self._run_dir, workspace_root=self._workspace_root)
+                prior = tentative.snapshot()
+                if prior.get('status') == _budget.LEDGER_ACTIVE:
+                    tentative.remaining(reading)
+                    prior = tentative.snapshot()
+                high_water = prior.get('last_trusted_at')
+                if type(high_water) is int and high_water >= 0:
+                    reading = max(reading, high_water)
+            except Exception:
+                return None, 'BUDGET_UNAVAILABLE'
+        return reading, None
 
     def _cancel_lease(self, lease_id):
         if not isinstance(lease_id, str):
@@ -316,17 +365,17 @@ class ControllerService:
             reply['lease_id'] = lease_id if isinstance(lease_id, str) else None
             reply['lease_closed'] = False
             return reply
-        if ledger is not None and now is not None:
-            self._cancel_ledger_idle(ledger, now)
+        if ledger is not None:
+            self._cancel_ledger_idle(ledger, self._finish_time(ledger))
         closed = self._cancel_lease(lease_id)
         reply['lease_id'] = lease_id if isinstance(lease_id, str) else None
         reply['lease_closed'] = closed
         return reply
 
     def _abort_reserved_attempt(self, reply, lease_id, ledger, attempt_kind,
-                                reservation, limits, now):
+                                reservation, limits, now=None):
         """Finalize our reserved attempt when refusing to invoke the executor."""
-        finish_now = self._read_clock(now)
+        finish_now = self._finish_time(ledger)
         finalized = False
         try:
             ledger.finish_attempt(attempt_kind, finish_now,
@@ -439,10 +488,14 @@ class ControllerService:
         except Exception:
             return self._deny('BLOCKED', 'PLAN_INVALID', plan_id=plan_id, intent=intent)
 
+        current_now, clock_code = self._initial_clock()
+        if clock_code is not None:
+            return self._deny('BLOCKED', clock_code,
+                              plan_id=plan_id, intent=intent)
         # Independent approval authority + legacy execution gate.
         try:
             decision = self._authority.authorize(
-                plan.as_plan(), intent, principal, now, mode=mode,
+                plan.as_plan(), intent, principal, current_now, mode=mode,
                 gate_request=gate_request, lease_id=lease_id)
         except Exception:
             return self._deny('BLOCKED', 'APPROVAL_UNAVAILABLE',
@@ -568,11 +621,16 @@ class ControllerService:
                 self._deny('BLOCKED', 'LIMITS_INVALID',
                            plan_id=plan_id, intent=intent), lease_id, now=now)
 
+        current_now = self._read_clock()
+        if current_now is None:
+            return self._abort_before_run(
+                self._deny('BLOCKED', 'CLOCK_UNAVAILABLE',
+                           plan_id=plan_id, intent=intent), lease_id, now=now)
         # Cumulative ledger: open/rebind before any prepare or run side effect.
         try:
             ledger = _budget.BudgetLedger.open_lease(
                 self._run_dir, workspace_root=self._workspace_root,
-                plan=plan.as_plan(), lease=lease, limits=limits, now=now)
+                plan=plan.as_plan(), lease=lease, limits=limits, now=current_now)
         except _budget.ExecutionBudgetError as exc:
             return self._abort_before_run(
                 self._deny('BLOCKED', _safe_code(exc.code, 'BUDGET_BLOCKED'),
@@ -581,6 +639,19 @@ class ControllerService:
             return self._abort_before_run(
                 self._deny('BLOCKED', 'BUDGET_UNAVAILABLE',
                            plan_id=plan_id, intent=intent), lease_id, now=now)
+        try:
+            current_now, remaining_now = self._effective_now(
+                ledger, current_now)
+        except Exception:
+            return self._abort_before_run(
+                self._deny('BLOCKED', 'BUDGET_UNAVAILABLE',
+                           plan_id=plan_id, intent=intent), lease_id,
+                ledger=ledger, now=now)
+        if remaining_now < 1:
+            return self._abort_before_run(
+                self._deny('BLOCKED', 'BUDGET_EXHAUSTED',
+                           plan_id=plan_id, intent=intent), lease_id,
+                ledger=ledger, now=now)
 
         # Prepare only the verified frozen plan, snapshot, and resolved limits.
         try:
@@ -605,10 +676,29 @@ class ControllerService:
                            plan_id=plan_id, intent=intent), lease_id,
                 ledger=ledger, now=now)
 
+        current_now = self._read_clock()
+        if current_now is None:
+            return self._abort_before_run(
+                self._deny('BLOCKED', 'CLOCK_UNAVAILABLE',
+                           plan_id=plan_id, intent=intent), lease_id,
+                ledger=ledger, now=now)
+        try:
+            current_now, remaining_now = self._effective_now(
+                ledger, current_now)
+        except Exception:
+            return self._abort_before_run(
+                self._deny('BLOCKED', 'BUDGET_UNAVAILABLE',
+                           plan_id=plan_id, intent=intent), lease_id,
+                ledger=ledger, now=now)
+        if remaining_now < 1:
+            return self._abort_before_run(
+                self._deny('BLOCKED', 'BUDGET_EXHAUSTED',
+                           plan_id=plan_id, intent=intent), lease_id,
+                ledger=ledger, now=now)
         # Reserve the attempt in the cumulative ledger before starting it.
         attempt_kind = 'build' if intent == _policy.ACTION_BUILD else 'test'
         try:
-            reservation = ledger.reserve_attempt(attempt_kind, now)
+            reservation = ledger.reserve_attempt(attempt_kind, current_now)
         except _budget.ExecutionBudgetError as exc:
             code = _safe_code(exc.code, 'BUDGET_BLOCKED')
             reply = self._deny(
@@ -626,14 +716,31 @@ class ControllerService:
                            plan_id=plan_id, intent=intent, job_id=prepared.job_id,
                            lease_id=lease_id), lease_id, ledger=ledger, now=now)
 
+        current_now = self._read_clock()
+        if current_now is None:
+            reply = self._deny(
+                'BLOCKED', 'CLOCK_UNAVAILABLE', plan_id=plan_id,
+                intent=intent, job_id=prepared.job_id, lease_id=lease_id)
+            return self._abort_reserved_attempt(
+                reply, lease_id, ledger, attempt_kind, reservation, limits, now)
+        try:
+            current_now, _remaining_now = self._effective_now(
+                ledger, current_now)
+        except Exception:
+            reply = self._deny(
+                'BLOCKED', 'BUDGET_UNAVAILABLE', plan_id=plan_id,
+                intent=intent, job_id=prepared.job_id, lease_id=lease_id)
+            return self._abort_reserved_attempt(
+                reply, lease_id, ledger, attempt_kind, reservation, limits, now)
         # Finite timeout for this single execution step.
         lease_expires = lease.get('expires_at')
         try:
-            remaining = ledger.remaining(now)
+            remaining = ledger.remaining(current_now)
             if type(remaining) is not int:
                 raise TypeError('remaining budget must be an integer')
-            lease_remaining = (lease_expires - now
-                               if type(lease_expires) is int and type(now) is int else 0)
+            lease_remaining = (lease_expires - current_now
+                               if type(lease_expires) is int
+                               and type(current_now) is int else 0)
             timeout = min(remaining, limits.step_timeout_seconds, lease_remaining)
             if type(timeout) is not int:
                 raise TypeError('execution timeout must be an integer')
@@ -658,7 +765,14 @@ class ControllerService:
 
         # Run the immutable prepared job; never pass commands or shell strings.
         try:
-            raw_run = self._executor.run(prepared, timeout_seconds=timeout)
+            if isinstance(self._executor, DockerExecutor):
+                raw_run = self._executor.run(
+                    prepared, timeout_seconds=timeout,
+                    clock_deadline=current_now + timeout,
+                    clock_highwater=current_now)
+            else:
+                raw_run = self._executor.run(
+                    prepared, timeout_seconds=timeout)
         except Exception:
             try:
                 reconciled = self._executor.reconcile(prepared.job_id)
@@ -691,7 +805,7 @@ class ControllerService:
         cleanup = run_result['cleanup']
         budget_outcome = self._budget_outcome(outcome, primary_code)
 
-        finish_now = self._read_clock(now)
+        finish_now, finish_sampled = self._finish_reading(ledger)
         finalized = False
         finish_code = None
         try:
@@ -703,13 +817,20 @@ class ControllerService:
         except Exception:
             finish_code = 'BUDGET_FINALIZATION_FAILED'
 
-        retryable = bool(
+        would_retry = bool(
             budget_outcome == _budget.OUTCOME_INFRASTRUCTURE_ERROR
             and primary_code in ('CREATE_FAILED', 'START_FAILED', 'WAIT_FAILED')
             and cleanup in ('CLEAN', 'NOT_APPLICABLE')
             and run_result['remaining_resource_ids'] == []
             and finalized
             and self._retry_available(ledger, attempt_kind, finish_now))
+        retryable = would_retry and finish_sampled
+        would_success = (status == 'COMPLETED'
+                         and run_result['ok'] is True
+                         and cleanup == 'CLEAN'
+                         and budget_outcome == _budget.OUTCOME_COMPLETED)
+        clock_blocked = bool(
+            not finish_sampled and (would_success or would_retry))
 
         lease_closed = False
         terminal_ledger_code = None
@@ -720,7 +841,7 @@ class ControllerService:
         else:
             closing_status = (
                 _budget.LEDGER_FINISHED
-                if (cleanup == 'CLEAN'
+                if (finish_sampled and cleanup == 'CLEAN'
                     and budget_outcome in (_budget.OUTCOME_COMPLETED, 'TEST_FAILED'))
                 else _budget.LEDGER_CANCELED)
             if finalized:
@@ -745,8 +866,12 @@ class ControllerService:
         # ``ok`` describes the represented lifecycle outcome only.  Whether a
         # real container actually ran is reported separately by ``executed``
         # / ``executed_real`` / ``simulated`` / ``synthetic``.
-        ok = (status == 'COMPLETED' and run_result['ok'] is True
-              and cleanup == 'CLEAN')
+        if clock_blocked:
+            status = 'BLOCKED'
+            run_result['code'] = 'CLOCK_UNAVAILABLE'
+            run_result['ok'] = False
+        ok = (finish_sampled and status == 'COMPLETED'
+              and run_result['ok'] is True and cleanup == 'CLEAN')
         budget_info = {
             'attempt_number': reservation.get('number')
             if type(reservation.get('number')) is int else None,

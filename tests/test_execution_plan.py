@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -223,6 +224,282 @@ class PlanIdentityTests(PlanDataTestCase):
 
 
 class PlanValidationTests(PlanDataTestCase):
+    @staticmethod
+    def _schema_validator():
+        schema = ep.load_schema()
+        Draft202012Validator.check_schema(schema)
+        return Draft202012Validator(schema)
+
+    @staticmethod
+    def _plan_with_profile(profile, limits=None):
+        plan = sample_plan()
+        plan['profiles'] = [profile]
+        plan['limits'] = (profile_limits(profile) if limits is None
+                          else dict(limits))
+        return plan
+
+    def test_schema_accepts_runtime_valid_plans_at_tier_boundaries(self):
+        validator = self._schema_validator()
+        minimal = {
+            'cpu_count': 1, 'memory_bytes': 1, 'max_duration_seconds': 1,
+            'build_retries': 0, 'test_retries': 0,
+        }
+        variants = []
+        for profile in ep.PROFILE_NAMES:
+            variants.append((profile + '-tier-maximum',
+                             self._plan_with_profile(profile)))
+            variants.append((profile + '-minimum-limits',
+                             self._plan_with_profile(profile, minimal)))
+        variants.append(('standard-accepts-quick-maxima',
+                         self._plan_with_profile(
+                             'standard', profile_limits('quick'))))
+
+        widest = sample_plan()
+        widest.update({
+            'project_id': 'f' * 64,
+            'run_id': 'A' + 'a' * 127,
+            'source_sha256': 'sha256:' + '0' * 64,
+            'image_digest': 'sha256:' + 'f' * 64,
+            'platform': {'os': 'linux', 'architecture': 'arm64'},
+            'recipe_id': 'r' * 128,
+            'test_ids': ['z' * 128, 'example-unit'],
+            'policy_version': 'p' * 128,
+        })
+        variants.append(('maximum-length-identifiers', widest))
+
+        shortest = sample_plan()
+        shortest.update({
+            'run_id': 'A',
+            'recipe_id': 'r',
+            'test_ids': ['z'],
+            # A structurally valid plan may record a future policy identifier.
+            'policy_version': 'policy-v2',
+        })
+        variants.append(('minimum-length-identifiers', shortest))
+
+        for name, plan in variants:
+            with self.subTest(variant=name):
+                normalized = ep.validate_plan(plan)
+                self.assertEqual(list(validator.iter_errors(plan)), [],
+                                 msg=name + ' (raw)')
+                self.assertEqual(list(validator.iter_errors(normalized)), [],
+                                 msg=name + ' (normalized)')
+
+    def test_schema_enforces_per_profile_conditional_limit_maxima(self):
+        validator = self._schema_validator()
+        for profile in ep.PROFILE_NAMES:
+            maxima = profile_limits(profile)
+            for field, maximum in maxima.items():
+                with self.subTest(profile=profile, field=field):
+                    valid = self._plan_with_profile(profile)
+                    self.assertEqual(list(validator.iter_errors(valid)), [])
+                    self.assertEqual(
+                        ep.validate_plan(valid)['limits'][field], maximum)
+                    invalid = self._plan_with_profile(profile)
+                    invalid['limits'][field] = maximum + 1
+                    self.assertTrue(list(validator.iter_errors(invalid)),
+                                    msg='schema accepted ' + profile + ' '
+                                    + field + ' above its tier maximum')
+                    self.assertPlanError(ep.validate_plan, invalid)
+        # A higher tier's fixed maxima never fit a lower tier, even though
+        # every individual value is a valid non-negative integer.
+        for profile, borrowed in (('quick', 'standard'),
+                                  ('quick', 'deep'),
+                                  ('standard', 'deep')):
+            with self.subTest(profile=profile, borrowed=borrowed):
+                invalid = self._plan_with_profile(
+                    profile, profile_limits(borrowed))
+                self.assertTrue(list(validator.iter_errors(invalid)))
+                self.assertPlanError(ep.validate_plan, invalid)
+        # Unknown profiles cannot bypass the conditional maxima.
+        for profiles in (['turbo'], ['quick', 'deep'], []):
+            with self.subTest(unconditional=profiles):
+                invalid = self._plan_with_profile('deep')
+                invalid['profiles'] = profiles
+                self.assertTrue(list(validator.iter_errors(invalid)))
+                self.assertPlanError(ep.validate_plan, invalid)
+
+    def test_schema_patterns_reject_trailing_newlines_and_overlong_values(
+            self):
+        validator = self._schema_validator()
+        rows = (
+            ('project_id-newline', 'project_id', 'a' * 64 + '\n'),
+            ('project_id-overlong', 'project_id', 'a' * 65),
+            ('run_id-newline', 'run_id', RUN_ID + '\n'),
+            ('run_id-overlong', 'run_id', 'a' * 129),
+            ('source-newline', 'source_sha256', SOURCE_SHA256 + '\n'),
+            ('source-overlong', 'source_sha256', 'sha256:' + '1' * 65),
+            ('image-newline', 'image_digest', IMAGE_DIGEST + '\n'),
+            ('image-overlong', 'image_digest', 'sha256:' + '2' * 65),
+            ('recipe-newline', 'recipe_id', RECIPE_ID + '\n'),
+            ('recipe-overlong', 'recipe_id', 'r' * 129),
+            ('policy-newline', 'policy_version', POLICY_VERSION + '\n'),
+            ('policy-overlong', 'policy_version', 'p' * 129),
+            ('test-id-newline', 'test_ids', ['example-unit\n']),
+            ('test-id-overlong', 'test_ids', ['t' * 129]),
+        )
+        for name, field, value in rows:
+            with self.subTest(row=name):
+                invalid = sample_plan()
+                invalid[field] = value
+                self.assertTrue(list(validator.iter_errors(invalid)),
+                                msg='schema accepted runtime-invalid row '
+                                + name)
+                self.assertPlanError(ep.validate_plan, invalid)
+                self.assertPlanError(
+                    ep.parse_plan_json,
+                    json.dumps(invalid, ensure_ascii=False) + '\n')
+        schema = ep.load_schema()
+        bounds = {'projectId': 64, 'runId': 128, 'digest': 71,
+                  'identifier': 128}
+        for name, maximum_length in bounds.items():
+            definition = schema['$defs'][name]
+            self.assertEqual(definition['maxLength'], maximum_length)
+            pattern = definition['pattern']
+            self.assertTrue(pattern.endswith(r'\Z'), msg=pattern)
+            self.assertNotIn('$', pattern)
+        self.assertEqual(schema['properties']['recipe_id'],
+                         {'$ref': '#/$defs/identifier'})
+        self.assertEqual(schema['properties']['policy_version'],
+                         {'$ref': '#/$defs/identifier'})
+        self.assertEqual(schema['properties']['test_ids']['items'],
+                         {'$ref': '#/$defs/identifier'})
+
+    def test_schema_and_runtime_reject_the_same_structural_negative_rows(self):
+        validator = self._schema_validator()
+        rows = []
+
+        def add(name, mutate):
+            plan = sample_plan()
+            mutate(plan)
+            rows.append((name, plan))
+
+        for field in ('command', 'argv', 'script', 'path', 'plan_id'):
+            add('unknown-top-' + field,
+                lambda plan, field=field: plan.update({field: 'forbidden'}))
+        for field in tuple(sample_plan()):
+            add('missing-top-' + field, lambda plan, field=field: plan.pop(field))
+        for value in (0, 2, -1, True, False, '1', None, [], {}, 1.5):
+            add('schema_version-' + repr(value),
+                lambda plan, value=value: plan.update(schema_version=value))
+
+        bad_project_ids = (
+            'A' * 64, 'a' * 63, 'a' * 65, 'g' * 64, '', 7, None, [],
+        )
+        for value in bad_project_ids:
+            add('project_id-' + repr(value),
+                lambda plan, value=value: plan.update(project_id=value))
+        bad_run_ids = (
+            '', '../escape', 'a/b', 'a\\b', '-leading', '.leading',
+            '_leading', 'a b', 'a\tb', 7, None, [], {},
+        )
+        for value in bad_run_ids:
+            add('run_id-' + repr(value),
+                lambda plan, value=value: plan.update(run_id=value))
+        for field in ('source_sha256', 'image_digest'):
+            for value in ('1' * 64, 'sha256:' + 'A' * 64,
+                          'sha256:' + '1' * 63, 'sha256:' + '1' * 65,
+                          'sha256:'.upper() + '1' * 64, '', 7, None, []):
+                add(field + '-' + repr(value),
+                    lambda plan, field=field, value=value:
+                    plan.update({field: value}))
+
+        bad_platforms = (
+            {'os': 'darwin', 'architecture': 'amd64'},
+            {'os': 'linux', 'architecture': 'x86'},
+            {'os': 'linux', 'architecture': 'amd64', 'variant': 'v8'},
+            {'os': 'linux'}, {'architecture': 'amd64'},
+            {'os': 'linux', 'architecture': None},
+            {'os': 'linux', 'architecture': ['amd64']},
+            {'os': 'linux', 'architecture': True},
+            [], 'linux', None,
+        )
+        for value in bad_platforms:
+            add('platform-' + repr(value),
+                lambda plan, value=value: plan.update(platform=value))
+        for field in ('recipe_id', 'policy_version'):
+            for value in ('', 'Upper', '-leading', '.leading', 'has space',
+                          'has/slash', 'has\nnewline', 'a' * 129, 7, None, []):
+                add(field + '-' + repr(value),
+                    lambda plan, field=field, value=value:
+                    plan.update({field: value}))
+        bad_test_ids = (
+            [], ['example-unit', 'example-unit'], [7], [None], [{}],
+            [['example-unit']], 'example-unit', {'id': 'example-unit'},
+            None, ['../unit'], ['example unit'], ['Upper'],
+            ['-leading'], ['.leading'], ['_leading'], ['a/b'],
+        )
+        for value in bad_test_ids:
+            add('test_ids-' + repr(value),
+                lambda plan, value=value: plan.update(test_ids=value))
+        bad_profiles = (
+            [], ['turbo'], ['Standard'], ['quick', 'standard'],
+            ['quick', 'quick'], ['standard', 'standard'], ['quick', 'quick',
+                                                         'quick'],
+            'standard', {'profile': 'standard'}, None, [7], [None],
+        )
+        for value in bad_profiles:
+            add('profiles-' + repr(value),
+                lambda plan, value=value: plan.update(profiles=value))
+        for value in ([], None, 'limits', 4, True):
+            add('limits-' + repr(value),
+                lambda plan, value=value: plan.update(limits=value))
+        for field in tuple(sample_plan()['limits']):
+            add('missing-limit-' + field,
+                lambda plan, field=field: plan['limits'].pop(field))
+        add('unknown-limit-command',
+            lambda plan: plan['limits'].update(command='ctest'))
+        add('unknown-platform-command',
+            lambda plan: plan['platform'].update(command='uname'))
+        for field, minimum in (('cpu_count', 1),
+                               ('memory_bytes', 1),
+                               ('max_duration_seconds', 1),
+                               ('build_retries', 0), ('test_retries', 0)):
+            above_maximum = profile_limits('standard')[field] + 1
+            for value in (minimum - 1, above_maximum, -10 ** 30, True, False,
+                          None, '2', [], {}, 1.5):
+                def mutate(plan, field=field, value=value):
+                    plan['limits'][field] = value
+                add('limits-' + field + '-' + repr(value), mutate)
+
+        for name, plan in rows:
+            with self.subTest(row=name):
+                self.assertTrue(list(validator.iter_errors(plan)),
+                                msg='schema accepted runtime-invalid row '
+                                + name)
+                self.assertPlanError(ep.validate_plan, plan)
+
+    def test_integral_float_gap_is_documented_and_runtime_rejects_it(self):
+        validator = self._schema_validator()
+        schema = ep.load_schema()
+        # JSON Schema's integer type is numeric: 1.0 and 1e0 are integral.
+        # No draft 2020-12 keyword can observe Python's float-vs-int type, so
+        # the schema documents that validate_plan/parse_plan_json is the
+        # authoritative validator and rejects these rows.
+        self.assertIn('1.0', schema['description'])
+        self.assertIn('validate_plan', schema['description'])
+        float_rows = [('schema_version', 1.0)]
+        for field, value in profile_limits('standard').items():
+            float_rows.append(('limits.' + field, float(value)))
+        float_rows.append(('limits.build_retries', 0.0))
+        for field, value in float_rows:
+            with self.subTest(field=field, value=value):
+                plan = sample_plan()
+                if field.startswith('limits.'):
+                    plan['limits'][field.split('.', 1)[1]] = value
+                else:
+                    plan[field] = value
+                self.assertEqual(list(validator.iter_errors(plan)), [],
+                                 msg='documented schema gap changed')
+                self.assertPlanError(ep.validate_plan, plan)
+                self.assertPlanError(ep.parse_plan_json, json.dumps(plan))
+        # The JSON text spelling is equally rejected by the runtime parser.
+        raw = json.dumps(sample_plan()).replace('"cpu_count": 4',
+                                                '"cpu_count": 4.0', 1)
+        raw = raw.replace('"schema_version": 1', '"schema_version": 1e0', 1)
+        self.assertNotEqual(raw, json.dumps(sample_plan()))
+        self.assertPlanError(ep.parse_plan_json, raw)
+
     def test_unknown_fields_including_command_are_rejected_at_every_level(self):
         for field in ('command', 'argv', 'script', 'path', 'plan_id'):
             with self.subTest(location='top', field=field):
@@ -614,6 +891,98 @@ class PlanStorageTests(PlanDataTestCase):
         plans_dir = self.run_dir / 'execution/plans'
         self.assertTrue(plans_dir.is_dir())
         self.assertEqual(list(plans_dir.iterdir()), [])
+
+    def test_persist_plan_fsyncs_file_and_containing_directories(self):
+        real_fsync = os.fsync
+        synced_files = []
+        synced_directories = []
+
+        def record_fsync(descriptor):
+            info = os.fstat(descriptor)
+            if stat.S_ISDIR(info.st_mode):
+                synced_directories.append(info.st_ino)
+            elif stat.S_ISREG(info.st_mode):
+                synced_files.append(info.st_ino)
+            return real_fsync(descriptor)
+
+        with mock.patch.object(ep.os, 'fsync', side_effect=record_fsync):
+            stored = ep.persist_plan(self.run_dir, self.plan)
+        target = Path(stored['plan_path'])
+        plans_dir = target.parent
+        self.assertEqual(synced_files, [target.stat().st_ino])
+        self.assertIn(plans_dir.stat().st_ino, synced_directories)
+        self.assertIn(plans_dir.parent.stat().st_ino, synced_directories)
+        self.assertIn(self.run_dir.stat().st_ino, synced_directories)
+
+    def test_load_plan_rejects_canonical_plan_under_wrong_filename(self):
+        stored = ep.persist_plan(self.run_dir, self.plan)
+        canonical = Path(stored['plan_path']).read_bytes()
+        identifier = stored['plan_id']
+        copies = self.root / 'copies'
+        copies.mkdir()
+        wrong_names = (
+            '0' * 64 + '.json',
+            'a' * 64 + '.json',
+            identifier.upper() + '.json',
+            identifier + '.txt',
+            identifier + '.json.tmp',
+            'plan.json',
+        )
+        for name in wrong_names:
+            with self.subTest(name=name):
+                candidate = copies / name
+                candidate.write_bytes(canonical)
+                with self.assertRaises(rtc.CommandError) as caught:
+                    ep.load_plan(candidate)
+                self.assertEqual(caught.exception.code, 'STATE_CONFLICT')
+                self.assertEqual(candidate.read_bytes(), canonical)
+        extensionless = copies / identifier
+        extensionless.write_bytes(canonical)
+        with self.assertRaises(rtc.CommandError) as caught:
+            ep.load_plan(extensionless)
+        self.assertEqual(caught.exception.code, 'STATE_CONFLICT')
+        self.assertEqual(extensionless.read_bytes(), canonical)
+        self.assertEqual(ep.load_plan(stored['plan_path']),
+                         ep.validate_plan(self.plan))
+
+    def test_load_plan_rejects_noncanonical_or_modified_plan_bytes(self):
+        stored = ep.persist_plan(self.run_dir, self.plan)
+        target = Path(stored['plan_path'])
+        canonical = target.read_bytes()
+        normalized = ep.validate_plan(self.plan)
+        compact = json.dumps(normalized, ensure_ascii=False, allow_nan=False,
+                             sort_keys=True, separators=(',', ':')).encode()
+        reordered = json.dumps(dict(reversed(list(normalized.items()))),
+                               ensure_ascii=False, allow_nan=False,
+                               indent=2).encode('utf-8') + b'\n'
+        tampered = ep.validate_plan(self.plan)
+        tampered['limits']['cpu_count'] -= 1
+        tampered_bytes = canonical_plan_bytes(tampered)
+        variants = {
+            'compact-single-line': compact,
+            'missing-final-newline': canonical[:-1],
+            'extra-final-newline': canonical + b'\n',
+            'leading-whitespace': b'\n' + canonical,
+            'reordered-keys': reordered,
+            'modified-plan-retains-old-name': tampered_bytes,
+        }
+        self.assertNotEqual(compact, canonical)
+        self.assertNotEqual(reordered, canonical)
+        self.assertNotEqual(tampered_bytes, canonical)
+        for name, payload in variants.items():
+            with self.subTest(tamper=name):
+                target.write_bytes(payload)
+                self.assertEqual(target.name, stored['plan_id'] + '.json')
+                with self.assertRaises(rtc.CommandError) as caught:
+                    ep.load_plan(target)
+                self.assertEqual(caught.exception.code, 'STATE_CONFLICT')
+                self.assertEqual(target.read_bytes(), payload)
+                with self.assertRaises(rtc.CommandError) as caught:
+                    ep.persist_plan(self.run_dir, self.plan)
+                self.assertEqual(caught.exception.code, 'STATE_CONFLICT')
+                self.assertEqual(target.read_bytes(), payload)
+        target.write_bytes(canonical)
+        self.assertEqual(ep.load_plan(target), normalized)
 
     def test_symlinked_plan_directory_or_target_is_rejected(self):
         outside = self.root / 'outside'

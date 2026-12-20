@@ -85,9 +85,19 @@ Public API
     order: unique test IDs sorted lexically; ``profiles`` is exactly one
     canonical name.  Duplicate test/profile items are rejected, not silently
     collapsed.  Limits are bounded integers no greater than the selected
-    profile's tier maxima.  A closed schema is shipped at
+    profile's tier maxima.  A closed Draft 2020-12 schema is shipped at
     ``schemas/execution-plan.schema.json``; call :func:`load_schema` to
-    obtain it for generic JSON Schema consumers such as Task 4-6.
+    obtain it for generic JSON Schema consumers such as Task 4-6.  The
+    schema mirrors the structural rules (closed objects at every level,
+    per-profile conditional limits maxima, and newline-proof patterns
+    bounded by ``maxLength``) but it is not authoritative for numeric
+    lexical form: JSON Schema's ``integer`` type is mathematical, so
+    integral floats such as ``1.0`` or ``1e0`` pass the schema while this
+    module accepts only instances of Python ``int``.  Duplicate JSON keys,
+    non-finite constants and malformed UTF-8 are likewise observable only
+    to the strict parser.  Consumers must call :func:`parse_plan_json` or
+    :func:`validate_plan` for authoritative validation; a generic schema
+    result alone does not establish strict integer parity.
 ``plan_id(validated) -> str``
     Validated, canonical integer ID: 64 lowercase hex characters of SHA-256
     over compact UTF-8 canonical JSON (sorted keys, no whitespace,
@@ -602,7 +612,13 @@ def _load_schema():
 
 
 def load_schema():
-    """Return a copy of the closed Draft 2020-12 plan schema."""
+    """Return a copy of the closed Draft 2020-12 plan schema.
+
+    The schema enforces the structural plan rules, including each
+    profile's conditional limits maxima.  :func:`validate_plan` remains the
+    authoritative validator: the schema cannot reject integral float
+    instances (for example ``1.0``) that this module rejects.
+    """
     return copy.deepcopy(_load_schema())
 
 
@@ -731,11 +747,14 @@ def _ensure_plans_dir(run_dir):
         except FileNotFoundError:
             try:
                 directory.mkdir(mode=0o700)
-                info = os.lstat(directory)
+                created = True
             except FileExistsError:
-                info = os.lstat(directory)
-            except OSError:
-                raise
+                created = False
+            info = os.lstat(directory)
+            if created:
+                # Make the new directory entry durable in its parent before
+                # it can hold a plan.
+                _fsync_directory(directory.parent)
         except (OSError, ValueError):
             raise _conflict(label + ' is unsafe') from None
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
@@ -749,34 +768,49 @@ def _ensure_plans_dir(run_dir):
     return plans
 
 
+def _fsync_directory(directory):
+    """Flush a directory entry's metadata so a linked plan survives crash."""
+    flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0)
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def _install_new_file(target, payload):
-    """Write a unique same-directory temp file, fsync, then link it in place.
+    """Write a unique same-directory temp file, fsync, link it, fsync the dir.
 
     ``os.link`` fails if the target already exists, so there is no window in
     which an existing plan can be replaced.  A concurrent writer of the same
     canonical plan is handled by :func:`persist_plan` after re-reading.  Any
-    failure removes only our own temp file and leaves no plan behind.
+    failure removes only our own temp file and leaves no plan behind.  The
+    linked name and removal of the temp name are made durable by syncing the
+    containing directory before returning.
     """
     descriptor, temp_name = tempfile.mkstemp(
         prefix='.' + target.name + '.', suffix='.tmp', dir=str(target.parent))
     temp_path = Path(temp_name)
+    installed = False
     try:
         with os.fdopen(descriptor, 'wb') as handle:
             handle.write(payload)
             handle.flush()
-            os.fsync(handle.fileno())
             os.fchmod(handle.fileno(), 0o600)
+            os.fsync(handle.fileno())
         try:
             os.link(temp_path, target)
             installed = True
         except FileExistsError:
             installed = False
-        return installed
     finally:
         try:
             temp_path.unlink(missing_ok=True)
         except OSError:
             pass
+    if installed:
+        _fsync_directory(target.parent)
+    return installed
 
 
 def persist_plan(run_dir, plan):
@@ -786,6 +820,8 @@ def persist_plan(run_dir, plan):
     may exist.  Even without it, an existing plan is never replaced: the
     no-clobber install and re-read below either observe identical canonical
     content or raise ``STATE_CONFLICT``.  No execution is started or recorded.
+    A newly created plan file and the directories that contain it are fsynced
+    before a successful reply reports the plan as persisted.
     """
     normalized = validate_plan(plan)
     identifier = hashlib.sha256(_canonical_bytes(normalized)).hexdigest()

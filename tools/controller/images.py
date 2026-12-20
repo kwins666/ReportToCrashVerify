@@ -405,7 +405,7 @@ def derive_keys(*, base_digest=None, platform=None, toolchain=None,
                 dependencies=None,
                 project_id=None, source_sha256=None, build_config=None,
                 test_ids=None, profiles=None, detectors=None, environment=None,
-                collectors=None):
+                collectors=None, project_recipe_identity=None):
     """Derive domain-separated image/build/test cache keys (never fake)."""
     reasons = []
     base_ok = _is_digest(base_digest)
@@ -462,6 +462,26 @@ def derive_keys(*, base_digest=None, platform=None, toolchain=None,
                 config_ok, normalized_config = True, copied_config
     if not config_ok:
         reasons.append('BUILD_CONFIG_UNKNOWN')
+    normalized_project_recipe = None
+    if project_recipe_identity is not None:
+        copied_ok, copied_identity = _safe_copy(project_recipe_identity)
+        if (copied_ok and isinstance(copied_identity, dict)
+                and set(copied_identity) == {
+                    'recipe_id', 'version', 'commands_digest'}
+                and isinstance(copied_identity.get('recipe_id'), str)
+                and _IDENTIFIER_RE.fullmatch(copied_identity['recipe_id']) is not None
+                and type(copied_identity.get('version')) is int
+                and copied_identity['version'] >= 1
+                and isinstance(copied_identity.get('commands_digest'), str)
+                and _HEX64_RE.fullmatch(copied_identity['commands_digest']) is not None):
+            try:
+                _execution_plan._canonical_bytes(copied_identity)
+            except Exception:
+                pass
+            else:
+                normalized_project_recipe = copied_identity
+        if normalized_project_recipe is None:
+            reasons.append('PROJECT_RECIPE_UNKNOWN')
     if reasons:
         return CacheKeys(image_key, None, None, tuple(reasons))
     build_body = {
@@ -472,6 +492,12 @@ def derive_keys(*, base_digest=None, platform=None, toolchain=None,
         'source_sha256': source_sha256,
         'build_config': normalized_config,
     }
+    if normalized_project_recipe is not None:
+        # Project recipe identity is deliberately optional for Task-4 callers
+        # that key only image/source/build inputs, but always supplied by the
+        # Task-6 job path; changing recipe version or fixed commands then
+        # invalidates both build and (transitively) test cache keys.
+        build_body['project_recipe'] = normalized_project_recipe
     build_key = _canonical_digest(build_body)
 
     normalized_test_ids = _normalize_test_ids(test_ids)

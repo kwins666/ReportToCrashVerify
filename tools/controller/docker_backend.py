@@ -46,12 +46,15 @@ import re
 import secrets
 import subprocess
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import execution_plan
 import source_snapshot
+from tools.controller import recipes as _recipes
+from tools.controller import workspace as _workspace
 from tools.controller.executor import (
     Executor, ExecutorError, ExecutionPlan, NOT_VERIFIED_ENFORCEMENT,
     PreparedJob, new_job_id, result_template,
@@ -308,7 +311,8 @@ def _parse_tmpfs_options(spec):
 
 
 def verify_container_isolation(document, *, plan, limits, snapshot_dir,
-                               uid=CONTAINER_UID, gid=CONTAINER_GID):
+                               uid=CONTAINER_UID, gid=CONTAINER_GID,
+                               workspace_dir=None):
     """Return sorted names of every required effective property not proven.
 
     Missing fields are treated exactly like wrong values: an unverifiable
@@ -380,6 +384,12 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
         expected_snapshot = str(Path(snapshot_dir).resolve(strict=True))
     except (OSError, RuntimeError, TypeError, ValueError):
         expected_snapshot = None
+    expected_workspace = None
+    if workspace_dir is not None:
+        try:
+            expected_workspace = str(Path(workspace_dir).resolve(strict=True))
+        except (OSError, RuntimeError, TypeError, ValueError):
+            expected_workspace = None
     mounts = document.get('Mounts')
     bind_mounts = []
     extra_mounts = False
@@ -407,7 +417,8 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
         if mount_type == 'bind':
             bind_mounts.append(entry)
         elif (mount_type == 'tmpfs'
-              and destination in ('/tmp', '/work')):
+              and destination in (('/tmp',) if workspace_dir is not None
+                                  else ('/tmp', '/work'))):
             continue
         else:
             extra_mounts = True
@@ -421,8 +432,23 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
                 or entry.get('RW') is not False
                 or entry.get('Type') != 'bind'):
             missing.add('readonly_snapshot_mount')
-    if len(bind_mounts) != len(expected_bind):
-        extra_mounts = True
+    if workspace_dir is None:
+        if len(bind_mounts) != len(expected_bind):
+            extra_mounts = True
+    else:
+        expected_work = [entry for entry in bind_mounts
+                         if entry.get('Destination') == '/work']
+        if len(expected_work) != 1:
+            missing.add('writable_workspace_mount')
+        else:
+            entry = expected_work[0]
+            if (expected_workspace is None
+                    or entry.get('Source') != expected_workspace
+                    or entry.get('RW') is not True
+                    or entry.get('Type') != 'bind'):
+                missing.add('writable_workspace_mount')
+        if len(bind_mounts) != len(expected_bind) + len(expected_work):
+            extra_mounts = True
 
     binds = host.get('Binds')
     if 'Binds' not in host or not (binds is None or (
@@ -443,7 +469,9 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
 
     tmpfs = host.get('Tmpfs')
     if not isinstance(tmpfs, Mapping):
-        missing.update(('tmpfs_tmp_bounded', 'tmpfs_work_bounded'))
+        missing.add('tmpfs_tmp_bounded')
+        if workspace_dir is None:
+            missing.add('tmpfs_work_bounded')
     else:
         try:
             tmp_bytes, work_bytes = _tmpfs_allocations(limits)
@@ -451,6 +479,13 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
             missing.add('tmpfs_total_bounded')
             tmp_bytes = work_bytes = None
         extra_keys = set(tmpfs) - {'/tmp', '/work'}
+        if workspace_dir is not None:
+            # A recipe phase binds one controller-owned writable /work
+            # workspace; a per-container tmpfs there would be a fresh,
+            # non-shared build directory and is rejected.
+            if '/work' in tmpfs:
+                missing.add('workspace_not_tmpfs')
+                extra_keys.discard('/work')
         if extra_keys:
             missing.add('tmpfs_extra_mounts')
         tmp_spec = _parse_tmpfs_options(tmpfs.get('/tmp'))
@@ -475,27 +510,30 @@ def verify_container_isolation(document, *, plan, limits, snapshot_dir,
                     missing.add('tmpfs_tmp_bounded')
             if 'noexec' not in tmp_spec:
                 missing.add('tmpfs_noexec_tmp')
-        work_spec = _parse_tmpfs_options(tmpfs.get('/work'))
-        if work_spec is None:
-            missing.add('tmpfs_work_bounded')
-        else:
-            size = work_spec.get('size')
-            if (work_bytes is None or not isinstance(size, str)
-                    or _SIZE_RE.fullmatch(size) is None
-                    or int(size) != work_bytes):
+        if workspace_dir is None:
+            work_spec = _parse_tmpfs_options(tmpfs.get('/work'))
+            if work_spec is None:
                 missing.add('tmpfs_work_bounded')
-            for flag in ('rw', 'nosuid', 'nodev'):
-                if flag not in work_spec:
+            else:
+                size = work_spec.get('size')
+                if (work_bytes is None or not isinstance(size, str)
+                        or _SIZE_RE.fullmatch(size) is None
+                        or int(size) != work_bytes):
                     missing.add('tmpfs_work_bounded')
-            for forbidden in ('ro', 'suid', 'dev', 'noexec'):
-                if forbidden in work_spec:
+                for flag in ('rw', 'nosuid', 'nodev'):
+                    if flag not in work_spec:
+                        missing.add('tmpfs_work_bounded')
+                for forbidden in ('ro', 'suid', 'dev', 'noexec'):
+                    if forbidden in work_spec:
+                        missing.add('tmpfs_work_bounded')
+                if work_spec.get('mode') not in (None, '0700', '700'):
                     missing.add('tmpfs_work_bounded')
-            if work_spec.get('mode') not in (None, '0700', '700'):
-                missing.add('tmpfs_work_bounded')
-            if str(work_spec.get('uid')) != str(uid) or str(work_spec.get('gid')) != str(gid):
-                missing.add('tmpfs_work_bounded')
+                if str(work_spec.get('uid')) != str(uid) or str(work_spec.get('gid')) != str(gid):
+                    missing.add('tmpfs_work_bounded')
         total = 0
-        for destination in ('/tmp', '/work'):
+        destinations = (('/tmp', '/work') if workspace_dir is None
+                        else ('/tmp',))
+        for destination in destinations:
             parsed = _parse_tmpfs_options(tmpfs.get(destination))
             if parsed is None:
                 continue
@@ -818,12 +856,14 @@ class DockerExecutor(Executor):
     # ------------------------------------------------------------------
     # prepare
     # ------------------------------------------------------------------
-    def _build_create_argv(self, plan, limits, snapshot_dir, job_id, job_name):
+    def _build_create_argv(self, plan, limits, snapshot_dir, job_id, job_name,
+                           *, command=None, workspace_dir=None):
         tmp_bytes, work_bytes = _tmpfs_allocations(limits)
         tmpfs_tmp = (f'rw,nosuid,nodev,noexec,size={tmp_bytes},mode=1777')
         tmpfs_work = (f'rw,nosuid,nodev,size={work_bytes},mode=0700,'
                       f'uid={self._uid},gid={self._gid}')
         mount = (f'type=bind,source={snapshot_dir},target=/src,readonly')
+        fixed_command = self._command if command is None else tuple(command)
         argv = [
             self._docker, 'create',
             '--pull=never',
@@ -841,8 +881,20 @@ class DockerExecutor(Executor):
             f'--memory-swap={limits.memory_bytes}',
             f'--cpus={limits.cpu_count}',
             '--tmpfs', f'/tmp:{tmpfs_tmp}',
-            '--tmpfs', f'/work:{tmpfs_work}',
-            '--mount', mount,
+        ]
+        if workspace_dir is None:
+            argv.extend(['--tmpfs', f'/work:{tmpfs_work}', '--mount', mount])
+        else:
+            # Recipe phases mount one controller-created, marked, locked
+            # build workspace read-write at /work.  No caller-supplied host
+            # path is accepted: workspace_dir was verified via its private
+            # marker before this argv is built.
+            argv.extend([
+                '--mount',
+                f'type=bind,source={workspace_dir},target=/work',
+                '--mount', mount,
+            ])
+        argv.extend([
             '--workdir=/work',
             '--log-driver=none',
             '--label', f'{LABEL_MANAGED}=true',
@@ -850,8 +902,8 @@ class DockerExecutor(Executor):
             '--label', f'{LABEL_JOB}={job_id}',
             '--label', f'{LABEL_PLAN}={plan.plan_id}',
             plan.image_digest,
-        ]
-        argv.extend(self._command)
+        ])
+        argv.extend(fixed_command)
         return tuple(argv)
 
     def _verify_local_image(self, plan):
@@ -934,6 +986,306 @@ class DockerExecutor(Executor):
                 'lock': threading.RLock(),
             }
         return prepared
+
+    # ------------------------------------------------------------------
+    # recipe-aware phase preparation / execution (Task 6)
+    # ------------------------------------------------------------------
+    def _verify_snapshot_for_recipe(self, frozen, snapshot_dir):
+        try:
+            manifest = source_snapshot.verify_snapshot(
+                snapshot_dir, expected_source_sha256=frozen.source_sha256)
+        except source_snapshot.SnapshotError as exc:
+            code = exc.code if isinstance(exc.code, str) and re.fullmatch(
+                r'[A-Z][A-Z0-9_]+', exc.code) else 'SNAPSHOT_INVALID'
+            raise ExecutorError(code, 'source snapshot verification failed') from None
+        except Exception:
+            raise ExecutorError('SNAPSHOT_INVALID',
+                                'source snapshot verification failed') from None
+        if manifest.get('source_sha256') != frozen.source_sha256:
+            raise ExecutorError('SNAPSHOT_INVALID',
+                                'source snapshot digest does not match the plan')
+        return _safe_snapshot_path(snapshot_dir)
+
+    def prepare_recipe(self, plan, *, snapshot_dir, limits, recipe, phase,
+                       workspace_dir):
+        """Prepare one trusted recipe phase (build or test) for execution.
+
+        ``recipe`` is a controller-owned :class:`recipes.Recipe`; its fixed
+        argv steps are never derived from project data or caller strings.
+        ``workspace_dir`` must be a locked, marked controller workspace; it
+        is bind-mounted read-write at ``/work`` and shared by every step
+        container of this phase (and the later test phase).
+        """
+        frozen = self.require_plan(plan)
+        resolved = self.require_limits(limits)
+        if type(recipe) is not _recipes.Recipe:
+            raise ExecutorError('INVALID_RECIPE', 'recipe must be controller-owned')
+        if recipe.recipe_id != frozen.recipe_id:
+            raise ExecutorError('INVALID_RECIPE',
+                                'recipe does not match the immutable plan')
+        if (frozen.platform_os, frozen.platform_architecture) not in recipe.platforms:
+            raise ExecutorError('RECIPE_PLATFORM_UNAVAILABLE',
+                                'recipe does not support the plan platform')
+        if frozen.profiles[0] not in recipe.profiles:
+            raise ExecutorError('PROFILE_NOT_APPROVED',
+                                'recipe does not support the selected profile')
+        if phase not in ('build', 'test'):
+            raise ExecutorError('UNSUPPORTED_PHASE', 'unsupported recipe phase')
+        try:
+            steps = recipe.commands_for(phase, list(frozen.test_ids))
+        except _recipes.RecipeError as exc:
+            raise ExecutorError(exc.code, exc.message) from None
+        if not steps:
+            raise ExecutorError('INVALID_RECIPE', 'recipe phase has no fixed steps')
+        requested = {
+            'cpu_count': frozen.cpu_count,
+            'memory_bytes': frozen.memory_bytes,
+            'max_duration_seconds': frozen.max_duration_seconds,
+            'build_retries': frozen.build_retries,
+            'test_retries': frozen.test_retries,
+        }
+        for key, value in requested.items():
+            if getattr(resolved, key) > value:
+                raise ExecutorError('INVALID_LIMITS',
+                                    'effective limits cannot exceed the approved plan')
+        _tmpfs_allocations(resolved)
+        verified_snapshot = self._verify_snapshot_for_recipe(frozen, snapshot_dir)
+        try:
+            verified_workspace = _workspace.validate_for_mount(
+                workspace_dir, plan_id=frozen.plan_id, run_id=frozen.run_id,
+                owner_token=self.owner_token)
+        except _workspace.WorkspaceError as exc:
+            raise ExecutorError(
+                exc.code if re.fullmatch(r'[A-Z][A-Z0-9_]+', exc.code)
+                else 'WORKSPACE_UNSAFE',
+                'controller build workspace is not valid') from None
+        self._verify_local_image(frozen)
+        job_id = new_job_id()
+        job_name = 'rtc-' + job_id[4:]
+        create_argv = self._build_create_argv(
+            frozen, resolved, verified_snapshot, job_id, job_name,
+            command=steps[0], workspace_dir=verified_workspace)
+        prepared = PreparedJob(
+            backend=self.backend, synthetic=False, job_id=job_id,
+            plan_id=frozen.plan_id, image_digest=frozen.image_digest,
+            snapshot_dir=verified_snapshot, limits=resolved,
+            owner_token=self.owner_token, container_name=job_name,
+            create_argv=create_argv, fixed_command=steps[0],
+            steps=tuple(steps), phase=phase, workspace_dir=verified_workspace)
+        with self._lock:
+            self._jobs[job_id] = {
+                'job_id': job_id, 'plan': frozen, 'limits': resolved,
+                'name': job_name, 'prepared': prepared,
+                'resource_id': None, 'verified': False,
+                'isolation_verified': False, 'pending_name': None,
+                'owned_ids': [], 'remaining': [],
+                'state': 'PREPARED', 'started': False,
+                'cancel_requested': False, 'cleanup': 'NOT_APPLICABLE',
+                'cleanup_code': None, 'outcome': None, 'outcome_code': None,
+                'exit_code': None, 'kill_pending': False,
+                'lock': threading.RLock(),
+                'recipe': True, 'recipe_phase': phase,
+                'recipe_steps': tuple(steps), 'recipe_state': 'PREPARED',
+                'recipe_commands': [], 'workspace_dir': verified_workspace,
+            }
+        return prepared
+
+    def _run_recipe(self, job, timeout):
+        """Execute every fixed step of one phase in its own isolated container.
+
+        Each step reuses the existing single-container fail-closed lifecycle
+        (create -> ownership/isolation inspect -> start -> wait -> owned
+        removal) while sharing the verified controller workspace at /work.
+        A failed, blocked, timed-out or cancelled step stops the phase; later
+        steps are recorded as NOT_RUN.  Phase commands, per-step status,
+        exit_code and cleanup are returned in ``commands``.
+        """
+        with self._lock:
+            record = self._jobs.get(job.job_id)
+        if record is None:
+            raise ExecutorError('INVALID_PREPARED_JOB',
+                                'prepared job is not registered')
+        lock = record['lock']
+        steps = tuple(job.steps)
+        with lock:
+            if record.get('recipe_state') != 'PREPARED' or record['state'] != 'PREPARED':
+                raise ExecutorError('INVALID_PREPARED_JOB',
+                                    'prepared job was already run')
+            record['recipe_state'] = 'RUNNING'
+            canceled_before_start = bool(record['cancel_requested'])
+            if canceled_before_start:
+                record['recipe_state'] = 'DONE'
+                record['state'] = 'CANCELED'
+                record['outcome'] = 'CANCELED'
+                record['outcome_code'] = 'CANCELED'
+                record['cleanup'] = 'CLEAN'
+                record['remaining'] = []
+        summaries = []
+        if canceled_before_start:
+            for index, step in enumerate(steps):
+                summaries.append({
+                    'index': index, 'argv': list(step), 'status': 'NOT_RUN',
+                    'code': None, 'exit_code': None,
+                    'cleanup': 'NOT_APPLICABLE', 'started': False,
+                    'ok': False,
+                })
+            return self._result(
+                'CANCELED', code='CANCELED', ok=True, outcome='CANCELED',
+                outcome_code='CANCELED', exit_code=None, started=False,
+                job_id=job.job_id, resource_ids=[], remaining=[],
+                cleanup='CLEAN', enforcement=NOT_VERIFIED_ENFORCEMENT,
+                phase=record.get('recipe_phase'), commands=summaries)
+
+        deadline = time.monotonic() + timeout
+        overall_status = 'COMPLETED'
+        overall_code = None
+        overall_exit = None
+        overall_cleanup = 'CLEAN'
+        any_started = False
+        any_attempted = False
+        all_verified = True
+        resource_ids = []
+        remaining = []
+        for index, step in enumerate(steps):
+            with lock:
+                if record['cancel_requested']:
+                    overall_status, overall_code = 'CANCELED', 'CANCELED'
+                    overall_cleanup = 'CLEAN'
+                    break
+                remaining_time = int(deadline - time.monotonic())
+                if remaining_time < 1:
+                    overall_status, overall_code = 'TIMEOUT', 'TIMEOUT'
+                    overall_cleanup = 'CLEAN'
+                    break
+                # Reset the embedded single-container record for this step.
+                # Container name/id are reused only because the previous
+                # container was verified removed by owned cleanup.
+                record['state'] = 'PREPARED'
+                record['cleanup'] = 'NOT_APPLICABLE'
+                record['cleanup_code'] = None
+                record['resource_id'] = None
+                record['pending_name'] = None
+                record['owned_ids'] = []
+                record['remaining'] = []
+                record['verified'] = False
+                record['isolation_verified'] = False
+                record['outcome'] = None
+                record['outcome_code'] = None
+                record['exit_code'] = None
+                record['started'] = False
+                record['kill_pending'] = False
+                record['cancel_requested'] = False
+            step_argv = self._build_create_argv(
+                record['plan'], record['limits'], job.snapshot_dir,
+                job.job_id, job.container_name, command=step,
+                workspace_dir=job.workspace_dir)
+            step_prepared = PreparedJob(
+                backend=self.backend, synthetic=False, job_id=job.job_id,
+                plan_id=job.plan_id, image_digest=job.image_digest,
+                snapshot_dir=job.snapshot_dir, limits=job.limits,
+                owner_token=self.owner_token, container_name=job.container_name,
+                create_argv=step_argv, fixed_command=step)
+            raw = self.run(step_prepared, timeout_seconds=remaining_time)
+            if not isinstance(raw, Mapping):
+                raw = {
+                    'ok': False, 'status': 'EXECUTION_FAILED',
+                    'code': 'EXECUTOR_PROTOCOL_ERROR', 'exit_code': None,
+                    'cleanup': 'CLEANUP_PENDING', 'started': False,
+                }
+            status_value = raw.get('status')
+            if not isinstance(status_value, str) or re.fullmatch(
+                    r'[A-Z][A-Z0-9_]{0,127}', status_value) is None:
+                status_value = 'EXECUTION_FAILED'
+            raw_code = raw.get('code')
+            code_value = (raw_code if isinstance(raw_code, str)
+                          and re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', raw_code)
+                          else None)
+            raw_exit = raw.get('exit_code')
+            exit_value = raw_exit if type(raw_exit) is int and raw_exit >= 0 else None
+            cleanup_value = raw.get('cleanup')
+            if cleanup_value not in ('CLEAN', 'CLEANUP_PENDING', 'NOT_APPLICABLE'):
+                cleanup_value = 'CLEANUP_PENDING'
+            started = raw.get('started') is True
+            any_started = any_started or started
+            any_attempted = True
+            for rid in raw.get('resource_ids', ()):
+                if isinstance(rid, str) and rid not in resource_ids:
+                    resource_ids.append(rid)
+            for rid in raw.get('remaining_resource_ids', ()):
+                if isinstance(rid, str) and rid not in remaining:
+                    remaining.append(rid)
+            if raw.get('enforcement') != DOCKER_ENFORCEMENT:
+                all_verified = False
+            summaries.append({
+                'index': index,
+                'argv': list(step),
+                'status': status_value,
+                'code': code_value,
+                'exit_code': exit_value,
+                'cleanup': cleanup_value,
+                'started': started,
+                'ok': raw.get('ok') is True,
+            })
+            if (status_value == 'COMPLETED' and raw.get('ok') is True
+                    and exit_value == 0 and cleanup_value == 'CLEAN'):
+                with lock:
+                    cancel_after_step = bool(record['cancel_requested'])
+                if cancel_after_step:
+                    overall_status, overall_code = 'CANCELED', 'CANCELED'
+                    overall_cleanup = 'CLEAN'
+                    break
+                continue
+            overall_status = status_value
+            overall_code = code_value
+            overall_exit = exit_value
+            overall_cleanup = cleanup_value
+            break
+        while len(summaries) < len(steps):
+            index = len(summaries)
+            summaries.append({
+                'index': index, 'argv': list(steps[index]),
+                'status': 'NOT_RUN', 'code': None, 'exit_code': None,
+                'cleanup': 'NOT_APPLICABLE', 'started': False, 'ok': False,
+            })
+        if any(item['cleanup'] == 'CLEANUP_PENDING' for item in summaries):
+            overall_cleanup = 'CLEANUP_PENDING'
+        with lock:
+            if record['cancel_requested'] and overall_status == 'COMPLETED':
+                overall_status, overall_code = 'CANCELED', 'CANCELED'
+                overall_exit = None
+                overall_cleanup = 'CLEAN'
+            enforcement = (
+                DOCKER_ENFORCEMENT
+                if (any_attempted and all_verified
+                    and overall_cleanup != 'CLEANUP_PENDING')
+                else NOT_VERIFIED_ENFORCEMENT)
+            ok = ((overall_status == 'COMPLETED' and overall_code is None
+                   and overall_cleanup == 'CLEAN')
+                  or (overall_status == 'CANCELED'
+                      and overall_cleanup == 'CLEAN'))
+            result = self._result(
+                overall_status, code=overall_code, ok=ok,
+                outcome=overall_status, outcome_code=overall_code,
+                exit_code=overall_exit, started=any_started,
+                job_id=job.job_id, resource_ids=resource_ids,
+                remaining=(remaining if overall_cleanup == 'CLEANUP_PENDING'
+                           else []),
+                cleanup=overall_cleanup, enforcement=enforcement,
+                phase=record.get('recipe_phase'), commands=summaries)
+            record['state'] = overall_status
+            record['outcome'] = overall_status
+            record['outcome_code'] = overall_code
+            record['exit_code'] = overall_exit
+            record['cleanup'] = overall_cleanup
+            record['cleanup_code'] = (overall_code
+                                      if overall_cleanup == 'CLEANUP_PENDING'
+                                      else None)
+            record['remaining'] = (list(remaining)
+                                   if overall_cleanup == 'CLEANUP_PENDING'
+                                   else [])
+            record['recipe_state'] = 'DONE'
+            record['recipe_commands'] = summaries
+        return result
 
     # ------------------------------------------------------------------
     # cleanup helpers (only ever target verified owned resource ids)
@@ -1108,6 +1460,8 @@ class DockerExecutor(Executor):
             timeout_seconds = min(job.limits.step_timeout_seconds,
                                   job.limits.max_duration_seconds)
         timeout = self.require_timeout(timeout_seconds)
+        if job.steps:
+            return self._run_recipe(job, timeout)
         with self._lock:
             record = self._jobs.get(job.job_id)
         if record is None:
@@ -1220,7 +1574,8 @@ class DockerExecutor(Executor):
         missing = verify_container_isolation(
             document, plan=record['plan'], limits=record['limits'],
             snapshot_dir=record['prepared'].snapshot_dir,
-            uid=self._uid, gid=self._gid)
+            uid=self._uid, gid=self._gid,
+            workspace_dir=record.get('workspace_dir'))
         with lock:
             if record['cancel_requested']:
                 return self._cancellation_result_locked(record)
@@ -1318,6 +1673,26 @@ class DockerExecutor(Executor):
         with lock:
             enforcement = (DOCKER_ENFORCEMENT if record.get('isolation_verified')
                            else NOT_VERIFIED_ENFORCEMENT)
+            if record.get('recipe'):
+                # A recipe phase contains several sequential single-container
+                # steps.  Always record cancellation intent first; between two
+                # steps no container is active and the phase must stop cleanly
+                # instead of being mistaken for an already-finished job.
+                record['cancel_requested'] = True
+                between_steps = (
+                    record.get('recipe_state') == 'RUNNING'
+                    and record.get('state') in (
+                        'COMPLETED', 'EXECUTION_FAILED', 'BLOCKED',
+                        'CREATE_FAILED', 'START_FAILED', 'TIMEOUT')
+                    and record.get('cleanup') in ('CLEAN', 'NOT_APPLICABLE')
+                    and not record.get('remaining'))
+                if between_steps:
+                    return self._result(
+                        'CANCELED', code='CANCELED', ok=True,
+                        outcome='CANCELED', outcome_code='CANCELED',
+                        started=bool(record['started']), job_id=job_id,
+                        resource_ids=list(record['owned_ids']), remaining=[],
+                        cleanup='CLEAN', enforcement=enforcement)
             if record['state'] == 'CANCELED' and record['cleanup'] == 'CLEAN':
                 return self._result(
                     'CANCELED', code='ALREADY_CANCELED', ok=True,

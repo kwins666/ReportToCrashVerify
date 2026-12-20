@@ -402,3 +402,126 @@ Task 5 limitations and deployment work explicitly NOT done:
   and fake runner or explicit synthetic backend. Passing Task 5 offline tests
   proves only the fail-closed control flow and command contract, not real
   isolation, vulnerability status or production readiness.
+
+## Task 6 offline checkpoint: recipe-aware isolated phases, shared jobs and CLI endpoint wiring
+
+Status: **offline library/CLI contract implementation and tests only; real
+Docker, a real rootless daemon, real CMake/Configure/Build, real CTest and a
+deployed controller server are NOT_RUN.** The product `rtc execute` and
+`rtc cancel` commands now speak only to a configured local controller socket
+through `ControllerClient`; there is still no listening controller daemon in
+this repository, so a real end-to-end CLI-driven container execution is not
+claimed. Passing tests use an in-process Docker CLI simulator and an injected
+fake runner; no real Docker binary, image pull, host build or network is used.
+
+Implemented components:
+
+- `tools/controller/recipes.py` remains the fixed trusted recipe registry.
+  `Recipe.commands_digest()` returns a canonical SHA-256 over recipe adapter,
+  version, configure/build argv steps and every approved test's CTest argv.
+  Raw project commands and caller strings are never interpolated into argv.
+- `tools/controller/workspace.py` provides `BuildWorkspace`, the
+  controller-owned workspace shared by the separate per-step containers of
+  one job. It is created below the private `0700`
+  `<run>/execution/jobs/workspaces` directory, has a `0600` ownership marker
+  and `0600` `flock` lock file outside the mounted tree, and is removed only
+  after re-verifying marker, owner and directory inode/dev identity using
+  symlink-safe operations. The leaf mounted at `/work` is writable by the
+  container's mapped non-root uid while the private parent keeps other host
+  accounts out. Arbitrary caller host directories are rejected (no marker or
+  wrong plan/run/owner token). Real rootless UID mapping remains unverified.
+- `tools/controller/docker_backend.py` adds the recipe-aware
+  `DockerExecutor.prepare_recipe(plan, snapshot_dir=..., limits=..., recipe=...,
+  phase='build'|'test', workspace_dir=...)` and `run(prepared, ...)` handling
+  of multi-step prepared phases. Each configure, build or CTest argv step is
+  executed in its own isolated container: the create argv retains read-only
+  root, non-root `65532:65532`, drop ALL capabilities, no-new-privileges,
+  builtin seccomp, network none, private namespaces, pids/memory/swap/CPU
+  limits, bounded noexec `/tmp`, and the exact local image digest — never a
+  pull. `/src` is the verified read-only snapshot; `/work` is the single
+  shared rw controller workspace bind mount instead of a fresh tmpfs. The
+  daemon inspect document is re-verified before start, including the exact
+  workspace mount source and `RW=true`; a `tmpfs /work` or extra bind blocks.
+  Results record `phase` and `commands` (each argv plus status, code,
+  exit_code, started, cleanup and ok). A failed/blocked/timed-out/cancelled
+  step stops the phase and later steps are `NOT_RUN`. Task 5's single-command
+  `prepare`/`run` path with its default `/bin/true` placeholder is retained
+  only for backward compatibility of existing Task 5 service tests; the
+  Task 6 jobs path never uses it.
+- `skills/report-to-crash-verify/scripts/execution_jobs.py` now constructs a
+  real `DockerExecutor` for both phases when no explicit executor is given
+  (optionally with a trusted injected `runner` / `docker_runner`, used by
+  tests and simulation only). When an exact `DockerExecutor` is supplied it
+  always takes the recipe-aware `prepare_recipe` path with fixed recipe argv
+  and the job workspace; it never invokes the placeholder `prepare`.
+  Explicit test/synthetic executors remain supported for contract tests and
+  are still marked `simulated`/`synthetic`, never `executed_real`.
+- Cache identity: `images.derive_keys(..., project_recipe_identity=...)` binds
+  the project recipe ID, version and commands digest into the build key (and
+  transitively the test key); the job ID and snapshot also carry
+  `recipe_version` and `recipe_commands_digest`. Changing either version or a
+  fixed command invalidates both keys and the job ID. Caller context is no
+  longer an override channel: only trusted recipe defaults are used;
+  environment/network, collectors, detectors, unknown keys, a changed
+  build_config or non-mapping context are denied with
+  `INVALID_CACHE_CONTEXT` before approval or execution. Repeating the exact
+  default build_config is accepted and maps to the same identity.
+- Finding validation: before any approval, probe, ledger or workspace side
+  effect, `submit` reads the current `<run>/state.json` (regular file, no
+  symlink, bounded) and rejects any finding ID not present in run state with
+  `REJECTED` / `UNKNOWN_FINDING`; missing/malformed/mismatched run state is
+  `BLOCKED` / `RUN_STATE_UNAVAILABLE` or `RUN_STATE_MISMATCH`.
+- Persistence and sharing: terminal job snapshots (including build/test
+  phase commands/statuses, associations, budget and finding IDs) are written
+  atomically to `<run>/execution/jobs/<job_id>.json` (`0600`, private `0700`
+  directory, same-directory exclusive temp + fsync + replace + dir fsync,
+  symlink checks and owner/mode validation on load). Fresh `ExecutionJobs`
+  instances in the same process or after restart load terminal jobs eagerly
+  and lazily, so a second finding attaches to the existing completed job with
+  no new authorization, grant consumption, budget reservation or executor
+  invocation. A second distinct plan/config in the same run whose Task-3
+  single ledger is bound to another plan/lease returns structured `CONFLICT` /
+  `LEDGER_CONFLICT` rather than reusing any result. Loosened permissions or
+  symlinked registry/execution paths fail closed with
+  `JOBS_REGISTRY_UNSAFE`. This is an in-process/per-run file registry, not a
+  Task-8 crash-recovery journal: an interrupted non-terminal job is not
+  persisted as completed and durable reconciliation of in-flight attempts
+  remains Task 8.
+- CLI: `rtc execute --plan-id ID --finding-id ID [--run ID]` and
+  `rtc cancel --plan-id ID [--run ID]` (plus common `--project/--output` and
+  optional `--endpoint PATH`) resolve project/run identity locally where
+  possible and send only closed data fields (`plan_id`, `finding_id`,
+  optional `run_id`) to a local Unix-domain controller endpoint via
+  `ControllerClient.execute_job` / `cancel_job`. They never import or invoke
+  Docker, never self-approve and never fall back to synthetic/local
+  execution. With no endpoint, absent socket or unreachable controller they
+  return one JSON envelope with `success: false`, `data.status:
+  "UNAVAILABLE"`, `data.code: "CONTROLLER_UNAVAILABLE"`, `executed: false`,
+  error `CONTROLLER_UNAVAILABLE` and exit code 3; no ledger, job registry or
+  workspace is created. Controller responses are still parsed strictly with
+  closed allowed keys. Legacy `ControllerClient.execute(plan_id, intent)` and
+  `cancel(plan_id)` wire shapes are unchanged.
+
+Task 6 limitations explicitly NOT_RUN or not implemented:
+
+- Real Docker/rootless daemon isolation, real mounts/UID mapping, real
+  configure/build/CTest execution, artifact/log collection and real cleanup
+  are **NOT_RUN**. The Docker CLI simulator only proves the argv/workspace
+  flow contract offline. Do not treat a simulated `COMPLETED` job as
+  engineering evidence or a Finding verdict; associations deliberately carry
+  no verdict fields.
+- No controller daemon, authenticated peer-principal derivation, server-side
+  dispatch into `ExecutionJobs`, socket server rate limiting or deployment
+  OS-account separation is implemented here. `rtc execute` cannot run a real
+  recipe until such a trusted server/backend is deployed; the CLI endpoint
+  path and absence behavior are tested with a local one-shot fake socket.
+- The persistent registry is not a full durable journal: only terminal jobs
+  are persisted, non-terminal crash/restart reconciliation, adopted Docker
+  containers and workspace cleanup after a process crash belong to Task 8.
+  Cross-instance coordination relies on atomic files and lazy reload, not a
+  distributed lock; simultaneous duplicate submissions from two fresh
+  instances are not claimed linearisable.
+- Workspace leaf permissions (`0777` below the private `0700` parent) and
+  real container UID write access are unverified against a live daemon;
+  production must validate rootless/rootful mapping and may need a dedicated
+  chown/ACL strategy. No real evidence verdict was produced by this task.

@@ -42,6 +42,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import stat
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -52,8 +54,11 @@ import execution_plan as _plan
 import execution_policy as _policy
 import policy as _legacy_policy
 import source_snapshot as _snapshot
+import state as _state
 from tools.controller import images as _images
 from tools.controller import recipes as _recipes
+from tools.controller import workspace as _workspace
+from tools.controller.docker_backend import DockerExecutor
 from tools.controller.executor import (
     ExecutorError, ExecutionPlan, PreparedJob, SYNTHETIC_ENFORCEMENT,
     NOT_VERIFIED_ENFORCEMENT,
@@ -64,6 +69,7 @@ JOB_CONTROLLER_NAME = 'rtc-recipe-jobs-library'
 _DOCKER_ENFORCEMENT = 'DOCKER_DAEMON_AND_CONTAINER_CONFIG'
 _CODE_RE = re.compile(r'[A-Z][A-Z0-9_]{0,127}\Z')
 _PLAN_ID_RE = re.compile(r'[0-9a-f]{64}\Z')
+_FINDINGS_RUN_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 _LEASE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 _FINDING_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 _RESOURCE_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z')
@@ -72,9 +78,8 @@ _TERMINAL_STATUSES = frozenset({
     'COMPLETED', 'BUILD_FAILED', 'EXECUTION_FAILED', 'TIMEOUT', 'CANCELLED',
     'BLOCKED', 'NO_TEST_AVAILABLE', 'CLEANUP_PENDING', 'NEED_AUTHORIZATION',
 })
-_CONTEXT_KEYS = frozenset({
-    'build_config', 'detectors', 'environment', 'collectors',
-})
+_ALLOWED_CONTEXT_KEYS = frozenset({'build_config'})
+_WORKSPACE_CLEANUP_STATES = frozenset({'CLEAN', 'CLEANUP_PENDING'})
 _ACTION_BUILD = 'build'
 _ACTION_TEST = 'test'
 
@@ -209,6 +214,9 @@ class Job:
     finding_ids: tuple
     associations: tuple
     gaps: tuple
+    recipe_version: int | None = None
+    recipe_commands_digest: str | None = None
+    workspace_cleanup: str | None = None
 
     def as_dict(self):
         return {
@@ -219,6 +227,9 @@ class Job:
             'project_id': self.project_id,
             'plan_id': self.plan_id,
             'recipe_id': self.recipe_id,
+            'recipe_version': self.recipe_version,
+            'recipe_commands_digest': self.recipe_commands_digest,
+            'workspace_cleanup': self.workspace_cleanup,
             'status': self.status,
             'code': self.code,
             'ok': self.ok,
@@ -286,6 +297,10 @@ class _JobRecord:
         self.current_phase = None
         self.ledger = None
         self.terminal = False
+        self.recipe_version = None
+        self.recipe_commands_digest = None
+        self.workspace_cleanup = None
+        self.workspace = None
 
     def add_findings(self, finding_ids):
         self.finding_ids.update(finding_ids)
@@ -295,20 +310,50 @@ class ExecutionJobs:
     """Trusted per-run project-job orchestrator (offline library, no CLI)."""
 
     def __init__(self, *, run_dir, workspace_root, authority, executor=None,
-                 build_executor=None, test_executor=None, catalog=None,
-                 approved_tests=None, recipes_registry=None, image_catalog=None,
-                 admin_max=None, host_capacity=None, user_hard_caps=None,
-                 user_seconds=None, budget_config=None, snapshot_root=None,
-                 clock=None):
+                 build_executor=None, test_executor=None, runner=None,
+                 docker_runner=None, command_runner=None, owner_token=None,
+                 catalog=None, approved_tests=None, recipes_registry=None,
+                 image_catalog=None, admin_max=None, host_capacity=None,
+                 user_hard_caps=None, user_seconds=None, budget_config=None,
+                 snapshot_root=None, clock=None):
         for name in ('authorize', 'get_lease', 'cancel_lease', 'finish_lease'):
             if not callable(getattr(authority, name, None)):
                 raise JobsError('INVALID_CONFIGURATION',
                                 'approval authority interface is incomplete')
         self._authority = authority
+        self._run_dir = _path_arg(run_dir, 'run')
+        self._workspace_root = _path_arg(workspace_root, 'workspace')
+        supplied_runners = [
+            item for item in (runner, docker_runner, command_runner)
+            if item is not None]
+        if supplied_runners and any(item is not supplied_runners[0]
+                                    for item in supplied_runners):
+            raise JobsError('INVALID_CONFIGURATION',
+                            'only one trusted docker runner may be supplied')
+        docker_runner_value = supplied_runners[0] if supplied_runners else None
         if build_executor is None:
             build_executor = executor
         if test_executor is None:
             test_executor = executor
+        if build_executor is None or test_executor is None:
+            # Default/construct the real recipe-aware Docker executor.  Tests
+            # inject an in-process fake runner only through this trusted
+            # construction path; no fake executor is the default and no
+            # Docker command runs until an approved job is actually submitted.
+            docker_options = {}
+            if docker_runner_value is not None:
+                docker_options['runner'] = docker_runner_value
+            if owner_token is not None:
+                docker_options['owner_token'] = owner_token
+            try:
+                docker_executor = DockerExecutor(**docker_options)
+            except ExecutorError as exc:
+                raise JobsError('INVALID_CONFIGURATION',
+                                'trusted Docker executor configuration is invalid') from None
+            if build_executor is None:
+                build_executor = docker_executor
+            if test_executor is None:
+                test_executor = docker_executor
         for label, candidate in (('build', build_executor),
                                  ('test', test_executor)):
             if candidate is None or any(
@@ -319,8 +364,6 @@ class ExecutionJobs:
                                 label + ' executor interface is incomplete')
         self._build_executor = build_executor
         self._test_executor = test_executor
-        self._run_dir = _path_arg(run_dir, 'run')
-        self._workspace_root = _path_arg(workspace_root, 'workspace')
         try:
             registry = _recipes._validated_registry(recipes_registry)
         except _recipes.RecipeError as exc:
@@ -373,6 +416,9 @@ class ExecutionJobs:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
         self._jobs = {}
+        self._jobs_dir = self._run_dir / 'execution' / 'jobs'
+        self._workspaces_root = self._jobs_dir / 'workspaces'
+        self._load_persisted_jobs()
 
     # ------------------------------------------------------------------
     # Read-only public helpers
@@ -380,6 +426,10 @@ class ExecutionJobs:
     @property
     def jobs(self):
         with self._condition:
+            try:
+                self._refresh_all_from_disk()
+            except JobsError:
+                pass
             return tuple(self._snapshot(record)
                          for record in sorted(
                              self._jobs.values(), key=lambda item: item.job_id))
@@ -387,6 +437,11 @@ class ExecutionJobs:
     def get(self, job_id):
         with self._condition:
             record = self._jobs.get(job_id)
+            if record is None and isinstance(job_id, str):
+                try:
+                    record = self._load_job_from_disk(job_id)
+                except JobsError:
+                    record = None
             return None if record is None else self._snapshot(record)
 
     def job_id_for(self, plan_id, *, context=None):
@@ -404,7 +459,8 @@ class ExecutionJobs:
             recipe = _recipes.resolve_for_plan(
                 plan_dict, catalog=catalog_for_recipe, recipes=self._recipes)
             normalized = self._normalize_context(recipe, context)
-            job_id, _identity = self._derive_identity(frozen, plan_dict, normalized)
+            job_id, _identity = self._derive_identity(
+                frozen, plan_dict, normalized, recipe)
             return job_id
         except Exception:
             return None
@@ -434,22 +490,42 @@ class ExecutionJobs:
         return frozen, frozen.as_plan()
 
     def _normalize_context(self, recipe, context):
+        """Return trusted recipe defaults; deny arbitrary caller overrides.
+
+        Environment/network, collectors, detectors and build configuration
+        come only from the controller-owned recipe whose fixed argv actually
+        executes.  A caller may omit context, pass an empty mapping or repeat
+        the exact recipe default build_config; everything else (including
+        unknown keys and any different value) is denied before any approval
+        or execution side effect.
+        """
         normalized = recipe.cache_context()
         if context is None:
             return normalized
-        if not isinstance(context, Mapping) or set(context) - _CONTEXT_KEYS:
+        if not isinstance(context, Mapping):
             raise JobsError('INVALID_CACHE_CONTEXT',
-                            'job cache context contains unknown fields')
+                            'job cache context must be a mapping')
         try:
-            for key, value in context.items():
-                normalized[key] = copy.deepcopy(value)
-            _canonical_bytes(normalized)
+            keys = set(context)
+        except Exception:
+            raise JobsError('INVALID_CACHE_CONTEXT',
+                            'job cache context keys are invalid') from None
+        if not keys:
+            return normalized
+        if any(not isinstance(key, str) for key in keys) or keys - _ALLOWED_CONTEXT_KEYS:
+            raise JobsError('INVALID_CACHE_CONTEXT',
+                            'job cache context contains a disallowed override')
+        try:
+            _canonical_bytes(context.get('build_config'))
         except Exception:
             raise JobsError('INVALID_CACHE_CONTEXT',
                             'job cache context is not JSON-safe data') from None
+        if context.get('build_config') != normalized['build_config']:
+            raise JobsError('INVALID_CACHE_CONTEXT',
+                            'cache context override does not match the fixed recipe execution')
         return normalized
 
-    def _derive_identity(self, frozen, plan_dict, normalized_context):
+    def _derive_identity(self, frozen, plan_dict, normalized_context, recipe):
         try:
             resolved = _images.resolve_recipe(
                 self._image_catalog, recipe_id=plan_dict['recipe_id'],
@@ -458,6 +534,12 @@ class ExecutionJobs:
             raise JobsError('IMAGE_RECIPE_UNAVAILABLE',
                             'approved image recipe is unavailable') from None
         try:
+            recipe_commands_digest = recipe.commands_digest()
+            project_recipe_identity = {
+                'recipe_id': recipe.recipe_id,
+                'version': recipe.version,
+                'commands_digest': recipe_commands_digest,
+            }
             keys = _images.derive_keys(
                 base_digest=resolved['base_digest'],
                 platform=resolved['platform'],
@@ -473,7 +555,8 @@ class ExecutionJobs:
                 profiles=plan_dict['profiles'],
                 detectors=normalized_context['detectors'],
                 environment=normalized_context['environment'],
-                collectors=normalized_context['collectors'])
+                collectors=normalized_context['collectors'],
+                project_recipe_identity=project_recipe_identity)
         except Exception:
             raise JobsError('CACHE_KEY_UNAVAILABLE',
                             'build/test cache identity is unavailable') from None
@@ -487,6 +570,8 @@ class ExecutionJobs:
             'project_id': plan_dict['project_id'],
             'plan_id': frozen.plan_id,
             'recipe_id': plan_dict['recipe_id'],
+            'recipe_version': recipe.version,
+            'recipe_commands_digest': recipe_commands_digest,
             'image_key': resolved['image_key'],
             'build_key': keys.build_key,
             'test_key': keys.test_key,
@@ -497,6 +582,8 @@ class ExecutionJobs:
             'image_key': resolved['image_key'],
             'build_key': keys.build_key,
             'test_key': keys.test_key,
+            'recipe_version': recipe.version,
+            'recipe_commands_digest': recipe_commands_digest,
         }
 
     def _read_clock(self, fallback):
@@ -524,6 +611,264 @@ class ExecutionJobs:
         if not result:
             return None
         return tuple(sorted(result))
+
+    def _validate_findings_exist(self, frozen, finding_ids):
+        """Validate finding IDs against the current persisted run state."""
+        if frozen.run_id != self._run_dir.name:
+            return 'RUN_STATE_MISMATCH'
+        path = self._run_dir / 'state.json'
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return 'RUN_STATE_UNAVAILABLE'
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return 'RUN_STATE_UNAVAILABLE'
+        if info.st_size > 64 * 1024 * 1024:
+            return 'RUN_STATE_UNAVAILABLE'
+        try:
+            value = _state.load_state(path)
+        except Exception:
+            return 'RUN_STATE_UNAVAILABLE'
+        if not isinstance(value, Mapping) or value.get('run_id') != frozen.run_id:
+            return 'RUN_STATE_MISMATCH'
+        findings = value.get('findings')
+        if not isinstance(findings, Mapping):
+            return 'RUN_STATE_UNAVAILABLE'
+        for finding_id in finding_ids:
+            if finding_id not in findings:
+                return 'UNKNOWN_FINDING'
+        return None
+
+    # ------------------------------------------------------------------
+    # Run-scoped persistent job registry (execution/jobs)
+    # ------------------------------------------------------------------
+    def _ensure_jobs_dir(self):
+        try:
+            _workspace._ensure_private_dir(
+                self._run_dir / 'execution', 'execution')
+            _workspace._ensure_private_dir(self._jobs_dir, 'job registry')
+        except _workspace.WorkspaceError as exc:
+            raise JobsError('JOBS_REGISTRY_UNSAFE',
+                            'job registry directory is unavailable or unsafe') from None
+
+    def _validate_registry_chain(self):
+        try:
+            _workspace._lstat_private_dir(
+                self._run_dir / 'execution', 'execution')
+            if os.path.lexists(self._jobs_dir):
+                _workspace._lstat_private_dir(self._jobs_dir, 'job registry')
+        except _workspace.WorkspaceError:
+            raise JobsError('JOBS_REGISTRY_UNSAFE',
+                            'job registry directory is unavailable or unsafe') from None
+
+    def _load_job_from_disk(self, job_id):
+        if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
+            return None
+        self._validate_registry_chain()
+        if not os.path.lexists(self._jobs_dir):
+            return None
+        path = self._jobs_dir / (job_id + '.json')
+        if not os.path.lexists(path):
+            return None
+        try:
+            doc = _workspace._read_private_json(
+                path, 'job registry entry', code='JOBS_REGISTRY_UNSAFE')
+        except _workspace.WorkspaceError:
+            raise JobsError('JOBS_REGISTRY_UNSAFE',
+                            'job registry entry is unavailable or unsafe') from None
+        record = self._record_from_persisted(job_id, doc)
+        if record is None:
+            raise JobsError('JOBS_REGISTRY_INVALID',
+                            'job registry entry is invalid')
+        self._jobs[job_id] = record
+        return record
+
+    def _load_persisted_jobs(self):
+        if not os.path.lexists(self._jobs_dir):
+            # Even an earlier execution-directory symlink is unsafe once a
+            # registry is expected to live there.
+            if os.path.lexists(self._run_dir / 'execution'):
+                try:
+                    _workspace._lstat_private_dir(
+                        self._run_dir / 'execution', 'execution')
+                except _workspace.WorkspaceError:
+                    raise JobsError(
+                        'JOBS_REGISTRY_UNSAFE',
+                        'job registry directory is unavailable or unsafe') from None
+            return
+        self._validate_registry_chain()
+        try:
+            names = sorted(os.listdir(self._jobs_dir))
+        except OSError:
+            raise JobsError('JOBS_REGISTRY_UNSAFE',
+                            'job registry directory is unavailable or unsafe') from None
+        for name in names:
+            if not name.endswith('.json'):
+                continue
+            job_id = name[:-5]
+            if (re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None):
+                raise JobsError('JOBS_REGISTRY_UNSAFE',
+                                'job registry entry name is invalid')
+            self._load_job_from_disk(job_id)
+
+    def _refresh_all_from_disk(self):
+        if not os.path.lexists(self._jobs_dir):
+            return
+        self._validate_registry_chain()
+        for name in sorted(os.listdir(self._jobs_dir)):
+            if not name.endswith('.json'):
+                continue
+            job_id = name[:-5]
+            if re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None:
+                continue
+            record = self._jobs.get(job_id)
+            if record is not None and record.terminal:
+                continue
+            self._load_job_from_disk(job_id)
+
+    def _record_from_persisted(self, job_id, doc):
+        try:
+            if (not isinstance(doc, Mapping)
+                    or set(doc) != {
+                        'schema_version', 'kind', 'terminal', 'job',
+                        'finding_ids', 'recipe_version',
+                        'recipe_commands_digest', 'workspace_cleanup'}
+                    or doc.get('schema_version') != JOBS_SCHEMA_VERSION
+                    or doc.get('kind') != 'rtc-project-job-state'
+                    or doc.get('terminal') is not True):
+                return None
+            job = doc.get('job')
+            if not isinstance(job, Mapping) or job.get('job_id') != job_id:
+                return None
+            if (job.get('schema_version') != JOBS_SCHEMA_VERSION
+                    or job.get('controller') != JOB_CONTROLLER_NAME):
+                return None
+            run_id = job.get('run_id')
+            plan_id = job.get('plan_id')
+            status = job.get('status')
+            if (not isinstance(run_id, str)
+                    or _FINDINGS_RUN_ID_RE.fullmatch(run_id) is None
+                    or not isinstance(plan_id, str)
+                    or _PLAN_ID_RE.fullmatch(plan_id) is None
+                    or status not in _TERMINAL_STATUSES):
+                return None
+            finding_ids = doc.get('finding_ids')
+            if (not isinstance(finding_ids, list) or not finding_ids
+                    or sorted(set(finding_ids)) != sorted(finding_ids)
+                    or job.get('finding_ids') != finding_ids):
+                return None
+            if any(not isinstance(item, str)
+                   or _FINDING_ID_RE.fullmatch(item) is None
+                   for item in finding_ids):
+                return None
+            for key in ('build_key', 'test_key'):
+                value = job.get(key)
+                if value is not None and (not isinstance(value, str)
+                                          or re.fullmatch(r'sha256:[0-9a-f]{64}', value) is None):
+                    return None
+            record = _JobRecord(
+                job_id=job_id, run_id=run_id,
+                project_id=job.get('project_id'),
+                plan_id=plan_id, recipe_id=job.get('recipe_id'),
+                build_key=job.get('build_key'), test_key=job.get('test_key'),
+                lease_id=job.get('lease_id'), finding_ids=finding_ids)
+            record.status = status
+            record.code = job.get('code')
+            record.ok = job.get('ok') is True
+            record.backend = job.get('backend')
+            record.build = copy.deepcopy(job.get('build'))
+            record.test = copy.deepcopy(job.get('test'))
+            record.attempts = copy.deepcopy(job.get('attempts'))
+            record.budget = copy.deepcopy(job.get('budget'))
+            record.gaps = list(copy.deepcopy(job.get('gaps') or []))
+            record.recipe_version = doc.get('recipe_version')
+            record.recipe_commands_digest = doc.get('recipe_commands_digest')
+            workspace_cleanup = doc.get('workspace_cleanup')
+            if workspace_cleanup is not None and workspace_cleanup not in _WORKSPACE_CLEANUP_STATES:
+                return None
+            record.workspace_cleanup = workspace_cleanup
+            record.terminal = True
+            return record
+        except Exception:
+            return None
+
+    def _persist_record(self, record):
+        if not record.terminal or record.job_id is None:
+            return
+        self._ensure_jobs_dir()
+        snapshot = self._snapshot(record)
+        payload = {
+            'schema_version': JOBS_SCHEMA_VERSION,
+            'kind': 'rtc-project-job-state',
+            'terminal': True,
+            'job': snapshot.as_dict(),
+            'finding_ids': sorted(record.finding_ids),
+            'recipe_version': record.recipe_version,
+            'recipe_commands_digest': record.recipe_commands_digest,
+            'workspace_cleanup': record.workspace_cleanup,
+        }
+        data = _canonical_bytes(payload) + b'\n'
+        if len(data) > 8 * 1024 * 1024:
+            raise JobsError('JOBS_REGISTRY_UNAVAILABLE',
+                            'job state is too large to persist safely')
+        target = self._jobs_dir / (record.job_id + '.json')
+        if os.path.lexists(target):
+            try:
+                existing = os.lstat(target)
+            except OSError:
+                raise JobsError('JOBS_REGISTRY_UNSAFE',
+                                'existing job state is unavailable') from None
+            if (stat.S_ISLNK(existing.st_mode)
+                    or not stat.S_ISREG(existing.st_mode)
+                    or existing.st_uid != (os.geteuid() if hasattr(os, 'geteuid') else os.getuid())
+                    or stat.S_IMODE(existing.st_mode) != 0o600):
+                raise JobsError('JOBS_REGISTRY_UNSAFE',
+                                'existing job state is unsafe')
+        temp_name = '.' + record.job_id + '.' + secrets.token_hex(8) + '.tmp'
+        temp_path = self._jobs_dir / temp_name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, 'O_NOFOLLOW'):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(temp_path, flags, 0o600)
+        except OSError:
+            raise JobsError('JOBS_REGISTRY_UNAVAILABLE',
+                            'job state could not be created') from None
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('short write')
+                view = view[written:]
+            os.fsync(fd)
+        except OSError:
+            os.close(fd)
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise JobsError('JOBS_REGISTRY_UNAVAILABLE',
+                            'job state could not be written') from None
+        os.close(fd)
+        try:
+            os.replace(temp_path, target)
+            try:
+                dir_fd = os.open(self._jobs_dir, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        except OSError:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise JobsError('JOBS_REGISTRY_UNAVAILABLE',
+                            'job state could not be committed') from None
 
     # ------------------------------------------------------------------
     # Snapshot construction
@@ -610,7 +955,10 @@ class ExecutionJobs:
             lease_id=record.lease_id,
             finding_ids=tuple(sorted(record.finding_ids)),
             associations=tuple(associations),
-            gaps=tuple(_plain(list(record.gaps))))
+            gaps=tuple(_plain(list(record.gaps))),
+            recipe_version=record.recipe_version,
+            recipe_commands_digest=record.recipe_commands_digest,
+            workspace_cleanup=record.workspace_cleanup)
 
     # ------------------------------------------------------------------
     # Authorization, budget, executor helpers
@@ -911,6 +1259,42 @@ class ExecutionJobs:
             enforcement = (NOT_VERIFIED_ENFORCEMENT
                            if raw.get('enforcement') != _DOCKER_ENFORCEMENT
                            else _DOCKER_ENFORCEMENT)
+        commands = []
+        raw_commands = raw.get('commands')
+        if isinstance(raw_commands, (list, tuple)):
+            for item in list(raw_commands)[:64]:
+                if not isinstance(item, Mapping):
+                    continue
+                argv = item.get('argv')
+                if (not isinstance(argv, (list, tuple)) or not argv
+                        or any(not isinstance(token, str) or not token
+                               or len(token) > 256 or '\x00' in token
+                               for token in argv)):
+                    continue
+                item_status = _safe_code(item.get('status'), 'EXECUTION_FAILED')
+                item_code_raw = item.get('code')
+                item_code = (None if item_code_raw is None else
+                             _safe_code(item_code_raw, 'EXECUTOR_ERROR'))
+                item_exit = item.get('exit_code')
+                if type(item_exit) is not int or item_exit < 0:
+                    item_exit = None
+                item_cleanup = item.get('cleanup')
+                if item_cleanup not in _CLEANUP_STATES:
+                    item_cleanup = 'CLEANUP_PENDING'
+                index = item.get('index')
+                if type(index) is not int or index < 0:
+                    index = len(commands)
+                commands.append({
+                    'index': index,
+                    'argv': list(argv),
+                    'status': item_status,
+                    'code': item_code,
+                    'exit_code': item_exit,
+                    'cleanup': item_cleanup,
+                    'started': item.get('started') is True,
+                    'ok': item.get('ok') is True,
+                })
+        phase = prepared.phase if prepared.phase in ('build', 'test') else None
         return {
             'ok': raw.get('ok') is True,
             'status': status,
@@ -929,6 +1313,8 @@ class ExecutionJobs:
             'executed_real': executed_real,
             'backend': prepared.backend,
             'enforcement': enforcement,
+            'phase': phase,
+            'commands': commands,
         }
 
     def _close_final_ledger_and_lease(self, ledger, lease_id, finish_now,
@@ -973,7 +1359,8 @@ class ExecutionJobs:
     # ------------------------------------------------------------------
     def _run_phase(self, record, phase, executor, plan, plan_dict,
                    snapshot_path, limits, ledger, lease, lease_id,
-                   principal, now, mode, gate_request):
+                   principal, now, mode, gate_request, *, recipe=None,
+                   workspace=None):
         kind = 'build' if phase == 'build' else 'test'
         while True:
             current_now = self._read_clock(now)
@@ -995,8 +1382,20 @@ class ExecutionJobs:
                 return {'kind': 'blocked', 'status': status, 'code': code,
                         'result': None}
             try:
-                prepared = executor.prepare(
-                    plan, snapshot_dir=str(snapshot_path), limits=limits)
+                if isinstance(executor, DockerExecutor):
+                    # Recipe-aware path: fixed controller argv from the
+                    # trusted recipe, never the Task-5 placeholder command.
+                    if recipe is None or workspace is None:
+                        raise ExecutorError(
+                            'WORKSPACE_UNAVAILABLE',
+                            'recipe workspace is unavailable')
+                    prepared = executor.prepare_recipe(
+                        plan, snapshot_dir=str(snapshot_path), limits=limits,
+                        recipe=recipe, phase=phase,
+                        workspace_dir=str(workspace.path))
+                else:
+                    prepared = executor.prepare(
+                        plan, snapshot_dir=str(snapshot_path), limits=limits)
             except ExecutorError as exc:
                 self._abort_before_run(ledger, lease_id, now)
                 return {'kind': 'blocked', 'status': 'BLOCKED',
@@ -1009,7 +1408,9 @@ class ExecutionJobs:
             if (type(prepared) is not PreparedJob
                     or prepared.backend != executor.backend
                     or prepared.synthetic is not bool(executor.synthetic)
-                    or prepared.plan_id != plan.plan_id):
+                    or prepared.plan_id != plan.plan_id
+                    or (isinstance(executor, DockerExecutor) and (
+                        not prepared.steps or prepared.phase != phase))):
                 self._abort_before_run(ledger, lease_id, now)
                 return {'kind': 'blocked', 'status': 'BLOCKED',
                         'code': 'PREPARATION_FAILED', 'result': None}
@@ -1246,13 +1647,45 @@ class ExecutionJobs:
         return 'EXECUTION_FAILED', _safe_code(
             result.get('code'), 'EXECUTION_FAILED')
 
+    def _cleanup_record_workspace(self, record):
+        handle = getattr(record, 'workspace', None)
+        if handle is None:
+            return
+        try:
+            cleanup = handle.cleanup()
+        except Exception:
+            cleanup = 'CLEANUP_PENDING'
+        if cleanup not in _WORKSPACE_CLEANUP_STATES:
+            cleanup = 'CLEANUP_PENDING'
+        record.workspace_cleanup = cleanup
+        record.workspace = None
+
     def _finalize_record(self, record, status, code, ok, ledger):
+        self._cleanup_record_workspace(record)
+        if record.workspace_cleanup == 'CLEANUP_PENDING' and status == 'COMPLETED':
+            status = 'CLEANUP_PENDING'
+            code = 'WORKSPACE_CLEANUP_FAILED'
+            ok = False
         with self._condition:
             record.status = status
             record.code = code
             record.ok = bool(ok)
             record.terminal = True
             self._capture_budget(record, ledger)
+            try:
+                self._persist_record(record)
+            except JobsError as exc:
+                # Do not return a completed snapshot when durable state could
+                # not be committed (for example a planted symlink or unsafe
+                # registry permissions); fail closed.
+                code_value = _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE')
+                record.status = 'BLOCKED'
+                record.code = code_value
+                record.ok = False
+                record.gaps.append({
+                    'code': code_value,
+                    'message': 'terminal job state could not be persisted',
+                })
             self._condition.notify_all()
 
     # ------------------------------------------------------------------
@@ -1270,6 +1703,18 @@ class ExecutionJobs:
             return self._denial('BLOCKED', exc.code, plan_id=plan_id,
                                 finding_ids=normalized_findings)
         plan_id = frozen.plan_id
+        finding_code = self._validate_findings_exist(frozen, normalized_findings)
+        if finding_code is not None:
+            if finding_code == 'UNKNOWN_FINDING':
+                return self._denial(
+                    'REJECTED', finding_code, plan_id=plan_id,
+                    run_id=frozen.run_id, project_id=frozen.project_id,
+                    recipe_id=frozen.recipe_id,
+                    finding_ids=normalized_findings)
+            return self._denial(
+                'BLOCKED', finding_code, plan_id=plan_id,
+                run_id=frozen.run_id, project_id=frozen.project_id,
+                recipe_id=frozen.recipe_id, finding_ids=normalized_findings)
         catalog_for_recipe = self._catalog
         if catalog_for_recipe is None and self._approved_tests is not None:
             catalog_for_recipe = self._approved_tests
@@ -1308,7 +1753,7 @@ class ExecutionJobs:
                                 finding_ids=normalized_findings)
         try:
             job_id, identity = self._derive_identity(
-                frozen, plan_dict, normalized_context)
+                frozen, plan_dict, normalized_context, recipe)
         except JobsError as exc:
             if exc.code in ('IMAGE_RECIPE_UNAVAILABLE', 'CACHE_KEY_UNAVAILABLE'):
                 return self._no_test_available(
@@ -1324,12 +1769,39 @@ class ExecutionJobs:
         # additional authorization, probe, prepare, reserve or execution.
         with self._condition:
             existing = self._jobs.get(job_id)
+            if existing is None:
+                try:
+                    existing = self._load_job_from_disk(job_id)
+                except JobsError as exc:
+                    return self._denial('BLOCKED', exc.code, plan_id=plan_id,
+                                        run_id=frozen.run_id,
+                                        project_id=frozen.project_id,
+                                        recipe_id=frozen.recipe_id,
+                                        finding_ids=normalized_findings,
+                                        build_key=identity['build_key'],
+                                        test_key=identity['test_key'])
             if existing is not None:
                 while self._jobs.get(job_id) is existing and not existing.terminal:
                     self._condition.wait(timeout=5)
                 existing = self._jobs.get(job_id)
                 if existing is not None:
+                    added = [item for item in normalized_findings
+                             if item not in existing.finding_ids]
                     existing.add_findings(normalized_findings)
+                    if existing.terminal:
+                        try:
+                            self._persist_record(existing)
+                        except JobsError as exc:
+                            existing.finding_ids.difference_update(added)
+                            return self._denial(
+                                'BLOCKED',
+                                _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE'),
+                                plan_id=plan_id, run_id=frozen.run_id,
+                                project_id=frozen.project_id,
+                                recipe_id=frozen.recipe_id,
+                                finding_ids=normalized_findings,
+                                build_key=existing.build_key,
+                                test_key=existing.test_key)
                     return self._snapshot(existing)
             record = _JobRecord(
                 job_id=job_id, run_id=frozen.run_id,
@@ -1337,6 +1809,8 @@ class ExecutionJobs:
                 recipe_id=frozen.recipe_id,
                 build_key=identity['build_key'], test_key=identity['test_key'],
                 lease_id=None, finding_ids=normalized_findings)
+            record.recipe_version = identity.get('recipe_version')
+            record.recipe_commands_digest = identity.get('recipe_commands_digest')
             record.status = 'AWAITING_APPROVAL'
             self._jobs[job_id] = record
         try:
@@ -1354,6 +1828,10 @@ class ExecutionJobs:
                         self._cancel_idle_ledger(record.ledger, finish_now)
                         if record.lease_id is not None:
                             self._cancel_lease(record.lease_id)
+                    try:
+                        self._cleanup_record_workspace(record)
+                    except Exception:
+                        pass
                     del self._jobs[job_id]
                     record.status = 'BLOCKED'
                     record.code = 'INTERNAL_ERROR'
@@ -1454,7 +1932,13 @@ class ExecutionJobs:
         except _budget.ExecutionBudgetError as exc:
             self._cancel_lease(lease_id)
             self._discard_placeholder(record)
-            return self._denial('BLOCKED', _safe_code(exc.code, 'BUDGET_BLOCKED'),
+            budget_code = _safe_code(exc.code, 'BUDGET_BLOCKED')
+            # The single per-run Task-3 ledger cannot be rebound to another
+            # plan or lease; surface a structured conflict instead of ever
+            # attaching a different plan to an existing job result.
+            status_value = ('CONFLICT' if budget_code == 'LEDGER_CONFLICT'
+                            else 'BLOCKED')
+            return self._denial(status_value, budget_code,
                                 plan_id=plan_id, run_id=run_id,
                                 project_id=project_id, recipe_id=recipe_id,
                                 finding_ids=finding_ids,
@@ -1471,11 +1955,44 @@ class ExecutionJobs:
         record.ledger = ledger
         with self._condition:
             record.status = 'PREPARING'
+        # Controller-owned build workspace shared by every recipe step
+        # container of this job (configure, build, ctest).  Created only
+        # after authorization, snapshot verification, probe and ledger open.
+        if (isinstance(self._build_executor, DockerExecutor)
+                or isinstance(self._test_executor, DockerExecutor)):
+            try:
+                self._ensure_jobs_dir()
+                docker_owner = (self._build_executor
+                                if isinstance(self._build_executor, DockerExecutor)
+                                else self._test_executor)
+                workspace_owner = getattr(docker_owner, 'owner_token', None)
+                workspace = _workspace.BuildWorkspace.create(
+                    self._workspaces_root, job_id=record.job_id,
+                    plan_id=plan_id, run_id=run_id,
+                    owner_token=workspace_owner,
+                    container_uid=getattr(docker_owner, '_uid', None),
+                    container_gid=getattr(docker_owner, '_gid', None))
+                record.workspace = workspace
+            except _workspace.WorkspaceError as exc:
+                if not self._ledger_has_active_attempt(ledger):
+                    self._cancel_idle_ledger(ledger, self._read_clock(now))
+                    self._cancel_lease(lease_id)
+                self._finalize_record(
+                    record, 'BLOCKED',
+                    _safe_code(exc.code, 'WORKSPACE_UNAVAILABLE'), False, ledger)
+                return self._snapshot(record)
+            except Exception:
+                if not self._ledger_has_active_attempt(ledger):
+                    self._cancel_idle_ledger(ledger, self._read_clock(now))
+                    self._cancel_lease(lease_id)
+                self._finalize_record(
+                    record, 'BLOCKED', 'WORKSPACE_UNAVAILABLE', False, ledger)
+                return self._snapshot(record)
         # 4. Build phase.
         phase = self._run_phase(
             record, 'build', self._build_executor, frozen, plan_dict,
             snapshot_path, limits, ledger, lease, lease_id, principal, now,
-            mode, gate_request)
+            mode, gate_request, recipe=recipe, workspace=record.workspace)
         if phase['kind'] != 'success':
             status, code = self._map_build_failure(phase)
             self._finalize_record(record, status, code, False, ledger)
@@ -1495,7 +2012,7 @@ class ExecutionJobs:
         phase = self._run_phase(
             record, 'test', self._test_executor, frozen, plan_dict,
             snapshot_path, limits, ledger, lease, lease_id, principal, now,
-            mode, gate_request)
+            mode, gate_request, recipe=recipe, workspace=record.workspace)
         if phase['kind'] == 'success':
             finish_now = self._read_clock(now)
             self._close_final_ledger_and_lease(

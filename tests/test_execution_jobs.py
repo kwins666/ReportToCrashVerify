@@ -7,16 +7,20 @@ project source is only copied/read as data and never configured, compiled or
 executed by these tests or by the library under test.
 """
 
+import contextlib
 import copy
+import io
 import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from unittest import mock
 
@@ -26,13 +30,17 @@ for entry in (str(SCRIPTS), str(ROOT)):
     if entry not in sys.path:
         sys.path.insert(0, entry)
 
+import controller_client as cc
 import execution_budget as eb
 import execution_jobs as ej
 import execution_plan as ep
 import policy
+import rtc
 import run_store
 import source_snapshot as ss
+import state as state_module
 from tools.controller.approval import ApprovalAuthority, InMemoryApprovalBackend
+from tools.controller import docker_backend as db
 from tools.controller import executor as ex
 from tools.controller import images as im
 from tools.controller import recipes
@@ -473,7 +481,7 @@ class RunHarness:
                  project=None, source_files=None, issue=True,
                  actions=('build', 'test'), plan_overrides=None,
                  catalog_overrides=None, publish_snapshot=True,
-                 write_run_files=True):
+                 write_run_files=True, findings=('FIND-001', 'FIND-002')):
         self.testcase = testcase
         self.root = testcase.root
         self.workspace = self.root / 'workspace'
@@ -488,6 +496,11 @@ class RunHarness:
         execution.mkdir(exist_ok=True, mode=0o700)
         os.chmod(execution, 0o700)
         self.snapshot_root = execution / 'snapshots'
+        if write_run_files:
+            run_state = state_module.new_state(run_id=self.run_id)
+            for finding_id in findings:
+                state_module.add_finding(run_state, finding_id)
+            state_module.save(self.run_dir / 'state.json', run_state)
         snapshot = ss.create_snapshot(self.project, workspace_root=self.workspace)
         self.source_sha256 = snapshot['source_sha256']
         self.snapshot_dir = self.snapshot_root / self.source_sha256.split(':', 1)[1]
@@ -719,18 +732,19 @@ class ExecutionJobsTests(JobsTestBase):
         baseline_id = manager.job_id_for(run.plan_id)
         self.assertEqual(baseline_id, first.job_id)
 
-        # Different build configuration under the same plan/source/profile
-        # produces a different job identity and therefore never hits the
-        # completed cached result.
+        # Caller-supplied cache context overrides are no longer trusted: the
+        # recipe's fixed Release/Ninja commands are what actually execute, so
+        # a Debug configuration override is denied rather than silently
+        # producing a cache identity that does not match execution.
         debug_context = {
             'build_config': {'generator': 'Ninja', 'configuration': 'Debug'},
         }
-        debug_id = manager.job_id_for(run.plan_id, context=debug_context)
-        self.assertNotEqual(debug_id, baseline_id)
+        self.assertIsNone(manager.job_id_for(run.plan_id, context=debug_context))
         blocked_other = run.submit(manager, finding_ids=('FIND-002',),
                                    context=debug_context)
-        self.assertNotEqual(blocked_other.job_id, first.job_id)
-        self.assertNotEqual(blocked_other.status, 'COMPLETED')
+        self.assertIsNone(blocked_other.job_id)
+        self.assertEqual(blocked_other.status, 'BLOCKED')
+        self.assertEqual(blocked_other.code, 'INVALID_CACHE_CONTEXT')
         self.assertEqual((run.build_fake.run_count, run.test_fake.run_count),
                          (1, 1))
 
@@ -760,8 +774,7 @@ class ExecutionJobsTests(JobsTestBase):
         changed_run = self.run_harness(
             run_id='20261219-131313', project=changed_project)
         changed_manager = changed_run.jobs()
-        changed_job = changed_run.submit(
-            changed_manager, context=debug_context)
+        changed_job = changed_run.submit(changed_manager)
         self.assertNotEqual(changed_job.job_id, first.job_id)
         self.assertEqual(changed_job.status, 'COMPLETED')
         self.assertNotEqual(changed_job.build_key, first.build_key)
@@ -1108,6 +1121,878 @@ class ExecutionJobsTests(JobsTestBase):
             self.assertTrue(association.synthetic)
             self.assertTrue(association.simulated)
             self.assertFalse(association.executed_real)
+
+
+class FakeDockerCliRunner:
+    """Deterministic in-process Docker CLI simulator for recipe-job tests.
+
+    It never starts Docker.  It models only the fixed subset of commands the
+    real adapter may issue, derives the inspected isolation document from the
+    actual ``docker create`` argv, and simulates configure/build/ctest side
+    effects exclusively inside the controller-managed ``/work`` bind mount.
+    """
+
+    def __init__(self):
+        self.calls = []
+        self.containers = {}
+        self.by_name = {}
+        self.create_argvs = []
+        self.create_commands = []
+        self.work_mounts = []
+        self.artifact_trace = []
+        self.saw_shared_artifacts = False
+        self.fail_on_prefix = None
+        self._counter = 0
+        self.version = {
+            'Client': {'Version': '27.1.1', 'ApiVersion': '1.46',
+                       'Os': 'linux', 'Arch': 'amd64'},
+            'Server': {'Version': '27.1.1', 'ApiVersion': '1.46',
+                       'Os': 'linux', 'Arch': 'amd64'},
+        }
+        self.info = {
+            'ServerVersion': '27.1.1', 'OSType': 'linux',
+            'Architecture': 'x86_64', 'CgroupVersion': '2',
+            'CgroupDriver': 'systemd', 'NCPU': 8, 'MemTotal': 32 * GIB,
+            'SecurityOptions': [
+                'name=seccomp,profile=builtin', 'name=rootless'],
+            'Runtimes': {'runc': {'path': 'runc'}},
+        }
+        self.image = {
+            'Id': IMAGE_DIGEST, 'RepoTags': [],
+            'RepoDigests': ['rtc-approved@' + IMAGE_DIGEST],
+            'Os': 'linux', 'Architecture': 'amd64',
+        }
+
+    @staticmethod
+    def _ok(stdout=''):
+        return db.CommandResult(returncode=0, stdout=stdout, stderr='')
+
+    @staticmethod
+    def _option(tokens, name):
+        value = None
+        for index, token in enumerate(tokens):
+            if token == name and index + 1 < len(tokens):
+                value = tokens[index + 1]
+            elif token.startswith(name + '='):
+                value = token[len(name) + 1:]
+        return value
+
+    @staticmethod
+    def _values(tokens, name):
+        values = []
+        index = 0
+        while index < len(tokens):
+            token = tokens[index]
+            if token == name and index + 1 < len(tokens):
+                values.append(tokens[index + 1])
+                index += 2
+                continue
+            if token.startswith(name + '='):
+                values.append(token[len(name) + 1:])
+            index += 1
+        return values
+
+    def _mounts(self, tokens):
+        result = []
+        for spec in self._values(tokens, '--mount'):
+            entry = {'Type': 'bind'}
+            readonly = False
+            for part in spec.split(','):
+                if '=' in part:
+                    key, value = part.split('=', 1)
+                    if key == 'type':
+                        entry['Type'] = value
+                    elif key == 'source':
+                        entry['Source'] = value
+                    elif key == 'target':
+                        entry['Destination'] = value
+                elif part in ('readonly', 'ro'):
+                    readonly = True
+            entry['RW'] = not readonly
+            result.append(entry)
+        return result
+
+    def _create_document(self, argv):
+        create = list(argv[2:])
+        image_index = next(
+            index for index, token in enumerate(create)
+            if token.startswith('sha256:'))
+        options = create[:image_index]
+        command = tuple(create[image_index + 1:])
+        self._counter += 1
+        container_id = 'c' * 56 + format(self._counter, '08x')
+        name = self._option(options, '--name')
+        labels = {}
+        for item in self._values(options, '--label'):
+            key, value = item.split('=', 1)
+            labels[key] = value
+        tmpfs = {}
+        for spec in self._values(options, '--tmpfs'):
+            destination, settings = spec.split(':', 1)
+            tmpfs[destination] = settings
+        cpus = self._option(options, '--cpus') or '0'
+        nano = int(float(cpus) * 1_000_000_000)
+        doc = {
+            'Id': container_id,
+            'Name': '/' + (name or ''),
+            'Config': {
+                'User': self._option(options, '--user'),
+                'Image': create[image_index],
+                'Labels': labels,
+                'NetworkDisabled': '--network=none' in options,
+                'OpenStdin': False,
+                'Tty': False,
+                'Cmd': list(command),
+            },
+            'HostConfig': {
+                'ReadonlyRootfs': '--read-only' in options,
+                'NetworkMode': self._option(options, '--network') or '',
+                'CapDrop': self._values(options, '--cap-drop'),
+                'CapAdd': self._values(options, '--cap-add'),
+                'Privileged': '--privileged' in options,
+                'SecurityOpt': self._values(options, '--security-opt'),
+                'PidMode': self._option(options, '--pid') or '',
+                'IpcMode': self._option(options, '--ipc') or '',
+                'UTSMode': self._option(options, '--uts') or '',
+                'UsernsMode': self._option(options, '--userns') or '',
+                'CgroupnsMode': self._option(options, '--cgroupns') or '',
+                'Runtime': self._option(options, '--runtime') or '',
+                'Devices': [],
+                'DeviceRequests': None,
+                'Binds': [],
+                'Tmpfs': tmpfs,
+                'PidsLimit': int(self._option(options, '--pids-limit') or '0'),
+                'Memory': int(self._option(options, '--memory') or '0'),
+                'MemorySwap': int(
+                    self._option(options, '--memory-swap') or '0'),
+                'NanoCpus': nano,
+                'CpuQuota': 0,
+                'CpuPeriod': 0,
+                'Workdir': self._option(options, '--workdir') or '',
+            },
+            'Mounts': self._mounts(options),
+            '_command': command,
+            '_argv': tuple(argv),
+            '_exit_code': 0,
+        }
+        return doc
+
+    def _workspace(self, doc):
+        matches = [entry for entry in doc['Mounts']
+                   if entry.get('Destination') == '/work']
+        if len(matches) != 1 or matches[0].get('Type') != 'bind':
+            raise AssertionError('recipe container must bind /work')
+        if matches[0].get('RW') is not True:
+            raise AssertionError('/work bind must be read-write')
+        return Path(matches[0]['Source'])
+
+    def _simulate_step(self, doc):
+        command = doc['_command']
+        if self.fail_on_prefix is not None and command[:len(self.fail_on_prefix)] == self.fail_on_prefix:
+            doc['_exit_code'] = 2
+            return
+        workspace = self._workspace(doc)
+        self.work_mounts.append(str(workspace))
+        if command[:1] == ('cmake',) and '-S' in command:
+            source_mounts = [entry for entry in doc['Mounts']
+                             if entry.get('Destination') == '/src']
+            if (len(source_mounts) != 1
+                    or source_mounts[0].get('RW') is not False
+                    or not (Path(source_mounts[0]['Source']) / 'CMakeLists.txt').is_file()):
+                raise AssertionError('configure container cannot see read-only /src')
+            build = workspace / 'build'
+            build.mkdir(exist_ok=True)
+            (build / 'build.ninja').write_text(
+                'generated-by-configure', encoding='utf-8')
+            self.artifact_trace.append(('configure', str(workspace)))
+        elif command[:2] == ('cmake', '--build'):
+            build = workspace / 'build'
+            if (build / 'build.ninja').read_text(encoding='utf-8') != 'generated-by-configure':
+                raise AssertionError('build did not share configure workspace')
+            (build / 'synthetic_example_test').write_text(
+                'built-by-fake-ninja', encoding='utf-8')
+            self.artifact_trace.append(('build', str(workspace)))
+        elif command[:1] == ('ctest',):
+            binary = workspace / 'build' / 'synthetic_example_test'
+            if binary.read_text(encoding='utf-8') != 'built-by-fake-ninja':
+                raise AssertionError('ctest did not share build workspace')
+            self.saw_shared_artifacts = True
+            self.artifact_trace.append(('ctest', str(workspace)))
+
+    def handle(self, argv):
+        rest = argv[1:]
+        if rest == ('version', '--format', '{{json .}}'):
+            return self._ok(json.dumps(self.version))
+        if rest == ('info', '--format', '{{json .}}'):
+            return self._ok(json.dumps(self.info))
+        if (len(rest) == 5 and rest[:3] == ('image', 'inspect', '--format')
+                and rest[3] == '{{json .}}'):
+            return self._ok(json.dumps(self.image))
+        if rest[:1] == ('create',):
+            doc = self._create_document(argv)
+            self.create_argvs.append(tuple(argv))
+            self.create_commands.append(doc['_command'])
+            self.containers[doc['Id']] = doc
+            self.by_name[doc['Name']] = doc['Id']
+            return self._ok(doc['Id'] + '\n')
+        if (len(rest) == 6 and rest[:4] == ('inspect', '--type', 'container', '--format')
+                and rest[4] == '{{json .}}'):
+            target = rest[5]
+            container_id = target if target in self.containers else self.by_name.get('/' + target)
+            if container_id is None:
+                return db.CommandResult(1, '', 'No such container: ' + target)
+            return self._ok(json.dumps(self.containers[container_id]))
+        if rest[:1] == ('start',) and len(rest) == 2:
+            doc = self.containers.get(rest[1])
+            if doc is None:
+                return db.CommandResult(1, '', 'No such container')
+            self._simulate_step(doc)
+            return self._ok(rest[1] + '\n')
+        if rest[:1] == ('wait',) and len(rest) == 2:
+            doc = self.containers.get(rest[1])
+            if doc is None:
+                return db.CommandResult(1, '', 'No such container')
+            return self._ok(str(doc['_exit_code']) + '\n')
+        if rest[:1] == ('kill',) and len(rest) >= 3:
+            return self._ok(rest[-1] + '\n')
+        if rest[:3] == ('rm', '--force', '--volumes') and len(rest) == 4:
+            container_id = rest[3]
+            doc = self.containers.pop(container_id, None)
+            if doc is None:
+                return db.CommandResult(1, '', 'No such container')
+            self.by_name.pop(doc['Name'], None)
+            return self._ok(container_id + '\n')
+        raise AssertionError('unexpected docker command: ' + repr(argv))
+
+    def run(self, argv, *, timeout):
+        recorded = tuple(argv)
+        if isinstance(argv, str) or not isinstance(argv, (list, tuple)):
+            raise AssertionError('runner requires an argument list')
+        if recorded[0] != 'docker':
+            raise AssertionError('only the fixed docker executable is allowed')
+        self.calls.append((recorded, timeout))
+        return self.handle(recorded)
+
+    def subcommands(self):
+        return [argv[1] if argv[1] != 'image' else 'image ' + argv[2]
+                for argv, _timeout in self.calls]
+
+
+class ReviewRegressionTests(JobsTestBase):
+    def test_context_overrides_are_denied_and_only_recipe_defaults_are_used(self):
+        run = self.run_harness()
+        manager = run.jobs()
+        baseline = manager.job_id_for(run.plan_id)
+        self.assertIsNotNone(baseline)
+        denied_contexts = [
+            {'environment': {'network': 'host'}},
+            {'environment': {'network': 'none'}},
+            {'network': 'host'},
+            {'collectors': ['asan']},
+            {'detectors': ['asan']},
+            {'build_config': {'generator': 'Ninja', 'configuration': 'Debug'}},
+            {'build_config': {'generator': 'Makefiles', 'configuration': 'Release'}},
+            {'build_config': {'generator': 'Ninja', 'configuration': 'Release'},
+             'environment': {'network': 'none'}},
+            {'command': 'id'},
+            ['build_config'],
+        ]
+        for context in denied_contexts:
+            with self.subTest(context=context):
+                self.assertIsNone(manager.job_id_for(run.plan_id, context=context))
+                denied = run.submit(manager, finding_ids=('FIND-001',),
+                                    context=context)
+                self.assertEqual(denied.status, 'BLOCKED')
+                self.assertEqual(denied.code, 'INVALID_CACHE_CONTEXT')
+                self.assertIsNone(denied.job_id)
+                self.assertFalse(denied.executed)
+        self.assertEqual(run.shared.events, [])
+        self.assertEqual(manager.jobs, ())
+        self.assertFalse(os.path.lexists(run.ledger_path))
+        # Supplying exactly the trusted recipe default is not an override and
+        # yields the same identity as omitting the context.
+        default_context = {
+            'build_config': {'generator': 'Ninja', 'configuration': 'Release'}}
+        self.assertEqual(
+            manager.job_id_for(run.plan_id, context=default_context), baseline)
+        completed = run.submit(manager, finding_ids=('FIND-001',),
+                               context=default_context)
+        self.assertEqual(completed.status, 'COMPLETED')
+        self.assertEqual(completed.job_id, baseline)
+
+    def test_project_recipe_version_and_commands_digest_invalidate_job_and_test_keys(self):
+        recipe = recipes.BUILTIN_RECIPE
+        version_two = replace(recipe, version=2)
+        changed_commands = replace(
+            recipe,
+            build_steps=recipe.build_steps + (('cmake', '--version'),))
+        self.assertNotEqual(version_two.commands_digest(),
+                            recipe.commands_digest())
+        self.assertNotEqual(changed_commands.commands_digest(),
+                            recipe.commands_digest())
+
+        base_run = self.run_harness(run_id='20261220-111111')
+        base_job = base_run.submit(base_run.jobs())
+        self.assertEqual(base_job.status, 'COMPLETED')
+        self.assertEqual(base_job.recipe_version, 1)
+        self.assertEqual(base_job.recipe_commands_digest,
+                         recipe.commands_digest())
+
+        version_run = self.run_harness(run_id='20261220-111112')
+        version_job = version_run.submit(version_run.jobs(
+            recipes_registry={RECIPE_ID: version_two}))
+        self.assertEqual(version_job.status, 'COMPLETED')
+        self.assertEqual(version_job.recipe_version, 2)
+        self.assertNotEqual(version_job.recipe_commands_digest,
+                            base_job.recipe_commands_digest)
+        self.assertNotEqual(version_job.build_key, base_job.build_key)
+        self.assertNotEqual(version_job.test_key, base_job.test_key)
+        self.assertNotEqual(version_job.job_id, base_job.job_id)
+
+        command_run = self.run_harness(run_id='20261220-111113')
+        command_job = command_run.submit(command_run.jobs(
+            recipes_registry={RECIPE_ID: changed_commands}))
+        self.assertEqual(command_job.status, 'COMPLETED')
+        self.assertNotEqual(command_job.recipe_commands_digest,
+                            base_job.recipe_commands_digest)
+        self.assertNotEqual(command_job.build_key, base_job.build_key)
+        self.assertNotEqual(command_job.test_key, base_job.test_key)
+        self.assertNotEqual(command_job.job_id, base_job.job_id)
+
+    def test_unknown_finding_ids_are_rejected_before_any_side_effect(self):
+        run = self.run_harness()
+        manager = run.jobs()
+        for finding_ids in (('FIND-999',), ('FIND-001', 'FIND-999')):
+            with self.subTest(finding_ids=finding_ids):
+                denied = run.submit(manager, finding_ids=finding_ids)
+                self.assertEqual(denied.status, 'REJECTED')
+                self.assertEqual(denied.code, 'UNKNOWN_FINDING')
+                self.assertIsNone(denied.job_id)
+                self.assertFalse(denied.ok)
+                self.assertFalse(denied.executed)
+        self.assertEqual(run.shared.events, [])
+        self.assertEqual(manager.jobs, ())
+        self.assertFalse(os.path.lexists(run.ledger_path))
+        # A missing or malformed run state cannot authorize a job either.
+        state_path = run.run_dir / 'state.json'
+        state_path.write_text('{not-json', encoding='utf-8')
+        blocked = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(blocked.status, 'BLOCKED')
+        self.assertEqual(blocked.code, 'RUN_STATE_UNAVAILABLE')
+        self.assertEqual(run.shared.events, [])
+        self.assertEqual(manager.jobs, ())
+
+    def test_persisted_registry_shares_completed_job_across_fresh_instances_without_replay(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        first = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(first.status, 'COMPLETED')
+        self.assertEqual(first.backend, 'docker')
+        create_count = len(runner.create_commands)
+        self.assertGreater(create_count, 0)
+        jobs_dir = run.run_dir / 'execution' / 'jobs'
+        self.assertTrue(jobs_dir.is_dir())
+        self.assertFalse(jobs_dir.is_symlink())
+        self.assertEqual(stat.S_IMODE(os.lstat(jobs_dir).st_mode), 0o700)
+        job_files = sorted(jobs_dir.glob('*.json'))
+        self.assertEqual(len(job_files), 1)
+        for job_file in job_files:
+            info = os.lstat(job_file)
+            self.assertTrue(stat.S_ISREG(info.st_mode))
+            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+            stored = json.loads(job_file.read_text(encoding='utf-8'))
+            self.assertEqual(stored['job']['job_id'], first.job_id)
+            self.assertEqual(stored['job']['finding_ids'], ['FIND-001'])
+        # Fresh manager, fresh authority with no grants, fresh runner: the
+        # second Finding attaches to the persisted completed job with no
+        # authorization, budget or executor replay.
+        fresh_authority = ApprovalAuthority(backend=InMemoryApprovalBackend())
+        fresh_runner = FakeDockerCliRunner()
+        restarted = run.jobs(authority=fresh_authority,
+                             build_executor=None, test_executor=None,
+                             runner=fresh_runner)
+        self.assertIsNotNone(restarted.get(first.job_id))
+        second = run.submit(restarted, finding_ids=('FIND-002',))
+        self.assertEqual(second.job_id, first.job_id)
+        self.assertEqual(second.status, 'COMPLETED')
+        self.assertTrue(second.ok)
+        self.assertEqual(set(second.finding_ids), {'FIND-001', 'FIND-002'})
+        self.assertEqual(len(second.associations), 2)
+        self.assertEqual(fresh_runner.calls, [])
+        stored = json.loads(job_files[0].read_text(encoding='utf-8'))
+        self.assertEqual(stored['job']['finding_ids'], ['FIND-001', 'FIND-002'])
+        # Another fresh manager still sees both associations; repeating a
+        # known Finding is idempotent and never executes again.
+        third_manager = run.jobs(authority=fresh_authority,
+                                 build_executor=None, test_executor=None,
+                                 runner=fresh_runner)
+        repeated = run.submit(third_manager, finding_ids=('FIND-001',))
+        self.assertEqual(repeated.job_id, first.job_id)
+        self.assertEqual(set(repeated.finding_ids), {'FIND-001', 'FIND-002'})
+        self.assertEqual(len(repeated.associations), 2)
+        self.assertEqual(fresh_runner.calls, [])
+        self.assertFalse((run.run_dir / 'execution' / 'jobs' / 'workspaces'
+                          / first.job_id).exists())
+
+    def test_fresh_manager_constructed_before_job_completion_loads_persisted_result(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        first_manager = run.jobs(build_executor=None, test_executor=None,
+                                 runner=runner)
+        fresh_authority = ApprovalAuthority(backend=InMemoryApprovalBackend())
+        fresh_runner = FakeDockerCliRunner()
+        early_manager = run.jobs(authority=fresh_authority,
+                                 build_executor=None, test_executor=None,
+                                 runner=fresh_runner)
+        self.assertIsNone(early_manager.get('job-' + '0' * 32))
+        first = run.submit(first_manager, finding_ids=('FIND-001',))
+        self.assertEqual(first.status, 'COMPLETED')
+        # early_manager was constructed before any state existed; it must
+        # lazily load the persisted completed job and attach FIND-002 without
+        # consuming any grant or invoking its own executor.
+        second = run.submit(early_manager, finding_ids=('FIND-002',))
+        self.assertEqual(second.job_id, first.job_id)
+        self.assertEqual(second.status, 'COMPLETED')
+        self.assertEqual(set(second.finding_ids), {'FIND-001', 'FIND-002'})
+        self.assertEqual(len(second.associations), 2)
+        self.assertEqual(fresh_runner.calls, [])
+        stored = json.loads(next(
+            (run.run_dir / 'execution' / 'jobs').glob('*.json')
+        ).read_text(encoding='utf-8'))
+        self.assertEqual(stored['job']['finding_ids'], ['FIND-001', 'FIND-002'])
+        self.assertEqual(early_manager.get(first.job_id).status, 'COMPLETED')
+
+    def test_unsafe_or_tampered_registry_storage_fails_closed(self):
+        run = self.run_harness()
+        outside = self.root / 'outside-jobs'
+        outside.mkdir(mode=0o700)
+        jobs_dir = run.run_dir / 'execution' / 'jobs'
+        os.symlink(outside, jobs_dir)
+        with self.assertRaises(ej.JobsError) as caught:
+            run.jobs()
+        self.assertEqual(caught.exception.code, 'JOBS_REGISTRY_UNSAFE')
+        self.assertEqual(list(outside.iterdir()), [])
+        jobs_dir.unlink()
+
+        # Loosened permissions on an existing state file fail closed.
+        run2 = self.run_harness(run_id='20261220-121212')
+        manager = run2.jobs()
+        job = run2.submit(manager)
+        self.assertEqual(job.status, 'COMPLETED')
+        job_file = next((run2.run_dir / 'execution' / 'jobs').glob('*.json'))
+        os.chmod(job_file, 0o644)
+        with self.assertRaises(ej.JobsError) as caught:
+            run2.jobs()
+        self.assertEqual(caught.exception.code, 'JOBS_REGISTRY_UNSAFE')
+
+        # A symlinked execution ancestor is refused even when the jobs leaf
+        # itself would otherwise look private.
+        run3 = self.run_harness(run_id='20261220-131313')
+        outside_exec = self.root / 'outside-exec'
+        outside_exec.mkdir(mode=0o700)
+        execution_dir = run3.run_dir / 'execution'
+        force_rmtree(execution_dir)
+        os.symlink(outside_exec, execution_dir)
+        with self.assertRaises(ej.JobsError) as caught:
+            run3.jobs()
+        self.assertEqual(caught.exception.code, 'JOBS_REGISTRY_UNSAFE')
+        self.assertEqual(list(outside_exec.iterdir()), [])
+
+    def test_distinct_plan_ledger_conflict_is_structured_not_wrong_result_reuse(self):
+        run = self.run_harness()
+        manager = run.jobs()
+        first = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(first.status, 'COMPLETED')
+        second_plan = ep.build_plan(
+            run.catalog, run.config, profile='quick',
+            project_id=run.project_id, run_id=run.run_id)
+        ep.persist_plan(run.run_dir, second_plan)
+        second_plan_id = ep.plan_id(second_plan)
+        self.assertNotEqual(second_plan_id, run.plan_id)
+        run.issue(actions=('build', 'test'), plan=second_plan)
+        denied = run.submit(manager, finding_ids=('FIND-002',),
+                            plan_id=second_plan_id)
+        self.assertEqual(denied.status, 'CONFLICT')
+        self.assertEqual(denied.code, 'LEDGER_CONFLICT')
+        self.assertIsNone(denied.job_id)
+        self.assertFalse(denied.ok)
+        self.assertFalse(denied.executed)
+        self.assertIsNone(denied.build)
+        self.assertEqual((run.build_fake.run_count, run.test_fake.run_count),
+                         (1, 1))
+        original = manager.get(first.job_id)
+        self.assertEqual(original.status, 'COMPLETED')
+        self.assertEqual(set(original.finding_ids), {'FIND-001'})
+        self.assertEqual(manager.job_id_for(second_plan_id) != first.job_id, True)
+
+    def test_real_docker_executor_recipe_path_runs_isolated_configure_build_and_ctest(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        self.assertIsInstance(manager._build_executor, db.DockerExecutor)
+        self.assertIsInstance(manager._test_executor, db.DockerExecutor)
+        first = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(first.status, 'COMPLETED', first.as_dict())
+        self.assertTrue(first.ok)
+        self.assertEqual(first.backend, 'docker')
+        self.assertFalse(first.synthetic)
+        self.assertTrue(first.simulated)
+        self.assertFalse(first.executed_real)
+        self.assertFalse(first.executed)
+        second = run.submit(manager, finding_ids=('FIND-002',))
+        self.assertEqual(second.job_id, first.job_id)
+        self.assertEqual(second.status, 'COMPLETED')
+        job = manager.get(first.job_id)
+        self.assertEqual(set(job.finding_ids), {'FIND-001', 'FIND-002'})
+        self.assertEqual(len(job.associations), 2)
+
+        recipe = recipes.BUILTIN_RECIPE
+        expected_build = list(recipe.commands_for('build', [TEST_ID]))
+        expected_test = list(recipe.commands_for('test', [TEST_ID]))
+        self.assertEqual(runner.create_commands,
+                         list(expected_build) + list(expected_test))
+        self.assertEqual(len(runner.create_commands), 3)
+        for command in runner.create_commands:
+            self.assertNotIn('/bin/true', command)
+            self.assertFalse(command[:1] in (('/bin/sh',), ('sh',), ('bash',)))
+        configure, build, ctest = runner.create_commands
+        self.assertEqual(configure[:1], ('cmake',))
+        self.assertIn('-S', configure)
+        self.assertIn('/src', configure)
+        self.assertIn('/work/build', configure)
+        self.assertEqual(build, ('cmake', '--build', '/work/build'))
+        self.assertEqual(ctest[0], 'ctest')
+        self.assertTrue(any(token.startswith('--test-dir=/work/build')
+                            for token in ctest))
+        # Every issued create argv contains the approved isolation flags,
+        # bounded resources, read-only /src and one shared controller-owned
+        # writable /work bind mount; never a host path chosen by the caller.
+        self.assertEqual(len(runner.create_argvs), 3)
+        for argv in runner.create_argvs:
+            self.assertIn('--read-only', argv)
+            self.assertIn('--user=65532:65532', argv)
+            self.assertIn('--cap-drop=ALL', argv)
+            self.assertIn('--security-opt=no-new-privileges:true', argv)
+            self.assertIn('--network=none', argv)
+            self.assertIn('--ipc=none', argv)
+            self.assertIn('--cgroupns=private', argv)
+            self.assertIn('--pids-limit=128', argv)
+            self.assertIn('--memory=' + str(8 * GIB), argv)
+            self.assertIn('--memory-swap=' + str(8 * GIB), argv)
+            self.assertIn('--cpus=4', argv)
+            self.assertTrue(any(token.startswith('type=bind,')
+                                and 'target=/src,readonly' in token
+                                for token in argv))
+            workspace_mounts = [
+                token for token in argv
+                if token.startswith('type=bind,')
+                and 'target=/work' in token]
+            self.assertEqual(len(workspace_mounts), 1)
+            self.assertNotIn('readonly', workspace_mounts[0])
+            self.assertFalse(any(token.startswith('/work:') for token in argv))
+        self.assertTrue(runner.saw_shared_artifacts)
+        self.assertEqual(len(set(runner.work_mounts)), 1)
+        workspace_path = Path(runner.work_mounts[0])
+        self.assertIn(str(run.run_dir.resolve() / 'execution' / 'jobs'), str(workspace_path))
+        self.assertEqual([item[0] for item in runner.artifact_trace],
+                         ['configure', 'build', 'ctest'])
+        self.assertFalse(workspace_path.exists())
+        self.assertEqual(job.workspace_cleanup, 'CLEAN')
+        # Phase commands, statuses and cleanup are recorded on the job.
+        self.assertEqual(job.build['phase'], 'build')
+        self.assertEqual(job.build['status'], 'COMPLETED')
+        self.assertEqual(job.build['cleanup'], 'CLEAN')
+        self.assertEqual(job.build['enforcement'], 'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
+        build_commands = job.build['commands']
+        self.assertEqual(len(build_commands), 2)
+        self.assertEqual([item['argv'] for item in build_commands],
+                         [list(step) for step in expected_build])
+        for item in build_commands:
+            self.assertEqual(item['status'], 'COMPLETED')
+            self.assertEqual(item['exit_code'], 0)
+            self.assertEqual(item['cleanup'], 'CLEAN')
+            self.assertTrue(item['started'])
+            self.assertFalse(item['ok'] is False)
+        self.assertEqual(job.test['phase'], 'test')
+        self.assertEqual(job.test['status'], 'COMPLETED')
+        self.assertEqual(job.test['cleanup'], 'CLEAN')
+        self.assertEqual(job.test['enforcement'], 'DOCKER_DAEMON_AND_CONTAINER_CONFIG')
+        test_commands = job.test['commands']
+        self.assertEqual([item['argv'] for item in test_commands],
+                         [list(step) for step in expected_test])
+        self.assertEqual(test_commands[0]['status'], 'COMPLETED')
+        self.assertEqual(test_commands[0]['exit_code'], 0)
+        self.assertEqual(test_commands[0]['cleanup'], 'CLEAN')
+        self.assertEqual(job.attempts, {'total': 2, 'build': 1, 'test': 1})
+        self.assertNotIn('create', [cmd for cmd in runner.subcommands()
+                                    if cmd not in ('version', 'info', 'image inspect', 'create', 'inspect', 'start', 'wait', 'rm', 'kill')])
+        self.assertNotIn('pull', runner.subcommands())
+        self.assertFalse(any('/bin/true' in token for argv, _timeout in runner.calls
+                             for token in argv))
+
+    def test_recipe_executor_rejects_unmarked_or_tampered_workspace_and_weakened_mounts(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        executor = db.DockerExecutor(runner=runner, owner_token='owner-test-direct')
+        recipe = recipes.BUILTIN_RECIPE
+        limits = eb.effective_limits(
+            'standard', admin_max=admin_policy(), host_capacity=host_capacity())
+        # An arbitrary host directory is never accepted as a build workspace.
+        arbitrary = self.root / 'arbitrary-host-dir'
+        arbitrary.mkdir()
+        with self.assertRaises(ex.ExecutorError) as caught:
+            executor.prepare_recipe(
+                ex.ExecutionPlan.from_plan(run.plan), snapshot_dir=str(run.snapshot_dir),
+                limits=limits, recipe=recipe, phase='build',
+                workspace_dir=str(arbitrary))
+        self.assertIn(caught.exception.code,
+                      ('WORKSPACE_UNSAFE', 'WORKSPACE_UNAVAILABLE'))
+        self.assertEqual(runner.calls, [])
+        # A properly marked workspace is accepted and checksum-bound.
+        ws_root = run.run_dir / 'execution' / 'jobs' / 'workspaces'
+        ws_root.parent.mkdir(parents=True, mode=0o700)
+        os.chmod(ws_root.parent, 0o700)
+        os.chmod(run.run_dir / 'execution', 0o700)
+        ws = ej._workspace.BuildWorkspace.create(
+            ws_root, job_id='job-' + 'a' * 32, plan_id=run.plan_id,
+            run_id=run.run_id, owner_token=executor.owner_token)
+        prepared = executor.prepare_recipe(
+            ex.ExecutionPlan.from_plan(run.plan), snapshot_dir=str(run.snapshot_dir),
+            limits=limits, recipe=recipe, phase='build',
+            workspace_dir=str(ws.path))
+        self.assertEqual(prepared.phase, 'build')
+        self.assertEqual(prepared.steps, recipe.commands_for('build', [TEST_ID]))
+        self.assertNotIn('/bin/true', prepared.create_argv)
+        self.assertIn(
+            'type=bind,source=' + str(ws.path.resolve()) + ',target=/work',
+            prepared.create_argv)
+        # Snapshot tampering of the workspace marker blocks before run.
+        os.unlink(ws.marker_path)
+        with self.assertRaises(ex.ExecutorError):
+            executor.prepare_recipe(
+                ex.ExecutionPlan.from_plan(run.plan), snapshot_dir=str(run.snapshot_dir),
+                limits=limits, recipe=recipe, phase='test',
+                workspace_dir=str(ws.path))
+        ws.cleanup()
+
+    def test_real_docker_executor_build_failure_records_failed_step_and_runs_no_test(self):
+        run = self.run_harness()
+        runner = FakeDockerCliRunner()
+        runner.fail_on_prefix = ('cmake', '--build')
+        manager = run.jobs(build_executor=None, test_executor=None,
+                           runner=runner)
+        job = run.submit(manager, finding_ids=('FIND-001',))
+        self.assertEqual(job.status, 'BUILD_FAILED')
+        self.assertEqual(job.code, 'BUILD_FAILED')
+        self.assertFalse(job.ok)
+        self.assertEqual(len(runner.create_commands), 2)
+        self.assertEqual(runner.create_commands[0][:3],
+                         ('cmake', '-S', '/src'))
+        self.assertEqual(runner.create_commands[1],
+                         ('cmake', '--build', '/work/build'))
+        self.assertIsNone(job.test)
+        self.assertEqual(job.attempts, {'total': 1, 'build': 1, 'test': 0})
+        self.assertEqual(job.build['status'], 'EXECUTION_FAILED')
+        self.assertEqual(job.build['exit_code'], 2)
+        self.assertEqual(job.build['commands'][0]['status'], 'COMPLETED')
+        self.assertEqual(job.build['commands'][1]['status'], 'EXECUTION_FAILED')
+        self.assertEqual(job.build['commands'][1]['exit_code'], 2)
+        self.assertEqual(job.build['commands'][1]['cleanup'], 'CLEAN')
+        self.assertEqual(job.workspace_cleanup, 'CLEAN')
+        self.assertEqual(len(set(runner.work_mounts)), 1)
+        self.assertFalse(Path(runner.work_mounts[0]).exists())
+
+
+class _OneShotController:
+    def __init__(self, response, directory):
+        self.response = response
+        self.path = os.path.join(directory, 'rtc-controller.sock')
+        self.received = []
+        self.errors = []
+        self.server = None
+        self.thread = None
+
+    def __enter__(self):
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.server.settimeout(3)
+        self.server.bind(self.path)
+        self.server.listen(1)
+
+        def serve():
+            try:
+                connection, _addr = self.server.accept()
+                with connection:
+                    connection.settimeout(3)
+                    data = b''
+                    while b'\n' not in data and len(data) < 65536:
+                        chunk = connection.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                    self.received.append(data)
+                    response = self.response(data) if callable(self.response) else self.response
+                    connection.sendall(response)
+            except Exception as exc:  # captured for assertion only
+                self.errors.append(exc)
+
+        self.thread = threading.Thread(target=serve, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.thread.join(timeout=4)
+        self.server.close()
+        try:
+            os.unlink(self.path)
+        except OSError:
+            pass
+        return False
+
+
+class CliExecuteCancelTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(force_rmtree, Path(self.temp.name))
+        self.root = Path(self.temp.name).resolve()
+        self.project = self.root / 'project'
+        self.project.mkdir()
+        self.output = self.root / 'output'
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        out = io.StringIO()
+        env_backup = dict(os.environ)
+        os.environ['HOME'] = str(self.home)
+        try:
+            code = rtc.main(['init', '--project', str(self.project),
+                             '--output', str(self.output), '--mode', 'auto'],
+                            stdout=out)
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+        self.assertEqual(code, 0, out.getvalue())
+        reply = json.loads(out.getvalue())
+        self.run_id = reply['run_id']
+        self.workspace = Path(reply['data']['workspace_root'])
+        self.plan_id = 'a' * 64
+
+    def call_rtc(self, argv):
+        out = io.StringIO()
+        with mock.patch.object(socket, 'socket',
+                               side_effect=AssertionError('socket must not be touched')) as sock, \
+                mock.patch.object(subprocess, 'run',
+                                  side_effect=AssertionError('real process forbidden')), \
+                mock.patch.object(subprocess, 'Popen',
+                                  side_effect=AssertionError('real process forbidden')):
+            code = rtc.main(argv, stdout=out)
+            self.assertFalse(sock.called and '--endpoint' not in argv)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        return code, json.loads(lines[0])
+
+    def test_execute_without_controller_returns_structured_unavailable_no_fake_run(self):
+        code, reply = self.call_rtc([
+            'execute', '--plan-id', self.plan_id, '--finding-id', 'FIND-001',
+            '--run', self.run_id, '--project', str(self.project),
+            '--output', str(self.output)])
+        self.assertEqual(code, 3)
+        self.assertFalse(reply['success'])
+        self.assertEqual(reply['run_id'], self.run_id)
+        data = reply['data']
+        self.assertEqual(data['status'], 'UNAVAILABLE')
+        self.assertEqual(data['code'], 'CONTROLLER_UNAVAILABLE')
+        self.assertIs(data['executed'], False)
+        self.assertIs(data['available'], False)
+        self.assertIs(data['ok'], False)
+        self.assertEqual(data['operation'], 'execute')
+        self.assertEqual(reply['errors'][0]['code'], 'CONTROLLER_UNAVAILABLE')
+        # No job registry, ledger or workspace is created by an unavailable
+        # controller.
+        execution = self.workspace / 'runs' / self.run_id / 'execution'
+        self.assertFalse((execution / 'jobs').exists())
+        self.assertFalse((execution / 'ledger.json').exists())
+
+    def test_cancel_without_controller_returns_structured_unavailable_no_side_effect(self):
+        code, reply = self.call_rtc([
+            'cancel', '--plan-id', self.plan_id, '--run', self.run_id,
+            '--project', str(self.project), '--output', str(self.output)])
+        self.assertEqual(code, 3)
+        self.assertFalse(reply['success'])
+        data = reply['data']
+        self.assertEqual(data['status'], 'UNAVAILABLE')
+        self.assertEqual(data['code'], 'CONTROLLER_UNAVAILABLE')
+        self.assertIs(data['executed'], False)
+        self.assertEqual(data['operation'], 'cancel')
+        self.assertEqual(reply['errors'][0]['code'], 'CONTROLLER_UNAVAILABLE')
+
+    def test_execute_and_cancel_send_only_closed_request_fields_to_controller(self):
+        job_reply = {
+            'schema_version': 1, 'controller': 'rtc-recipe-jobs-library',
+            'job_id': 'job-' + '1' * 32, 'run_id': self.run_id,
+            'plan_id': self.plan_id, 'status': 'COMPLETED', 'code': None,
+            'ok': True, 'executed': False, 'executed_real': False,
+            'simulated': True, 'synthetic': False, 'backend': 'docker',
+            'finding_ids': ['FIND-001'], 'associations': [],
+            'recipe_version': 1, 'recipe_commands_digest': 'b' * 64,
+            'workspace_cleanup': 'CLEAN',
+        }
+        wire = (json.dumps(job_reply, sort_keys=True) + '\n').encode('utf-8')
+        with _OneShotController(wire, str(self.root)) as server:
+            out = io.StringIO()
+            code = rtc.main([
+                'execute', '--plan-id', self.plan_id, '--finding-id', 'FIND-001',
+                '--run', self.run_id, '--project', str(self.project),
+                '--output', str(self.output), '--endpoint', server.path],
+                stdout=out)
+            self.assertEqual(code, 0, out.getvalue())
+            reply = json.loads(out.getvalue())
+            self.assertTrue(reply['success'])
+            self.assertEqual(reply['data']['job_id'], job_reply['job_id'])
+            request = json.loads(server.received[0].decode('utf-8'))
+            self.assertEqual(request, {
+                'schema_version': 1, 'operation': 'execute',
+                'plan_id': self.plan_id, 'finding_id': 'FIND-001',
+                'run_id': self.run_id})
+            self.assertEqual(set(request), {
+                'schema_version', 'operation', 'plan_id', 'finding_id',
+                'run_id'})
+            for forbidden in ('command', 'principal', 'grant', 'environment',
+                              'context', 'endpoint', 'executor'):
+                self.assertNotIn(forbidden, request)
+        self.assertEqual(server.errors, [])
+        cancel_reply = {
+            'schema_version': 1, 'ok': True, 'status': 'CANCELED',
+            'code': 'CANCELED', 'executed': False, 'job_id': job_reply['job_id'],
+        }
+        wire = (json.dumps(cancel_reply, sort_keys=True) + '\n').encode('utf-8')
+        with _OneShotController(wire, str(self.root)) as server:
+            out = io.StringIO()
+            code = rtc.main([
+                'cancel', '--plan-id', self.plan_id, '--run', self.run_id,
+                '--project', str(self.project), '--output', str(self.output),
+                '--endpoint', server.path], stdout=out)
+            self.assertEqual(code, 0, out.getvalue())
+            reply = json.loads(out.getvalue())
+            self.assertTrue(reply['success'])
+            self.assertEqual(reply['data']['status'], 'CANCELED')
+            request = json.loads(server.received[0].decode('utf-8'))
+            self.assertEqual(request, {
+                'schema_version': 1, 'operation': 'cancel',
+                'plan_id': self.plan_id, 'run_id': self.run_id})
+            self.assertEqual(set(request), {
+                'schema_version', 'operation', 'plan_id', 'run_id'})
+        self.assertEqual(server.errors, [])
+
+    def test_execute_still_requires_finding_id_and_never_imports_docker(self):
+        out = io.StringIO()
+        code = rtc.main(['execute', '--run', self.run_id,
+                         '--plan-id', self.plan_id], stdout=out)
+        self.assertEqual(code, rtc.EXIT_INPUT)
+        reply = json.loads(out.getvalue())
+        self.assertEqual(reply['errors'][0]['code'], 'BAD_ARGUMENTS')
 
 if __name__ == '__main__':
     unittest.main()

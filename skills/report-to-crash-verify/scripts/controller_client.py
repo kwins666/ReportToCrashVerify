@@ -64,8 +64,13 @@ _ALLOWED_RESPONSE_KEYS = frozenset({
     'executed_real', 'started', 'plan_id', 'intent', 'lease_id', 'job_id',
     'outcome', 'outcome_code', 'exit_code', 'cleanup', 'resource_ids',
     'remaining_resource_ids', 'missing', 'gaps', 'retryable', 'lease_closed',
-    'budget', 'available', 'operation', 'response',
+    'budget', 'available', 'operation', 'response', 'run_id', 'project_id',
+    'recipe_id', 'recipe_version', 'recipe_commands_digest',
+    'workspace_cleanup', 'build_key', 'test_key', 'build', 'test',
+    'attempts', 'finding_ids', 'associations',
 })
+_FINDING_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
+_RUN_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 _MESSAGE_LIMIT = 200
 
 
@@ -249,25 +254,51 @@ class ControllerClient:
             if kwargs:
                 raise ControllerClientError('INVALID_REQUEST', 'status accepts no request fields')
         elif operation == 'execute':
-            if set(kwargs) != {'plan_id', 'intent'}:
-                raise ControllerClientError('INVALID_REQUEST', 'execute requires only plan_id and intent')
-            plan_id = kwargs.get('plan_id')
-            intent = kwargs.get('intent')
-            if (not isinstance(plan_id, str)
-                    or _PLAN_ID_RE.fullmatch(plan_id) is None
-                    or not isinstance(intent, str)
-                    or intent not in ALLOWED_INTENTS):
-                raise ControllerClientError('INVALID_REQUEST', 'execute request fields are invalid')
-            payload['plan_id'] = plan_id
-            payload['intent'] = intent
+            keys = set(kwargs)
+            if keys == {'plan_id', 'intent'}:
+                plan_id = kwargs.get('plan_id')
+                intent = kwargs.get('intent')
+                if (not isinstance(plan_id, str)
+                        or _PLAN_ID_RE.fullmatch(plan_id) is None
+                        or not isinstance(intent, str)
+                        or intent not in ALLOWED_INTENTS):
+                    raise ControllerClientError('INVALID_REQUEST', 'execute request fields are invalid')
+                payload['plan_id'] = plan_id
+                payload['intent'] = intent
+            elif keys in ({'plan_id', 'finding_id'},
+                          {'plan_id', 'finding_id', 'run_id'}):
+                plan_id = kwargs.get('plan_id')
+                finding_id = kwargs.get('finding_id')
+                if (not isinstance(plan_id, str)
+                        or _PLAN_ID_RE.fullmatch(plan_id) is None
+                        or not isinstance(finding_id, str)
+                        or _FINDING_ID_RE.fullmatch(finding_id) is None):
+                    raise ControllerClientError('INVALID_REQUEST', 'execute request fields are invalid')
+                payload['plan_id'] = plan_id
+                payload['finding_id'] = finding_id
+                if 'run_id' in kwargs:
+                    run_id = kwargs.get('run_id')
+                    if (not isinstance(run_id, str)
+                            or _RUN_ID_RE.fullmatch(run_id) is None):
+                        raise ControllerClientError('INVALID_REQUEST', 'execute run_id is invalid')
+                    payload['run_id'] = run_id
+            else:
+                raise ControllerClientError('INVALID_REQUEST', 'execute requires only plan_id and intent or finding_id')
         else:
-            if set(kwargs) != {'plan_id'}:
+            keys = set(kwargs)
+            if keys not in ({'plan_id'}, {'plan_id', 'run_id'}):
                 raise ControllerClientError('INVALID_REQUEST', 'cancel requires only plan_id')
             plan_id = kwargs.get('plan_id')
             if (not isinstance(plan_id, str)
                     or _PLAN_ID_RE.fullmatch(plan_id) is None):
                 raise ControllerClientError('INVALID_REQUEST', 'cancel plan_id is invalid')
             payload['plan_id'] = plan_id
+            if 'run_id' in kwargs:
+                run_id = kwargs.get('run_id')
+                if (not isinstance(run_id, str)
+                        or _RUN_ID_RE.fullmatch(run_id) is None):
+                    raise ControllerClientError('INVALID_REQUEST', 'cancel run_id is invalid')
+                payload['run_id'] = run_id
         return payload
 
     def request(self, operation, **kwargs):
@@ -376,6 +407,20 @@ class ControllerClient:
             return None
         if 'simulated' in payload and type(payload['simulated']) is not bool:
             return None
+        for key in ('finding_ids', 'associations', 'missing', 'gaps',
+                    'resource_ids', 'remaining_resource_ids'):
+            if key in payload and not isinstance(payload[key], list):
+                return None
+        for key in ('build', 'test', 'attempts', 'budget'):
+            if key in payload and payload[key] is not None and not isinstance(payload[key], dict):
+                return None
+        for key in ('run_id', 'project_id', 'recipe_id', 'build_key',
+                    'test_key', 'workspace_cleanup'):
+            if key in payload and payload[key] is not None and not isinstance(payload[key], str):
+                return None
+        for key in ('recipe_version', 'exit_code'):
+            if key in payload and payload[key] is not None and type(payload[key]) is not int:
+                return None
         return payload
 
     def status(self):
@@ -384,8 +429,20 @@ class ControllerClient:
     def execute(self, plan_id, intent):
         return self.request('execute', plan_id=plan_id, intent=intent)
 
+    def execute_job(self, plan_id, finding_id, run_id=None):
+        fields = {'plan_id': plan_id, 'finding_id': finding_id}
+        if run_id is not None:
+            fields['run_id'] = run_id
+        return self.request('execute', **fields)
+
     def cancel(self, plan_id):
         return self.request('cancel', plan_id=plan_id)
+
+    def cancel_job(self, plan_id, run_id=None):
+        fields = {'plan_id': plan_id}
+        if run_id is not None:
+            fields['run_id'] = run_id
+        return self.request('cancel', **fields)
 
 
 _USAGE = 'usage: controller_client.py {status|execute|cancel} [--endpoint PATH] [--plan-id ID] [--intent NAME] [--timeout SECONDS]'

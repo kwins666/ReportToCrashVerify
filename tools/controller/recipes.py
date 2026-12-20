@@ -17,6 +17,7 @@ and real CMake/CTest execution are NOT_RUN by the offline suite.
 from __future__ import annotations
 
 import copy
+import hashlib
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -248,6 +249,29 @@ class Recipe:
             'environment': _plain(self.environment),
             'collectors': _plain(self.collectors),
         }
+
+    def commands_digest(self):
+        """Return a canonical digest binding recipe version and fixed argv.
+
+        The digest covers everything that determines what actually runs in
+        the isolated containers: the adapter, version, configure/build steps
+        and every per-test CTest step.  Cache identities include it so that
+        changing either version or a command invalidates old build/test keys.
+        """
+        body = {
+            'schema_version': self.schema_version,
+            'recipe_id': self.recipe_id,
+            'version': self.version,
+            'adapter': self.adapter,
+            'build_steps': [list(step) for step in self.build_steps],
+            'tests': [{
+                'id': item.test_id,
+                'ctest_name': item.ctest_name,
+                'test_steps': [list(step) for step in item.test_steps],
+            } for item in self.tests],
+        }
+        return hashlib.sha256(
+            _execution_plan._canonical_bytes(body)).hexdigest()
 
     def as_dict(self):
         return {

@@ -202,6 +202,12 @@ class PreparedJob:
     container_name: str
     create_argv: tuple
     fixed_command: tuple
+    # Recipe-aware phase preparation (Task 6) adds the fixed ordered argv
+    # tuple for every step of one build/test phase.  Task-5 single-command
+    # jobs leave these at their backward-compatible defaults.
+    steps: tuple = ()
+    phase: str | None = None
+    workspace_dir: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.backend, str) or not self.backend
@@ -218,6 +224,18 @@ class PreparedJob:
         if type(self.fixed_command) is not tuple or any(
                 not isinstance(item, str) or '\x00' in item
                 for item in self.fixed_command):
+            raise ExecutorError(INVALID_PREPARED_JOB, 'prepared job is invalid')
+        if type(self.steps) is not tuple or any(
+                type(step) is not tuple or not step or any(
+                    not isinstance(token, str) or not token or '\x00' in token
+                    or len(token) > 256 for token in step)
+                for step in self.steps):
+            raise ExecutorError(INVALID_PREPARED_JOB, 'prepared job is invalid')
+        if self.phase is not None and self.phase not in ('build', 'test'):
+            raise ExecutorError(INVALID_PREPARED_JOB, 'prepared job is invalid')
+        if self.workspace_dir is not None and (
+                not isinstance(self.workspace_dir, str)
+                or not self.workspace_dir or '\x00' in self.workspace_dir):
             raise ExecutorError(INVALID_PREPARED_JOB, 'prepared job is invalid')
 
     def public_dict(self):

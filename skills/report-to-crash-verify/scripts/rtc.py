@@ -92,6 +92,9 @@ ERROR_EXIT_CODES = {
     'MISSING_MATERIAL': EXIT_STATE,
     'IO_ERROR': EXIT_IO,
     'INTERNAL_ERROR': EXIT_INTERNAL,
+    'CONTROLLER_UNAVAILABLE': EXIT_STATE,
+    'CONTROLLER_PROTOCOL_ERROR': EXIT_STATE,
+    'EXECUTION_BLOCKED': EXIT_STATE,
 }
 
 MAX_ERROR_MESSAGE = 200
@@ -328,6 +331,67 @@ def _plan_handler(args):
     return response(data, run_id=data.get('run_id'))
 
 
+def _controller_operation(args, operation):
+    """Submit one closed execute/cancel request to the trusted controller.
+
+    The CLI never executes a recipe, starts Docker or fabricates an approval.
+    It forwards only validated plan/finding/run identifiers over the local
+    controller endpoint through ControllerClient.  Without a configured
+    endpoint (or when the controller is absent) the structured UNAVAILABLE
+    result is returned with no fallback execution.
+    """
+    from controller_client import ControllerClient, ControllerClientError
+
+    context = None
+    try:
+        from run_store import locate_run
+        context = locate_run(
+            project=args.project, output=args.output, run_id=args.run)
+    except CommandError:
+        if args.endpoint is not None:
+            raise
+        # No controller is configured: return the structured unavailable
+        # result even when local run resolution is unavailable.
+        context = None
+    run_id = context.get('run_id') if isinstance(context, Mapping) else args.run
+    workspace_root = (context.get('workspace_root')
+                      if isinstance(context, Mapping) else None)
+    try:
+        client = ControllerClient(args.endpoint, workspace_root=workspace_root)
+        if operation == 'execute':
+            result = client.execute_job(
+                args.plan_id, args.finding_id, run_id=run_id)
+        else:
+            result = client.cancel_job(args.plan_id, run_id=run_id)
+    except ControllerClientError as exc:
+        data = {
+            'schema_version': 1, 'ok': False, 'status': 'ERROR',
+            'code': exc.code, 'available': False, 'executed': False,
+            'operation': operation, 'response': None,
+        }
+        return response(data, run_id=run_id, errors=[error_item(
+            'BAD_ARGUMENTS', 'controller request or endpoint is invalid')])
+    if result.get('status') == 'UNAVAILABLE':
+        return response(result, run_id=run_id, errors=[error_item(
+            'CONTROLLER_UNAVAILABLE', 'trusted controller is unavailable')])
+    if result.get('status') == 'ERROR':
+        return response(result, run_id=run_id, errors=[error_item(
+            'CONTROLLER_PROTOCOL_ERROR',
+            'controller response was not trustworthy')])
+    if result.get('ok') is not True:
+        return response(result, run_id=run_id, errors=[error_item(
+            'EXECUTION_BLOCKED', 'controller did not complete the execution request')])
+    return response(result, run_id=run_id)
+
+
+def _execute_handler(args):
+    return _controller_operation(args, 'execute')
+
+
+def _cancel_handler(args):
+    return _controller_operation(args, 'cancel')
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -527,6 +591,46 @@ def build_parser() -> RtcArgumentParser:
         choices=('quick', 'standard', 'deep'),
         help='approved resource/test tier: quick, standard or deep')
     plan_parser.set_defaults(handler=_plan_handler)
+
+    execute_parser = commands.add_parser(
+        'execute',
+        help='submit one approved plan/finding to the trusted controller',
+        description=(
+            'Forward only the validated plan ID, existing finding ID and run '
+            'identity to the configured local controller endpoint through '
+            'ControllerClient. This command never runs Docker or a recipe '
+            'locally, never approves itself, and returns a structured '
+            'UNAVAILABLE result with no fallback execution when no controller '
+            'is reachable. Trusted recipe commands are fixed by the '
+            'controller.'))
+    add_common_arguments(execute_parser)
+    execute_parser.add_argument(
+        '--plan-id', dest='plan_id', metavar='ID', required=True,
+        help='immutable engineering test plan content ID')
+    execute_parser.add_argument(
+        '--finding-id', dest='finding_id', metavar='ID', required=True,
+        help='existing finding identifier such as FIND-001')
+    execute_parser.add_argument(
+        '--endpoint', metavar='PATH', default=None,
+        help='trusted controller local Unix-domain socket outside the workspace')
+    execute_parser.set_defaults(handler=_execute_handler)
+
+    cancel_parser = commands.add_parser(
+        'cancel',
+        help='request cancellation of one plan job from the trusted controller',
+        description=(
+            'Forward only the validated plan ID and run identity to the '
+            'configured local controller endpoint through ControllerClient. '
+            'Unknown plans or an absent controller return structured results; '
+            'no local process or fallback execution is started.'))
+    add_common_arguments(cancel_parser)
+    cancel_parser.add_argument(
+        '--plan-id', dest='plan_id', metavar='ID', required=True,
+        help='immutable engineering test plan content ID')
+    cancel_parser.add_argument(
+        '--endpoint', metavar='PATH', default=None,
+        help='trusted controller local Unix-domain socket outside the workspace')
+    cancel_parser.set_defaults(handler=_cancel_handler)
     return parser
 
 

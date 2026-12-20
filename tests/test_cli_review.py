@@ -12,6 +12,7 @@ import cli_review
 import state
 from intake import validate_document, validate_verdict
 from observations import record_observation
+from test_crash_stack import valid_case as crash_stack_valid_case
 
 
 def sha256_hex(data):
@@ -1228,6 +1229,153 @@ class VerdictTrustTests(ReviewCliTestCase):
         validate_verdict(doc)
         self.assertIn('evidence/STATIC-002/record.json', doc['refs'])
         self.assertNotIn('evidence/STATIC-001/record.json', doc['refs'])
+
+
+class CrashStackArchiveTests(ReviewCliTestCase):
+    def crash_stack_record(self, *, total_frames=40, record_id='DYNAMIC-001',
+                           observation=None, coverage='full'):
+        crash_stack, _, artifacts = crash_stack_valid_case(total_frames)
+        self.write_input('logs/run.txt', artifacts['logs/asan.log'])
+        crash_stack['source_log_ref'] = 'logs/run.txt'
+        if observation is None:
+            observation = record_observation(
+                'COMPLETED', 1, 'COMPLETED', True, True)
+        record = self.dynamic_record(
+            observation, record_id=record_id, coverage=coverage)
+        record['dynamic']['crash_stack'] = crash_stack
+        return record
+
+    @staticmethod
+    def alter_last(text):
+        return text[:-1] + ('X' if text[-1] != 'X' else 'Y')
+
+    def test_valid_crash_stack_archives_and_reloads(self):
+        run_dir = self.init_with_finding()
+        record = self.crash_stack_record()
+        out = self.evidence(record)
+        self.assertEqual(out['data']['kind'], 'dynamic')
+
+        archived = self.read_json(
+            run_dir / 'evidence/DYNAMIC-001/record.json')
+        self.assertEqual(archived['dynamic']['crash_stack'],
+                         record['dynamic']['crash_stack'])
+        loaded = cli_review.load_archived_record(run_dir, 'DYNAMIC-001')
+        self.assertEqual(
+            loaded['record']['dynamic']['crash_stack'],
+            record['dynamic']['crash_stack'])
+        validated = self.call('validate')
+        self.assertTrue(validated['data']['valid'])
+        self.assertEqual(validated['data']['errors'], [])
+
+    def test_invalid_crash_stack_is_rejected_before_any_write(self):
+        run_dir = self.init_with_finding()
+        before = self.tree_hashes(self.workspace)
+        bad = self.crash_stack_record(record_id='DYNAMIC-BAD')
+        bad['dynamic']['crash_stack']['head_frames'][0] = self.alter_last(
+            bad['dynamic']['crash_stack']['head_frames'][0])
+
+        out = self.evidence(bad, name='bad-crash-stack.json', code=2)
+        self.assertEqual(out['errors'][0]['code'], 'BAD_ARGUMENTS')
+        self.assertIn('crash_stack provenance', out['errors'][0]['message'])
+        self.assertIn('head frame 0', out['errors'][0]['message'])
+        self.assertFalse((run_dir / 'evidence/DYNAMIC-BAD').exists())
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+
+    def test_non_reproduced_or_control_crash_stacks_are_rejected(self):
+        run_dir = self.init_with_finding()
+        before = self.tree_hashes(self.workspace)
+        cases = (
+            ('NOT_REPRODUCED',
+             record_observation('COMPLETED', 0, 'COMPLETED', True, False),
+             'full'),
+            ('NOT_COVERED',
+             record_observation('COMPLETED', 0, 'COMPLETED', False, False),
+             'uncovered'),
+            ('INCONCLUSIVE',
+             record_observation('COMPLETED', 0, 'COMPLETED', False, True),
+             'uncovered'),
+        )
+        for record_id, observation, coverage in cases:
+            with self.subTest(record_id=record_id):
+                record = self.crash_stack_record(
+                    record_id=record_id, observation=observation,
+                    coverage=coverage)
+                self.assertNotEqual(
+                    record['dynamic']['dynamic_verdict'], 'REPRODUCED')
+                out = self.evidence(
+                    record, name=f'{record_id.lower()}.json', code=2)
+                self.assertEqual(out['errors'][0]['code'], 'BAD_ARGUMENTS')
+                self.assertIn('crash_stack provenance',
+                              out['errors'][0]['message'])
+                self.assertFalse(
+                    (run_dir / 'evidence' / record_id).exists())
+                self.assertEqual(self.tree_hashes(self.workspace), before)
+
+    def test_dynamic_record_without_crash_stack_still_archives(self):
+        run_dir = self.init_with_finding()
+        record = self.dynamic_record(record_observation(
+            'COMPLETED', 1, 'COMPLETED', True, True))
+        out = self.evidence(record)
+        self.assertEqual(out['data']['kind'], 'dynamic')
+        archived = self.read_json(
+            run_dir / 'evidence/DYNAMIC-001/record.json')
+        self.assertNotIn('crash_stack', archived['dynamic'])
+        loaded = cli_review.load_archived_record(run_dir, 'DYNAMIC-001')
+        self.assertNotIn('crash_stack', loaded['record']['dynamic'])
+
+    def test_tampered_archived_crash_stack_is_invalid_on_reload(self):
+        run_dir = self.init_with_finding()
+        record = self.crash_stack_record()
+        out = self.evidence(record)
+        self.assertEqual(out['data']['kind'], 'dynamic')
+        archive = run_dir / 'evidence/DYNAMIC-001'
+
+        # Untouched archived bytes validate before any rewrite.
+        self.assertTrue(
+            cli_review._inspect_archive(run_dir, 'DYNAMIC-001')['valid'])
+        loaded = cli_review.load_archived_record(run_dir, 'DYNAMIC-001')
+        self.assertEqual(
+            loaded['record']['dynamic']['crash_stack'],
+            record['dynamic']['crash_stack'])
+
+        # Positive control: a self-consistent canonical rewrite of the same
+        # record and manifest still passes all pre-existing archive checks.
+        original = self.read_json(archive / 'record.json')
+        self.rewrite_archive_record(run_dir, 'DYNAMIC-001', original)
+        self.assertEqual(
+            (archive / 'manifest.json').read_bytes(),
+            state._serialize(self.read_json(archive / 'manifest.json')))
+        self.assertTrue(
+            cli_review._inspect_archive(run_dir, 'DYNAMIC-001')['valid'])
+
+        tampered = self.read_json(archive / 'record.json')
+        tampered['dynamic']['crash_stack']['head_frames'][0] = (
+            self.alter_last(
+                tampered['dynamic']['crash_stack']['head_frames'][0]))
+        record_bytes, manifest_bytes = self.rewrite_archive_record(
+            run_dir, 'DYNAMIC-001', tampered)
+        manifest = self.read_json(archive / 'manifest.json')
+        self.assertEqual(manifest['record_sha256'],
+                         sha256_hex(record_bytes))
+        self.assertEqual(manifest['record_size'], len(record_bytes))
+        self.assertEqual(
+            (archive / 'manifest.json').read_bytes(),
+            state._serialize(manifest))
+        self.assertEqual(
+            [item['ref'] for item in manifest['refs']], ['logs/run.txt'])
+        self.assertEqual(
+            (run_dir / manifest['refs'][0]['blob_ref']).read_bytes(),
+            (self.inputs / 'logs/run.txt').read_bytes())
+
+        inspected = cli_review._inspect_archive(run_dir, 'DYNAMIC-001')
+        self.assertFalse(inspected['valid'])
+        self.assertEqual(inspected['kind'], 'dynamic')
+        self.assertEqual(
+            inspected['record']['dynamic']['crash_stack'],
+            tampered['dynamic']['crash_stack'])
+        with self.assertRaises(ValueError):
+            cli_review.load_archived_record(run_dir, 'DYNAMIC-001')
+        self.assertEqual(cli_review.list_archived_records(run_dir), [])
 
 
 class IndependentReviewBindingTests(ReviewCliTestCase):

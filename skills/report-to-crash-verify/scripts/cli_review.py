@@ -313,6 +313,7 @@ from pathlib import Path
 
 from jsonschema.exceptions import ValidationError
 
+import crash_stack
 import intake
 import observations
 import run_store
@@ -959,6 +960,7 @@ def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
     if stat.S_ISLNK(blob_info.st_mode) or not stat.S_ISDIR(blob_info.st_mode):
         return False
     total = 0
+    artifacts = {}
     for entry in refs:
         if not isinstance(entry, dict) or set(entry) != _MANIFEST_REF_KEYS:
             return False
@@ -980,6 +982,12 @@ def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
             return False
         if (not blob or len(blob) != entry['size']
                 or _sha256_hex(blob) != entry['sha256']):
+            return False
+        artifacts[entry['ref']] = blob
+    if kind == 'dynamic':
+        try:
+            crash_stack.validate_record_crash_stack(record, artifacts)
+        except (ValueError, TypeError, KeyError, UnicodeError):
             return False
     if execution_provenance is not None:
         try:
@@ -1566,6 +1574,11 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
         record_id = record['id']
         refs = _normalized_refs(record, kind)
         artifacts = _read_artifacts(base, refs)
+        try:
+            crash_stack.validate_record_crash_stack(
+                record, dict(artifacts))
+        except ValueError as exc:
+            _bad(str(exc))
         try:
             record_bytes = _serialize_bytes(record)
         except (TypeError, ValueError, UnicodeError, RecursionError):

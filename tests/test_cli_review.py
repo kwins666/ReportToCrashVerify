@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 
 from cli_support import SCRIPTS, call, call_script, invoke, reply_from
+import cli_reports
 import cli_review
 import state
 from intake import validate_document, validate_verdict
@@ -1376,6 +1377,206 @@ class CrashStackArchiveTests(ReviewCliTestCase):
         with self.assertRaises(ValueError):
             cli_review.load_archived_record(run_dir, 'DYNAMIC-001')
         self.assertEqual(cli_review.list_archived_records(run_dir), [])
+
+
+class CrashStackProjectionTests(ReviewCliTestCase):
+    def crash_stack_for_run(self, *, total_frames=40):
+        crash_stack, _, artifacts = crash_stack_valid_case(total_frames)
+        self.write_input('logs/run.txt', artifacts['logs/asan.log'])
+        crash_stack['source_log_ref'] = 'logs/run.txt'
+        return crash_stack
+
+    def reproduced_record_with_crash_stack(self, *, record_id='DYNAMIC-001',
+                                           total_frames=40):
+        record = self.dynamic_record(
+            record_observation('COMPLETED', 1, 'COMPLETED', True, True),
+            record_id=record_id)
+        record['dynamic']['crash_stack'] = self.crash_stack_for_run(
+            total_frames=total_frames)
+        return record
+
+    def archive_confirmed_pair_with_crash_stack(self):
+        dynamic = self.reproduced_record_with_crash_stack()
+        self.archive_pair(static=self.static_record(), dynamic=dynamic)
+        return dynamic
+
+    def summary_row(self, run_dir, finding_id='FIND-001'):
+        envelope = self.read_json(Path(run_dir) / 'reports/summary.json')
+        return next(row for row in envelope['rows']
+                    if row['id'] == finding_id)
+
+    def test_confirmed_report_projects_exact_reviewed_crash_stack(self):
+        run_dir = self.init_with_finding()
+        dynamic = self.archive_confirmed_pair_with_crash_stack()
+
+        resolved = self.call('verdict', 'FIND-001')
+        self.assertEqual(resolved['data']['status'], 'FINAL')
+        self.assertEqual(resolved['data']['verdict'], 'CONFIRMED')
+        self.assertEqual(resolved['data']['basis'], 'BOTH')
+        reported = self.call('report', '--locale', 'zh-CN')
+        self.assertTrue(reported['data']['complete'])
+
+        row = self.summary_row(run_dir)
+        expected = dynamic['dynamic']['crash_stack']
+        self.assertEqual(row['crash_stack'], expected)
+        self.assertEqual(len(row['crash_stack']['head_frames']), 20)
+        self.assertEqual(len(row['crash_stack']['tail_frames']), 10)
+        self.assertEqual(row['crash_stack']['total_frames'], 40)
+        self.assertEqual(row['crash_stack']['omitted_frames'], 10)
+        self.assertEqual(row['crash_stack']['source_spans'],
+                         expected['source_spans'])
+
+        verdict_path = run_dir / 'findings/FIND-001/verdict.json'
+        verdict_doc = self.read_json(verdict_path)
+        self.assertEqual(row['evidence_record_ids'],
+                         verdict_doc['extensions']['evidence_record_ids'])
+        self.assertEqual(row['evidence_refs'], verdict_doc['refs'])
+        self.assertEqual(row['verdict_ref'], 'findings/FIND-001/verdict.json')
+        self.assertEqual(row['verdict_sha256'],
+                         sha256_hex(verdict_path.read_bytes()))
+
+        # Only the reviewed structured excerpt was copied, never surrounding
+        # raw-log lines or omitted frames.
+        summary_text = (
+            run_dir / 'reports/summary.json').read_text('utf-8')
+        self.assertNotIn('unrelated preamble', summary_text)
+        self.assertNotIn('unrelated callback', summary_text)
+        self.assertNotIn('synthetic_frame_20', summary_text)
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_incomplete_and_non_confirmed_rows_never_expose_crash_stack(self):
+        run_dir = self.init_with_finding()
+        dynamic = self.archive_confirmed_pair_with_crash_stack()
+
+        reported = self.call('report')
+        row = self.summary_row(run_dir)
+        self.assertFalse(reported['data']['complete'])
+        self.assertNotIn('final_verdict', row)
+        self.assertNotIn('crash_stack', row)
+
+        state_doc = self.read_json(run_dir / 'state.json')
+        finding = self.read_json(run_dir / 'findings/FIND-001/finding.json')
+        finding_state = state_doc['findings']['FIND-001']
+        candidate = dynamic['dynamic']['crash_stack']
+
+        for verdict_value in ('LIKELY_TRUE', 'INCONCLUSIVE', 'REVIEW', None):
+            with self.subTest(verdict=verdict_value):
+                verdict = (None if verdict_value is None
+                           else {'verdict': verdict_value})
+                projected = cli_reports._project_row(
+                    finding, finding_state, verdict,
+                    crash_stack=candidate)
+                self.assertNotIn('crash_stack', projected)
+
+        rows = cli_reports._build_rows(
+            state_doc, {'FIND-001': finding},
+            {'FIND-001': {'doc': {'verdict': 'LIKELY_TRUE'},
+                          'sha256': 'a' * 64}},
+            trusted_crash_stacks={'FIND-001': candidate})
+        self.assertNotIn('crash_stack', rows[0])
+
+        # A confirmed verdict without a supplied candidate must not derive the
+        # excerpt from the verdict or any other field.
+        confirmed_without_candidate = cli_reports._project_row(
+            finding, finding_state,
+            {'verdict': 'CONFIRMED', 'crash_stack': candidate,
+             'extensions': {'crash_stack': candidate}},
+            crash_stack=None)
+        self.assertNotIn('crash_stack', confirmed_without_candidate)
+
+        confirmed = cli_reports._project_row(
+            finding, finding_state, {'verdict': 'CONFIRMED'},
+            crash_stack=candidate)
+        self.assertEqual(confirmed['crash_stack'], candidate)
+        self.assertIsNot(confirmed['crash_stack'], candidate)
+
+    def test_replacing_dynamic_branch_removes_old_excerpt_after_reverdict(self):
+        run_dir = self.init_with_finding()
+        old = self.archive_confirmed_pair_with_crash_stack()
+        self.assertEqual(
+            self.call('verdict', 'FIND-001')['data']['verdict'], 'CONFIRMED')
+        self.call('report', '--locale', 'zh-CN')
+        self.assertEqual(self.summary_row(run_dir)['crash_stack'],
+                         old['dynamic']['crash_stack'])
+
+        replacement = self.dynamic_record(
+            record_observation('COMPLETED', 1, 'COMPLETED', True, True),
+            record_id='DYNAMIC-002')
+        archived = self.evidence(replacement)
+        self.assertEqual(archived['data']['id'], 'DYNAMIC-002')
+        self.assertEqual(archived['data']['kind'], 'dynamic')
+
+        resolved = self.call('verdict', 'FIND-001')
+        self.assertEqual(resolved['data']['status'], 'FINAL')
+        self.assertEqual(resolved['data']['verdict'], 'CONFIRMED')
+        self.assertEqual(resolved['data']['record_ids']['dynamic'],
+                         'DYNAMIC-002')
+        reported = self.call('report', '--locale', 'zh-CN')
+        self.assertTrue(reported['data']['complete'])
+
+        row = self.summary_row(run_dir)
+        self.assertNotIn('crash_stack', row)
+        self.assertEqual(row['evidence_record_ids']['dynamic'], 'DYNAMIC-002')
+
+        verdict_doc = self.read_json(
+            run_dir / 'findings/FIND-001/verdict.json')
+        self.assertEqual(
+            verdict_doc['extensions']['evidence_record_ids']['dynamic'],
+            'DYNAMIC-002')
+        self.assertNotIn('evidence/DYNAMIC-001/record.json',
+                         verdict_doc['refs'])
+        self.assertTrue(
+            (run_dir / 'evidence/DYNAMIC-001/record.json').is_file())
+        state_doc = self.read_json(run_dir / 'state.json')
+        dynamic_stage = state_doc['findings']['FIND-001']['stages']['dynamic']
+        self.assertEqual(dynamic_stage['evidence']['record_id'],
+                         'DYNAMIC-002')
+        self.assertIn(
+            'DYNAMIC-001',
+            [entry.get('record_id')
+             for entry in dynamic_stage.get('history', [])])
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_repeated_report_is_idempotent_and_tampered_excerpt_is_stale(self):
+        run_dir = self.init_with_finding()
+        dynamic = self.archive_confirmed_pair_with_crash_stack()
+        self.call('verdict', 'FIND-001')
+        first = self.call('report')
+        self.assertTrue(first['data']['complete'])
+        summary_path = run_dir / 'reports/summary.json'
+        first_bytes = summary_path.read_bytes()
+
+        again = self.call('report')
+        self.assertFalse(again['data']['changed'])
+        self.assertEqual(summary_path.read_bytes(), first_bytes)
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+        document = self.read_json(summary_path)
+        row = next(row for row in document['rows']
+                   if row['id'] == 'FIND-001')
+        self.assertEqual(row['crash_stack'],
+                         dynamic['dynamic']['crash_stack'])
+        row['crash_stack']['head_frames'][0] = (
+            row['crash_stack']['head_frames'][0] + ' TAMPERED')
+        summary_path.write_bytes(
+            (json.dumps(document, ensure_ascii=False, indent=2,
+                        sort_keys=True) + '\n').encode('utf-8'))
+
+        validated = self.call('validate', code=3)
+        self.assertFalse(validated['data']['valid'])
+        errors = validated['data']['errors']
+        self.assertIn('REPORT_ARTIFACT_MISMATCH',
+                      {error['code'] for error in errors})
+        self.assertTrue(any(
+            error['check'] == 'report.freshness'
+            and error['code'] == 'REPORT_STALE' for error in errors))
+
+        regenerated = self.call('report')
+        self.assertTrue(regenerated['data']['changed'])
+        self.assertEqual(summary_path.read_bytes(), first_bytes)
+        self.assertEqual(self.summary_row(run_dir)['crash_stack'],
+                         dynamic['dynamic']['crash_stack'])
+        self.assertTrue(self.call('validate')['data']['valid'])
 
 
 class IndependentReviewBindingTests(ReviewCliTestCase):

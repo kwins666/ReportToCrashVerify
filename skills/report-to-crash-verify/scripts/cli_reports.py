@@ -119,6 +119,7 @@ PUBLIC_ROW_FIELDS = (
     'static_verdict', 'dynamic_verdict', 'static_status', 'dynamic_status',
     'review_reasons', 'evidence_record_ids', 'review_record_ids',
     'evidence_refs', 'verdict_ref', 'verdict_sha256', 'description',
+    'crash_stack',
 )
 _LOCATION_FIELDS = ('path', 'function', 'start_line', 'start_column',
                     'end_line', 'end_column', 'role')
@@ -277,14 +278,16 @@ def _stage_statuses(finding_state):
 
 
 def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
-                 include_description=False):
+                 include_description=False, crash_stack=None):
     """Project only allowlisted public fields from finding + trusted verdict.
 
     ``verdict`` must be the validated, byte-pinned final verdict document or
     ``None`` for an incomplete row.  Nothing in this function falls back from
     ``basis`` to ``confirmation_type``: when there is no trusted verdict both
     count columns stay absent so ``report.render`` counts the primary as
-    incomplete.
+    incomplete.  ``crash_stack`` is supplied by the caller from the current
+    verdict-bound evidence archive and is projected only for a trusted
+    ``CONFIRMED`` verdict; it is never derived from other fields.
     """
     classification = finding.get('classification')
     if not isinstance(classification, Mapping):
@@ -334,11 +337,15 @@ def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
             'verdict_ref': cli_review._verdict_ref(finding['id']),
             'verdict_sha256': verdict_sha256,
         })
+        if (isinstance(verdict, Mapping)
+                and verdict.get('verdict') == 'CONFIRMED'
+                and crash_stack is not None):
+            row['crash_stack'] = copy.deepcopy(crash_stack)
     return row
 
 
 def _build_rows(state_doc, finding_docs, trusted_verdicts,
-                include_description=False):
+                include_description=False, trusted_crash_stacks=None):
     rows = []
     for finding_id in _ordered_ids(state_doc):
         finding = finding_docs.get(finding_id)
@@ -347,10 +354,13 @@ def _build_rows(state_doc, finding_docs, trusted_verdicts,
         verdict_info = trusted_verdicts.get(finding_id)
         verdict = verdict_info['doc'] if verdict_info is not None else None
         sha = verdict_info['sha256'] if verdict_info is not None else None
+        crash_stack = (trusted_crash_stacks.get(finding_id)
+                       if trusted_crash_stacks is not None else None)
         rows.append(_project_row(
             finding, state_doc['findings'][finding_id], verdict,
             verdict_sha256=sha,
-            include_description=include_description))
+            include_description=include_description,
+            crash_stack=crash_stack))
     return rows
 
 
@@ -484,6 +494,7 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
     archive_map = _inspect_archives(run_dir, add)
     by_finding = {}
     trusted_verdicts = {}
+    trusted_crash_stacks = {}
     report_invalid = set()
 
     def check_branch(finding_id, finding, stage, record):
@@ -836,6 +847,30 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
             trusted_verdicts[finding_id] = {
                 'doc': verdict_doc, 'sha256': judge_info['verdict_sha256'],
             }
+            if verdict_doc.get('verdict') == 'CONFIRMED':
+                extensions = verdict_doc.get('extensions')
+                evidence_ids = (extensions.get('evidence_record_ids')
+                                if isinstance(extensions, Mapping) else None)
+                bound_id = (evidence_ids.get('dynamic')
+                            if isinstance(evidence_ids, Mapping) else None)
+                dynamic_branch = branches.get('dynamic')
+                archive = (archive_map.get(bound_id)
+                           if isinstance(bound_id, str) else None)
+                if (isinstance(bound_id, str)
+                        and isinstance(dynamic_branch, Mapping)
+                        and dynamic_branch.get('resolved') is True
+                        and dynamic_branch.get('record_id') == bound_id
+                        and isinstance(archive, Mapping)
+                        and archive.get('valid') is True
+                        and archive.get('kind') == 'dynamic'):
+                    record_doc = archive.get('record')
+                    dynamic_doc = (record_doc.get('dynamic')
+                                   if isinstance(record_doc, Mapping) else None)
+                    candidate = (dynamic_doc.get('crash_stack')
+                                 if isinstance(dynamic_doc, Mapping)
+                                 else None)
+                    if isinstance(candidate, Mapping):
+                        trusted_crash_stacks[finding_id] = candidate
 
     # History must stay confined; branch history pins must still match valid
     # archives and judge history points at content-addressed verdict bodies.
@@ -940,7 +975,8 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
            for fid in state_doc['findings']):
         rows = _build_rows(
             state_doc, loaded_findings, trusted_verdicts,
-            include_description=include_description)
+            include_description=include_description,
+            trusted_crash_stacks=trusted_crash_stacks)
     verdict_sha_map = {
         fid: (trusted_verdicts[fid]['sha256']
               if fid in trusted_verdicts else None)

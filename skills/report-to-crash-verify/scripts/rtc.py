@@ -314,6 +314,20 @@ def _fingerprint_handler(args):
     return response(data, run_id=data.get('run_id'))
 
 
+def _history_handler(args):
+    from cli_history import import_history, list_history
+    if args.action == 'import':
+        if not args.file:
+            raise CommandError('BAD_ARGUMENTS', 'history import requires --file')
+        data = import_history(file_path=args.file, project=args.project,
+                              output=args.output, run_id=args.run)
+    else:
+        from run_store import locate_run
+        context = locate_run(project=args.project, output=args.output, run_id=args.run)
+        data = {'run_id': context['run_id'], 'records': list_history(context['run_dir'])}
+    return response(data, run_id=data.get('run_id'))
+
+
 def _plan_handler(args):
     from execution_plan import plan_run
 
@@ -573,6 +587,13 @@ def build_parser() -> RtcArgumentParser:
         choices=('show', 'bind', 'refresh'),
         help='show (default), bind or refresh the run baseline')
     fingerprint_parser.set_defaults(handler=_fingerprint_handler)
+
+    history_parser = commands.add_parser(
+        'history', help='inspect or import isolated historical evidence; never a current dynamic result')
+    add_common_arguments(history_parser)
+    history_parser.add_argument('action', choices=('import', 'list'))
+    history_parser.add_argument('--file', metavar='PATH', default=None)
+    history_parser.set_defaults(handler=_history_handler)
 
     plan_parser = commands.add_parser(
         'plan',

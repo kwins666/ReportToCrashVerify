@@ -1477,6 +1477,12 @@ def validate_run(project=None, output=None, run_id=None, *, cwd=None,
         return data
 
     run_dir = Path(run_dir)
+    try:
+        import cli_history
+        cli_history.validate_history(run_dir, add)
+    except Exception:
+        add('history.integrity', 'HISTORY_INDEX_UNSAFE',
+            'historical evidence could not be validated')
     state_value, problem = _load_json_file(run_dir / 'state.json')
     state_doc = None
     if problem is not None:

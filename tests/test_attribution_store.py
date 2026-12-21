@@ -652,6 +652,84 @@ class AttributionStoreTest(unittest.TestCase):
         for forbidden in ('EV-REVIEW', 'EV-LIMIT', 'evidence/'):
             self.assertNotIn(forbidden.encode('utf-8'), raw)
 
+    def test_blind_bundle_infers_omitted_kind_for_static_and_dynamic(self):
+        run_dir = self.new_run('omitted-kind', with_static=False)
+        static = static_evidence('EV-STATIC-OMIT')
+        static.pop('kind')
+        self.put_evidence(run_dir, static)
+        dynamic = dynamic_evidence('EV-DYNAMIC-OMIT')
+        dynamic.pop('kind')
+        self.put_evidence(run_dir, dynamic)
+        record = attribution_store.blind_bundle_record(run_dir, FINDING_ID)
+        bundle = record['bundle']
+        mapping = record['mapping']
+        evidence = {item['kind']: item for item in bundle['evidence']}
+        self.assertEqual({'static', 'dynamic'}, set(evidence))
+        self.assertIn('static', evidence['static'])
+        self.assertNotIn('dynamic', evidence['static'])
+        self.assertIn('dynamic', evidence['dynamic'])
+        self.assertNotIn('static', evidence['dynamic'])
+        for kind in ('static', 'dynamic'):
+            with self.subTest(projected_kind=kind):
+                self.assertEqual(kind, evidence[kind]['kind'])
+        # The original source records remain unchanged and kind-less.
+        for record_id in ('EV-STATIC-OMIT', 'EV-DYNAMIC-OMIT'):
+            original = read_json(
+                run_dir / 'evidence' / record_id / 'record.json')
+            self.assertNotIn('kind', original)
+        # The mapping tokens correspond to the inferred branch records.
+        self.assertEqual(
+            {'EV-STATIC-OMIT', 'EV-DYNAMIC-OMIT'},
+            {item['original_id'] for item in mapping['evidence'].values()})
+        for token, item in mapping['evidence'].items():
+            with self.subTest(mapping_token=token):
+                original = item['original_id']
+                raw = (run_dir / 'evidence' / original
+                       / 'record.json').read_bytes()
+                material = mapping['materials'][item['material_id']]
+                self.assertEqual('evidence/{}/record.json'.format(original),
+                                 material['original_id'])
+                self.assertEqual(sha256(raw), material['sha256'])
+                self.assertEqual(sha256(raw), item['record_sha256'])
+        self.assertEqual(
+            'src/parser.c',
+            mapping['references'][evidence['static']['refs'][0]])
+        self.assertEqual(
+            'S1',
+            mapping['entries'][
+                evidence['static']['static']['supporting'][0]['id']])
+        self.assertEqual(
+            'logs/run.log',
+            mapping['references'][evidence['dynamic']['refs'][0]])
+        self.assertEqual(
+            'analyst', mapping['sources'][
+                evidence['static']['provenance']['source']])
+        self.assertEqual(
+            'runner', mapping['sources'][
+                evidence['dynamic']['provenance']['source']])
+
+    def test_blind_bundle_rejects_ambiguous_or_combined_kind_variants(self):
+        for label in ('ambiguous', 'combined', 'mismatched', 'review-only'):
+            with self.subTest(case=label):
+                run_dir = self.new_run('kind-' + label, with_static=False)
+                if label == 'ambiguous':
+                    record = static_evidence('EV-AMBIGUOUS')
+                    record.pop('kind')
+                    record['dynamic'] = dynamic_evidence()['dynamic']
+                elif label == 'combined':
+                    record = static_evidence('EV-COMBINED')
+                    record['dynamic'] = dynamic_evidence()['dynamic']
+                elif label == 'mismatched':
+                    record = dynamic_evidence('EV-MISMATCHED')
+                    record['kind'] = 'static'
+                else:
+                    record = review_evidence('EV-REVIEW-OMITTED')
+                    record.pop('kind')
+                self.put_evidence(run_dir, record)
+                self.assertError(
+                    'STATE_CONFLICT', attribution_store.blind_bundle,
+                    run_dir, FINDING_ID)
+
     def test_blind_bundle_fails_closed_on_corrupt_relevant_evidence(self):
         run_dir = self.new_run('bad-evidence')
         directory = run_dir / 'evidence' / 'EV-STATIC'
@@ -1597,6 +1675,93 @@ class AttributionStoreTest(unittest.TestCase):
             records.append(record)
             previous = self._record_ref(run_dir, record['id'])
         return records
+
+    def _lost_static_resume_run(self, name):
+        """Build the state shape produced after resume loses a static archive."""
+        run_dir = self.new_run(name, with_dynamic=True, with_verdict=False)
+        static_dir = run_dir / 'evidence' / 'EV-STATIC'
+        static_record = (static_dir / 'record.json').read_bytes()
+        static_manifest = (static_dir / 'manifest.json').read_bytes()
+        dynamic_dir = run_dir / 'evidence' / 'EV-DYNAMIC'
+        dynamic_record = (dynamic_dir / 'record.json').read_bytes()
+        dynamic_manifest = (dynamic_dir / 'manifest.json').read_bytes()
+        static_fingerprint = 'sha256:' + '1' * 64
+        judge_fingerprint = 'sha256:' + '2' * 64
+        dynamic_fingerprint = 'sha256:' + '3' * 64
+        old_static = {
+            'refs': ['evidence/EV-STATIC/record.json',
+                     'evidence/EV-STATIC/manifest.json'],
+            'record_id': 'EV-STATIC',
+            'record_kind': 'static',
+            'record_version': 'v1',
+            'record_sha256': sha256(static_record),
+            'manifest_sha256': sha256(static_manifest),
+            'version': 1,
+            'fingerprint': static_fingerprint,
+        }
+        old_judge = {
+            'refs': ['findings/{}/verdict.json'.format(FINDING_ID)],
+            'verdict_ref': 'findings/{}/verdict.json'.format(FINDING_ID),
+            'verdict_sha256': 'b' * 64,
+            'evidence_record_ids': {
+                'static': 'EV-STATIC',
+                'dynamic': 'EV-DYNAMIC',
+                'reviews': [],
+            },
+            'review_record_ids': [],
+            'version': 1,
+            'fingerprint': judge_fingerprint,
+        }
+        current_dynamic = {
+            'refs': ['evidence/EV-DYNAMIC/record.json',
+                     'evidence/EV-DYNAMIC/manifest.json'],
+            'record_id': 'EV-DYNAMIC',
+            'record_kind': 'dynamic',
+            'record_version': 'v1',
+            'record_sha256': sha256(dynamic_record),
+            'manifest_sha256': sha256(dynamic_manifest),
+            'version': 1,
+            'fingerprint': dynamic_fingerprint,
+        }
+        stages = {
+            'static': {
+                'status': 'PENDING', 'attempt': 0, 'evidence_version': 1,
+                'fingerprint': None, 'evidence': None, 'error': None,
+                'history': [old_static],
+            },
+            'dynamic': {
+                'status': 'COMPLETED', 'attempt': 1, 'evidence_version': 1,
+                'fingerprint': dynamic_fingerprint,
+                'evidence': current_dynamic, 'error': None,
+                'history': [],
+            },
+            'judge': {
+                'status': 'PENDING', 'attempt': 0, 'evidence_version': 1,
+                'fingerprint': None, 'evidence': None, 'error': None,
+                'history': [old_judge],
+            },
+            'report': {
+                'status': 'PENDING', 'attempt': 0, 'evidence_version': 1,
+                'fingerprint': None, 'evidence': None, 'error': None,
+                'history': [],
+            },
+        }
+        tombstone = {
+            'finding_id': FINDING_ID,
+            'stage': 'static',
+            'record_id': 'EV-STATIC',
+            'record_sha256': sha256(static_record),
+            'manifest_sha256': sha256(static_manifest),
+            'reason': 'archive_missing',
+        }
+        state_doc = state.new_state(run_id=RUN_ID)
+        state_doc['findings'] = {FINDING_ID: {'stages': stages}}
+        state_doc['lost_evidence'] = [tombstone]
+        state.validate_state(state_doc)
+        write_json(run_dir / 'state.json', state_doc)
+        import shutil
+        shutil.rmtree(static_dir)
+        return run_dir, state_doc, old_static
 
     def test_status_without_records_is_pending_and_does_not_write(self):
         run_dir = self.new_run('no-records')
@@ -2721,6 +2886,98 @@ class AttributionStoreTest(unittest.TestCase):
             run_dir, self.opinion('EXECUTOR', 'ATT-TWO'))
         self.assertFalse(self.record_path(run_dir, 'ATT-TWO').exists())
         self.assertNotIn('ATT-TWO', self.index_entries(run_dir))
+
+    def test_lone_surrogate_text_is_bad_arguments_not_internal_error(self):
+        run_dir = self.new_run('lone-surrogate')
+        self.assertError(
+            'BAD_ARGUMENTS', attribution_store.record_opinion, run_dir,
+            self.opinion('EXECUTOR', 'ATT-SURROGATE',
+                         private_reason='bad\ud800text'))
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-SURROGATE').exists())
+        self.assertError(
+            'BAD_ARGUMENTS', attribution_store.record_opinion, run_dir,
+            self.opinion('EXECUTOR', 'ATT-SURROGATE-ACTOR',
+                         actor='bad\ud800actor'))
+        run_dir, _, _, comparison = self._conflict_run('lone-surrogate-adj')
+        self.assertError(
+            'BAD_ARGUMENTS', self._adjudicate, run_dir, comparison['id'],
+            record_id='ATT-SURROGATE-ADJ', decision='TARGET',
+            rationale='bad\ud800rationale')
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-SURROGATE-ADJ').exists())
+
+    # -- lost-evidence tombstones ---------------------------------------------
+
+    def test_resume_lost_static_tombstone_allows_attribution_and_stale_status(
+            self):
+        run_dir, _, _ = self._lost_static_resume_run('lost-static-resume')
+        materials = attribution_store.current_materials(run_dir, FINDING_ID)
+        material_ids = {item['id'] for item in materials}
+        self.assertNotIn('evidence/EV-STATIC/record.json', material_ids)
+        self.assertIn('evidence/EV-DYNAMIC/record.json', material_ids)
+        bundle = attribution_store.blind_bundle(run_dir, FINDING_ID)
+        self.assertEqual(['dynamic'],
+                         [item['kind'] for item in bundle['evidence']])
+        attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-EXECUTOR'))
+        self.assertEqual(
+            'PENDING',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        blind = attribution_store.record_opinion(
+            run_dir, self.opinion('BLIND', 'ATT-BLIND', owner='HARNESS'))
+        comparison = attribution_store.create_comparison(
+            run_dir, FINDING_ID, 'ATT-EXECUTOR', blind['id'],
+            record_id='ATT-COMPARE', actor='host', created_at=CREATED)
+        self.assertEqual(
+            'ATTRIBUTION_CONFLICT',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='TARGET', rationale='Recovered branch decision.')
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ADJUDICATED', status['review_state'])
+        self.assertEqual('TARGET', status['current_owner'])
+        self.put_evidence(run_dir, static_evidence('EV-NEW'))
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('STALE', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertTrue(status['needs_review'])
+        self.assertIn('MATERIALS_CHANGED', status['stale_reason_codes'])
+
+    def test_tombstone_exemption_requires_exact_history_and_never_current(self):
+        cases = ('current-stage', 'wrong-record-digest', 'wrong-manifest-digest',
+                 'wrong-reason', 'extra-field', 'wrong-stage')
+        for label in cases:
+            with self.subTest(case=label):
+                run_dir, state_doc, old_static = self._lost_static_resume_run(
+                    'tombstone-' + label)
+                tombstone = state_doc['lost_evidence'][0]
+                if label == 'current-stage':
+                    static_stage = state_doc['findings'][FINDING_ID][
+                        'stages']['static']
+                    static_stage['status'] = 'COMPLETED'
+                    static_stage['fingerprint'] = old_static['fingerprint']
+                    static_stage['evidence'] = copy.deepcopy(old_static)
+                elif label == 'wrong-record-digest':
+                    tombstone['record_sha256'] = 'f' * 64
+                elif label == 'wrong-manifest-digest':
+                    tombstone['manifest_sha256'] = 'f' * 64
+                elif label == 'wrong-reason':
+                    tombstone['reason'] = 'other_reason'
+                elif label == 'extra-field':
+                    tombstone['unexpected'] = True
+                else:
+                    tombstone['stage'] = 'dynamic'
+                write_json(run_dir / 'state.json', state_doc)
+                self.assertError(
+                    'MISSING_MATERIAL', attribution_store.current_materials,
+                    run_dir, FINDING_ID)
+                self.assertError(
+                    'MISSING_MATERIAL', attribution_store.blind_bundle,
+                    run_dir, FINDING_ID)
 
 
 if __name__ == '__main__':

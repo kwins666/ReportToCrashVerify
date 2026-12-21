@@ -271,6 +271,10 @@ _LOGICAL_LOCATION_FIELDS = (
 _EVIDENCE_FIELDS = (
     'id', 'finding_id', 'version', 'kind', 'provenance', 'refs',
 )
+_EVIDENCE_VARIANTS = (
+    'static', 'dynamic', 'independent_review', 'limitation',
+)
+_BRANCH_KINDS = frozenset(('static', 'dynamic'))
 _PROVENANCE_FIELDS = ('kind', 'source')
 _STATIC_FIELDS = (
     'verdict', 'confidence', 'reason', 'supporting', 'counter', 'unknown',
@@ -367,6 +371,10 @@ def _check_run_id(run_id):
 def _check_nonempty_text(value, name):
     if not isinstance(value, str) or not value:
         _bad('{} must be a non-empty string'.format(name))
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        _bad('{} must be valid UTF-8 text'.format(name))
 
 
 def _is_utc_timestamp(value):
@@ -497,6 +505,32 @@ def _read_archive_optional(path):
         _conflict('an evidence archive file is unreadable')
 
 
+def _lost_evidence_index(document):
+    """Index exact ``archive_missing`` tombstones for lost history pins."""
+    index = {}
+    entries = document.get('lost_evidence')
+    if not isinstance(entries, list):
+        return index
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if set(entry) != {
+                'finding_id', 'stage', 'record_id', 'record_sha256',
+                'manifest_sha256', 'reason'}:
+            continue
+        if entry.get('stage') not in ('static', 'dynamic'):
+            continue
+        if entry.get('reason') != 'archive_missing':
+            continue
+        if any(not isinstance(entry.get(field), str) or not entry[field]
+               for field in ('finding_id', 'record_id', 'record_sha256',
+                             'manifest_sha256')):
+            continue
+        index[(entry['finding_id'], entry['stage'],
+               entry['record_id'])] = entry
+    return index
+
+
 def _state_archive_pins(run_dir, finding_id):
     """Return state-pinned evidence record ids and optional digests.
 
@@ -532,6 +566,7 @@ def _state_archive_pins(run_dir, finding_id):
         _conflict('run state is malformed')
 
     pins = {}
+    lost_evidence = _lost_evidence_index(document)
 
     def add_pin(record_id, evidence):
         if (not isinstance(record_id, str)
@@ -551,7 +586,7 @@ def _state_archive_pins(run_dir, finding_id):
                 _conflict('run state has conflicting evidence pins')
             pin[key] = value
 
-    def add_evidence(evidence):
+    def add_evidence(evidence, *, history=False):
         if evidence is None:
             return
         if not isinstance(evidence, Mapping):
@@ -573,6 +608,10 @@ def _state_archive_pins(run_dir, finding_id):
                 for key in ('static', 'dynamic'):
                     record_id = evidence_ids.get(key)
                     if record_id is not None:
+                        if (history and key in ('static', 'dynamic')
+                                and (finding_id, key, record_id)
+                                in lost_evidence):
+                            continue
                         add_pin(record_id, None)
                 reviews = evidence_ids.get('reviews')
                 if reviews is not None:
@@ -589,7 +628,7 @@ def _state_archive_pins(run_dir, finding_id):
             for record_id in review_ids:
                 add_pin(record_id, None)
 
-    for stage in stages.values():
+    for stage_name, stage in stages.items():
         if not isinstance(stage, Mapping):
             _conflict('run state is malformed')
         add_evidence(stage.get('evidence'))
@@ -599,7 +638,19 @@ def _state_archive_pins(run_dir, finding_id):
         if not isinstance(history, list):
             _conflict('run state is malformed')
         for evidence in history:
-            add_evidence(evidence)
+            if (stage_name in ('static', 'dynamic')
+                    and isinstance(evidence, Mapping)):
+                record_id = evidence.get('record_id')
+                if isinstance(record_id, str):
+                    tombstone = lost_evidence.get(
+                        (finding_id, stage_name, record_id))
+                    if (tombstone is not None
+                            and tombstone['record_sha256']
+                            == evidence.get('record_sha256')
+                            and tombstone['manifest_sha256']
+                            == evidence.get('manifest_sha256')):
+                        continue
+            add_evidence(evidence, history=True)
     return pins
 
 
@@ -766,6 +817,23 @@ def _blind_observation(value):
     return observation
 
 
+def _evidence_kind(record):
+    """Infer an omitted kind from the one present evidence variant."""
+    if not isinstance(record, Mapping):
+        raise ValueError('record must be a mapping')
+    shapes = [name for name in _EVIDENCE_VARIANTS if name in record]
+    kind = record.get('kind')
+    if kind is None:
+        if len(shapes) == 1 and shapes[0] in _BRANCH_KINDS:
+            return shapes[0]
+        raise ValueError('record kind is missing or ambiguous')
+    if kind not in _BRANCH_KINDS | {'independent_review', 'limitation'}:
+        raise ValueError('record kind is invalid')
+    if shapes != [kind]:
+        raise ValueError('record kind does not match its variant')
+    return kind
+
+
 def _blind_static(record):
     result = _pick(record, _EVIDENCE_FIELDS)
     result['provenance'] = _pick(record.get('provenance'),
@@ -840,6 +908,11 @@ def _validate_material_documents(run_dir, finding_id):
             _conflict('an evidence record does not match the requested '
                       'finding')
         _validate_canonical('evidence', record)
+        try:
+            _evidence_kind(record)
+        except ValueError:
+            _conflict('an evidence record must have one unambiguous kind or '
+                      'variant')
 
 
 def _token_map(values, prefix):
@@ -980,8 +1053,12 @@ def _blind_bundle_and_mapping(run_dir, finding_id):
         if record.get('finding_id') != finding_id:
             _conflict('an evidence record names another finding')
         _validate_canonical('evidence', record)
-        kind = record.get('kind')
-        if kind in ('static', 'dynamic'):
+        try:
+            kind = _evidence_kind(record)
+        except ValueError:
+            _conflict('an evidence record must have one unambiguous kind or '
+                      'variant')
+        if kind in _BRANCH_KINDS:
             record_id = record.get('id')
             if (not isinstance(record_id, str)
                     or RECORD_ID_RE.fullmatch(record_id) is None):
@@ -989,6 +1066,7 @@ def _blind_bundle_and_mapping(run_dir, finding_id):
             projection = (
                 _blind_static(record) if kind == 'static'
                 else _blind_dynamic(record))
+            projection['kind'] = kind
             projected.append((record_id, name, projection))
         # independent_review, limitation and unknown kinds stay excluded:
         # their anonymous material ids/digests remain in the material map only.

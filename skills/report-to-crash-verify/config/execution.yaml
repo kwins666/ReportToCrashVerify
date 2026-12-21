@@ -1,0 +1,30 @@
+# Execution preferences for v0.3 engineering test plans.
+#
+# This file only records UI/planning preferences and the fixed tier ceilings
+# from docs/design-v0.3.md section 3.  It is NOT an approval, grant, lease,
+# permission or authorization to run anything.  Approval remains an explicit
+# task-scoped record held by the independent approval authority.  The legacy
+# config/defaults.yaml continues to serve offline v0.2 review budgets; those
+# 30 minute single-task budgets are not reused as project execution budgets.
+schema_version: 1
+policy_version: rtc-execution-policy-v1
+default_profile: standard
+tiers:
+  quick:
+    cpu_count: 2
+    memory_bytes: 4294967296
+    max_duration_seconds: 900
+    build_retries: 1
+    test_retries: 1
+  standard:
+    cpu_count: 4
+    memory_bytes: 8589934592
+    max_duration_seconds: 3600
+    build_retries: 2
+    test_retries: 2
+  deep:
+    cpu_count: 8
+    memory_bytes: 17179869184
+    max_duration_seconds: 10800
+    build_retries: 3
+    test_retries: 3

@@ -48,15 +48,19 @@ environ=None) -> dict``
     ``basis`` becomes ``confirmation_type`` (no fallback from ``basis``).
     Findings without a trusted final verdict are truthful incomplete rows
     (missing ``final_verdict``/``confirmation_type``), never CONFIRMED.
-    Evidence is referenced by archive ref/record id, never embedded.  Raw
-    report text, original snapshots, logs and review prose are not projected;
-    titles (required by the renderer) and paths are the caller's redaction
-    responsibility.  ``--include-description`` opts a caller-attested safe
-    description into the public rows.  Failed writes roll back previous
-    report bytes and state.  Re-rendering never changes evidence/judge
-    versions or imported findings.  ``report_run`` validates first, so it
-    refuses a bound run whose current baseline no longer matches the stored
-    one (``STATE_BASELINE_STALE`` is a non-report integrity error).
+    Evidence is referenced by archive ref/record id, never embedded.  The
+    sole raw-log exception is the optional structured ``crash_stack`` field,
+    copied only from the current trusted ``CONFIRMED`` verdict's bound,
+    resolved primary dynamic archive and only when that archive is valid.
+    Raw report text, original snapshots, all other logs, and review prose are
+    not projected; titles (required by the renderer) and paths are the
+    caller's redaction responsibility.  ``--include-description`` opts a
+    caller-attested safe description into the public rows.  Failed writes roll
+    back previous report bytes and state.  Re-rendering never changes
+    evidence/judge versions or imported findings.  ``report_run`` validates
+    first, so it refuses a bound run whose current baseline no longer matches
+    the stored one (``STATE_BASELINE_STALE`` is a non-report integrity
+    error).
 
 Unbound trust model
 -------------------
@@ -69,9 +73,11 @@ verification and for reuse decisions across source changes.  See
 ``docs/usage.md`` and ``docs/design-v0.2.md``.
 
 Callers remain responsible for redaction: the renderer's raw-log key guard is
-not a sanitizer.  This module deliberately projects only the public fields
-listed in :data:`PUBLIC_ROW_FIELDS`; unknown finding/evidence fields are
-dropped.
+not a sanitizer.  A reviewer proposing ``crash_stack`` attests the selected
+source lines are publication-safe; source-line/count validation and renderer
+escaping are not redaction.  This module deliberately projects only the
+public fields listed in :data:`PUBLIC_ROW_FIELDS`; unknown finding/evidence
+fields are dropped.
 """
 
 from __future__ import annotations
@@ -88,6 +94,8 @@ from pathlib import Path
 
 from jsonschema.exceptions import ValidationError
 
+import attribution as attribution_module
+import attribution_store
 import cli_intake
 import cli_fingerprints
 import cli_review
@@ -119,6 +127,7 @@ PUBLIC_ROW_FIELDS = (
     'static_verdict', 'dynamic_verdict', 'static_status', 'dynamic_status',
     'review_reasons', 'evidence_record_ids', 'review_record_ids',
     'evidence_refs', 'verdict_ref', 'verdict_sha256', 'description',
+    'crash_stack', 'attribution',
 )
 _LOCATION_FIELDS = ('path', 'function', 'start_line', 'start_column',
                     'end_line', 'end_column', 'role')
@@ -136,6 +145,7 @@ _CHECK_IDS = (
     'evidence.archives', 'evidence.branches', 'evidence.references',
     'evidence.history', 'evidence.fingerprint',
     'verdict.schema', 'verdict.bindings', 'verdict.fingerprint',
+    'attribution.status',
     'report.manifest', 'report.artifacts', 'report.freshness',
 )
 _CHECK_ORDER = {name: index for index, name in enumerate(_CHECK_IDS)}
@@ -145,6 +155,7 @@ _REPORT_MANIFEST_KEYS = frozenset({
     'row_count', 'row_ids', 'rows_sha256', 'judge_verdict_sha256',
     'artifacts', 'include_description',
 })
+_REPORT_V2_KEYS = _REPORT_MANIFEST_KEYS | {'locale', 'template_version', 'localized_artifacts'}
 _REPORT_ARTIFACT_ENTRY_KEYS = frozenset({'ref', 'sha256', 'size'})
 _SHA256_RE = re.compile(r'[0-9a-f]{64}\Z')
 _RECORD_ID_RE = cli_review.RECORD_ID_RE
@@ -275,15 +286,37 @@ def _stage_statuses(finding_state):
     }
 
 
+def public_stack(stack):
+    """Return the bounded public crash-stack view without touching archives.
+
+    Only the first 20 head frames are public.  Every other frame is counted
+    as omitted and tail references/spans are removed.  The source object and
+    all raw evidence archives remain unchanged.
+    """
+    out = copy.deepcopy(stack)
+    out['head_frames'] = out['head_frames'][:20]
+    out['tail_frames'] = []
+    out['omitted_frames'] = out['total_frames'] - len(out['head_frames'])
+    out['source_spans'] = [
+        span for span in out['source_spans'] if span.get('part') != 'tail']
+    out['layout'] = 'head20-v1'
+    return out
+
+
 def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
-                 include_description=False):
+                 include_description=False, crash_stack=None,
+                 attribution=None):
     """Project only allowlisted public fields from finding + trusted verdict.
 
     ``verdict`` must be the validated, byte-pinned final verdict document or
     ``None`` for an incomplete row.  Nothing in this function falls back from
     ``basis`` to ``confirmation_type``: when there is no trusted verdict both
     count columns stay absent so ``report.render`` counts the primary as
-    incomplete.
+    incomplete.  ``crash_stack`` is supplied by the caller from the current
+    verdict-bound evidence archive and is projected only for a trusted
+    ``CONFIRMED`` verdict; it is never derived from other fields.  It is a
+    bounded ``head20-v1`` public view.  ``attribution`` is an optional derived
+    attribution status that is copied only through the public allowlist.
     """
     classification = finding.get('classification')
     if not isinstance(classification, Mapping):
@@ -333,11 +366,18 @@ def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
             'verdict_ref': cli_review._verdict_ref(finding['id']),
             'verdict_sha256': verdict_sha256,
         })
+        if (isinstance(verdict, Mapping)
+                and verdict.get('verdict') == 'CONFIRMED'
+                and crash_stack is not None):
+            row['crash_stack'] = public_stack(crash_stack)
+    if attribution is not None:
+        row['attribution'] = attribution_module.public_status(attribution)
     return row
 
 
 def _build_rows(state_doc, finding_docs, trusted_verdicts,
-                include_description=False):
+                include_description=False, trusted_crash_stacks=None,
+                attribution_statuses=None):
     rows = []
     for finding_id in _ordered_ids(state_doc):
         finding = finding_docs.get(finding_id)
@@ -346,10 +386,16 @@ def _build_rows(state_doc, finding_docs, trusted_verdicts,
         verdict_info = trusted_verdicts.get(finding_id)
         verdict = verdict_info['doc'] if verdict_info is not None else None
         sha = verdict_info['sha256'] if verdict_info is not None else None
+        crash_stack = (trusted_crash_stacks.get(finding_id)
+                       if trusted_crash_stacks is not None else None)
+        attribution = (attribution_statuses.get(finding_id)
+                       if attribution_statuses is not None else None)
         rows.append(_project_row(
             finding, state_doc['findings'][finding_id], verdict,
             verdict_sha256=sha,
-            include_description=include_description))
+            include_description=include_description,
+            crash_stack=crash_stack,
+            attribution=attribution))
     return rows
 
 
@@ -453,6 +499,48 @@ def _lost_evidence_index(state_doc):
     return index
 
 
+def _attribution_present(run_dir, finding_id):
+    """Return whether this finding has attribution storage to project.
+
+    Strictly read-only: no directory is created and no lock is taken.  An
+    absent root/finding directory, an empty directory or one containing only
+    regular non-symlink interrupted-publisher temp files means no attribution
+    status exists.  Any other entry, including a symlink or directory merely
+    named like a temp file, is reported as present so the store's validation
+    turns it into a stable ``attribution.status`` issue rather than silently
+    omitting corrupt attribution.
+    """
+    run_dir = Path(run_dir)
+    root = run_dir / attribution_store.ATTRIBUTION_DIRNAME
+    finding_dir = root / finding_id
+    for directory in (root, finding_dir):
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return True
+    try:
+        with os.scandir(finding_dir) as entries:
+            for entry in entries:
+                if not (entry.name.startswith('.')
+                        and entry.name.endswith('.tmp')):
+                    return True
+                try:
+                    if entry.is_symlink():
+                        return True
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return True
+                if not stat.S_ISREG(info.st_mode):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
              include_description=False, use_manifest_projection=True):
     """Return ``{'by_finding', 'issues', 'rows', ...}`` for one state."""
@@ -483,6 +571,7 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
     archive_map = _inspect_archives(run_dir, add)
     by_finding = {}
     trusted_verdicts = {}
+    trusted_crash_stacks = {}
     report_invalid = set()
 
     def check_branch(finding_id, finding, stage, record):
@@ -703,6 +792,23 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
         extensions = doc.get('extensions')
         if not isinstance(extensions, Mapping):
             extensions = {}
+        try:
+            import cli_history
+            history_binding = cli_history.verdict_history_binding(
+                run_dir, finding_id, finding.get('version') if finding else None)
+        except Exception:
+            add('verdict.bindings', 'HISTORY_BINDING_INVALID',
+                'historical evidence dependency binding is invalid',
+                finding_id=finding_id, stage='judge')
+            history_binding = None
+        if history_binding is not None and extensions.get('history_binding') != history_binding:
+            legacy_empty = (
+                'history_binding' not in extensions
+                and history_binding == {'history_digest': None, 'record_ids': []})
+            if not legacy_empty:
+                add('verdict.bindings', 'VERDICT_HISTORY_CHANGED',
+                    'historical evidence changed after this verdict; re-run verdict',
+                    finding_id=finding_id, stage='judge')
         if extensions.get('evidence_record_ids') != expected_ids:
             add('verdict.bindings', 'VERDICT_BINDING_MISMATCH',
                 'the verdict evidence record ids do not match the branches',
@@ -760,8 +866,12 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
             # Strong freshness check: rebuild the exact final document from
             # the validated archives and compare it with the stored body.
             try:
+                extensions = doc.get('extensions')
                 expected_doc = _recompute_final(
-                    run_dir, state_doc, finding, finding_id)
+                    run_dir, state_doc, finding, finding_id,
+                    preserve_missing_history_binding=(
+                        isinstance(extensions, Mapping)
+                        and 'history_binding' not in extensions))
             except Exception:
                 expected_doc = None
             if expected_doc is None:
@@ -814,6 +924,56 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
             trusted_verdicts[finding_id] = {
                 'doc': verdict_doc, 'sha256': judge_info['verdict_sha256'],
             }
+            if verdict_doc.get('verdict') == 'CONFIRMED':
+                extensions = verdict_doc.get('extensions')
+                evidence_ids = (extensions.get('evidence_record_ids')
+                                if isinstance(extensions, Mapping) else None)
+                bound_id = (evidence_ids.get('dynamic')
+                            if isinstance(evidence_ids, Mapping) else None)
+                dynamic_branch = branches.get('dynamic')
+                archive = (archive_map.get(bound_id)
+                           if isinstance(bound_id, str) else None)
+                if (isinstance(bound_id, str)
+                        and isinstance(dynamic_branch, Mapping)
+                        and dynamic_branch.get('resolved') is True
+                        and dynamic_branch.get('record_id') == bound_id
+                        and isinstance(archive, Mapping)
+                        and archive.get('valid') is True
+                        and archive.get('kind') == 'dynamic'):
+                    record_doc = archive.get('record')
+                    dynamic_doc = (record_doc.get('dynamic')
+                                   if isinstance(record_doc, Mapping) else None)
+                    candidate = (dynamic_doc.get('crash_stack')
+                                 if isinstance(dynamic_doc, Mapping)
+                                 else None)
+                    if isinstance(candidate, Mapping):
+                        trusted_crash_stacks[finding_id] = candidate
+
+    # Derived attribution status is read once per finding that actually has
+    # attribution storage.  No records means no field (and never a fabricated
+    # PENDING entry); corrupt storage is one isolated validation issue and
+    # does not discard other findings' public rows.
+    attribution_statuses = {}
+    for finding_id in state_doc['findings']:
+        if not _attribution_present(run_dir, finding_id):
+            continue
+        try:
+            attribution_statuses[finding_id] = (
+                attribution_store.attribution_status(run_dir, finding_id))
+        except CommandError as exc:
+            add('attribution.status', exc.code, exc.message,
+                finding_id=finding_id,
+                path=f'attribution/{finding_id}')
+        except OSError:
+            add('attribution.status', 'IO_ERROR',
+                'attribution status could not be read',
+                finding_id=finding_id,
+                path=f'attribution/{finding_id}')
+        except (ValueError, KeyError, TypeError):
+            add('attribution.status', 'STATE_CONFLICT',
+                'attribution status could not be derived',
+                finding_id=finding_id,
+                path=f'attribution/{finding_id}')
 
     # History must stay confined; branch history pins must still match valid
     # archives and judge history points at content-addressed verdict bodies.
@@ -918,7 +1078,9 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
            for fid in state_doc['findings']):
         rows = _build_rows(
             state_doc, loaded_findings, trusted_verdicts,
-            include_description=include_description)
+            include_description=include_description,
+            trusted_crash_stacks=trusted_crash_stacks,
+            attribution_statuses=attribution_statuses)
     verdict_sha_map = {
         fid: (trusted_verdicts[fid]['sha256']
               if fid in trusted_verdicts else None)
@@ -952,7 +1114,8 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
     }
 
 
-def _recompute_final(run_dir, state_doc, finding, finding_id):
+def _recompute_final(run_dir, state_doc, finding, finding_id, *,
+                     preserve_missing_history_binding=False):
     """Recompute the final verdict document from validated archives.
 
     Mirrors the pure decision path of ``cli_review.resolve_verdict`` without
@@ -995,10 +1158,23 @@ def _recompute_final(run_dir, state_doc, finding, finding_id):
         branch_statuses=statuses)
     if result['verdict'] == 'REVIEW' or result['review_required']:
         return None
-    return cli_review._build_final_document(
+    expected_doc = cli_review._build_final_document(
         finding, finding_id, branches, result, inputs['reason_set'],
         inputs['reviews'], inputs['review_records'],
         baseline=cli_review._state_baseline_snapshot(state_doc))
+    try:
+        import cli_history
+        history_binding = cli_history.verdict_history_binding(
+            run_dir, finding_id, finding.get('version'))
+    except Exception:
+        return None
+    if (preserve_missing_history_binding
+            and history_binding == {'history_digest': None,
+                                    'record_ids': []}):
+        expected_doc['extensions'].pop('history_binding', None)
+    else:
+        expected_doc['extensions']['history_binding'] = history_binding
+    return expected_doc
 
 
 def _read_report_artifact(run_dir, ref):
@@ -1023,7 +1199,10 @@ def _read_report_artifact(run_dir, ref):
 
 def _manifest_shape_ok(manifest, run_id):
     if not isinstance(manifest, Mapping) or set(manifest) != _REPORT_MANIFEST_KEYS:
-        return False
+        if not isinstance(manifest, Mapping) or set(manifest) != _REPORT_V2_KEYS:
+            return False
+        if manifest.get('locale') != 'zh-CN' or manifest.get('template_version') != 2:
+            return False
     if (type(manifest.get('version')) is not int
             or manifest['version'] != REPORT_MANIFEST_VERSION):
         return False
@@ -1115,11 +1294,42 @@ def _check_report(run_dir, state_doc, rows, verdict_sha_map, metadata, add, issu
         return result
     result['manifest'] = manifest
     result['artifacts'] = manifest['artifacts']
+    files = {}
+    artifact_ok = True
+    if manifest.get('localized_artifacts') is not None:
+        localized = manifest['localized_artifacts']
+        if not isinstance(localized, Mapping):
+            add('report.artifacts', 'REPORT_LOCALIZED_INVALID',
+                'localized report manifest is malformed')
+            artifact_ok = False
+        else:
+            for ref, entry in localized.items():
+                if (not isinstance(ref, str)
+                        or not ref.startswith(('reports/findings/', 'reports/summary.zh-CN'))
+                        or not isinstance(entry, Mapping)
+                        or set(entry) != {'sha256', 'size'}
+                        or not isinstance(entry.get('sha256'), str)
+                        or not _SHA256_RE.fullmatch(entry['sha256'])
+                        or type(entry.get('size')) is not int):
+                    add('report.artifacts', 'REPORT_LOCALIZED_INVALID',
+                        'localized report entry is malformed', path=ref if isinstance(ref, str) else None)
+                    artifact_ok = False
+                    continue
+                data, problem = _read_report_artifact(run_dir, ref)
+                if data is None:
+                    artifact_ok = False
+                    add('report.artifacts', 'REPORT_MISSING',
+                        'a localized report artifact is missing', path=ref)
+                else:
+                    files[ref] = data
+                    if (len(data) != entry['size']
+                            or _sha256_hex(data) != entry['sha256']):
+                        artifact_ok = False
+                        add('report.artifacts', 'REPORT_ARTIFACT_MISMATCH',
+                            'a localized report artifact does not match its digest', path=ref)
     result['complete'] = manifest['complete']
     result['incomplete'] = manifest['incomplete']
 
-    files = {}
-    artifact_ok = True
     for entry in manifest['artifacts']:
         data, problem = _read_report_artifact(run_dir, entry['ref'])
         if data is None:
@@ -1218,6 +1428,44 @@ def _check_report(run_dir, state_doc, rows, verdict_sha_map, metadata, add, issu
                     add('report.freshness', 'REPORT_STALE',
                         'a stored report artifact is not the fresh render',
                         path=ref)
+        if manifest.get('locale') == 'zh-CN' and expected_summary is not None:
+            try:
+                import report_zh as _report_zh
+                try:
+                    dim_map = _localized_dimensions(run_dir, rows)
+                except Exception:
+                    dim_map = {}
+                    add('report.freshness', 'REPORT_UNRENDERABLE',
+                        'localized history dimensions cannot be rendered',
+                        path='reports/summary.zh-CN.html')
+                rendered_zh = _report_zh.render_summary(
+                    rows, expected_summary, metadata=render_metadata, dimensions=dim_map)
+                saved_zh = files.get('reports/summary.zh-CN.html')
+                if saved_zh is not None and saved_zh != rendered_zh.encode('utf-8'):
+                    fresh = False
+                    add('report.freshness', 'REPORT_STALE',
+                        'the localized summary is not the fresh render',
+                        path='reports/summary.zh-CN.html')
+                for row in rows:
+                    ref = 'reports/findings/' + row['id'] + '.html'
+                    saved = files.get(ref)
+                    expected_html = _report_zh.render_finding(row, dim_map[row['id']])
+                    if saved is None or saved != expected_html.encode('utf-8'):
+                        fresh = False
+                        add('report.freshness', 'REPORT_STALE',
+                            'a localized finding detail is missing or stale', path=ref)
+                expected_refs = {'reports/summary.zh-CN.html'} | {
+                    'reports/findings/' + row['id'] + '.html' for row in rows}
+                localized = manifest.get('localized_artifacts') or {}
+                if not isinstance(localized, dict) or set(localized) != expected_refs:
+                    fresh = False
+                    add('report.freshness', 'REPORT_STALE',
+                        'the localized artifact set does not match the report rows',
+                        path=REPORT_MANIFEST_REF)
+            except Exception:
+                fresh = False
+                add('report.freshness', 'REPORT_UNRENDERABLE',
+                    'localized report freshness could not be recomputed')
     else:
         fresh = False
 
@@ -1459,6 +1707,22 @@ def _checks_from_issues(issues):
     return checks
 
 
+def _localized_dimensions(run_dir, rows):
+    """Build localized dimensions with the same bound history as verdicts."""
+    import cli_history
+    import dimensions as _dimensions
+    result = {}
+    for row in rows:
+        history = ()
+        version = row.get('version')
+        finding_id = row.get('id')
+        if isinstance(finding_id, str) and isinstance(version, str):
+            history = cli_history.bound_history_records(
+                run_dir, finding_id, version)
+        result[finding_id] = _dimensions.build_dimensions(row, history)
+    return result
+
+
 def validate_run(project=None, output=None, run_id=None, *, cwd=None,
                  environ=None):
     """Return a structured, strictly read-only validation report."""
@@ -1477,6 +1741,12 @@ def validate_run(project=None, output=None, run_id=None, *, cwd=None,
         return data
 
     run_dir = Path(run_dir)
+    try:
+        import cli_history
+        cli_history.validate_history(run_dir, add)
+    except Exception:
+        add('history.integrity', 'HISTORY_INDEX_UNSAFE',
+            'historical evidence could not be validated')
     state_value, problem = _load_json_file(run_dir / 'state.json')
     state_doc = None
     if problem is not None:
@@ -1825,7 +2095,9 @@ def _adopt_orphan_judgement(run_dir, state_doc, analysis):
             continue
         try:
             expected = _recompute_final(
-                run_dir, state_doc, finding, finding_id)
+                run_dir, state_doc, finding, finding_id,
+                preserve_missing_history_binding=(
+                    'history_binding' not in extensions))
         except Exception:
             expected = None
         if expected != doc:
@@ -2066,7 +2338,7 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
                 if not str(issue.get('check', '')).startswith('report.')]
     readiness = validation.get('readiness') or {
         'pending': [], 'ready': [], 'findings': {}}
-    return {
+    result = {
         'run_id': context['run_id'],
         'status': run_store._overall_status(
             state.load_state(context['state_path'])),
@@ -2084,7 +2356,60 @@ def resume_run(project=None, output=None, run_id=None, *, cwd=None,
             'counts': validation['counts'],
         },
     }
-
+    try:
+        import execution_journal
+        recovery = execution_journal.reconcile_after_restart(context['run_dir'])
+        if (recovery.get('pending') or recovery.get('errors')
+                or recovery.get('valid') is False):
+            result['execution_recovery'] = recovery
+            warnings = list(report_only)
+            if recovery.get('pending'):
+                warnings.append({
+                    'code': 'EXECUTION_RECOVERY_REQUIRED',
+                    'message': 'an interrupted engineering job requires explicit reconciliation; it was not re-run'})
+            if recovery.get('errors') or recovery.get('valid') is False:
+                errors = recovery.get('errors') or [{
+                    'code': 'RECOVERY_JOURNAL_INVALID'}]
+                for issue in errors:
+                    if not isinstance(issue, Mapping):
+                        issue = {'code': 'RECOVERY_JOURNAL_INVALID'}
+                    code = issue.get('code')
+                    if (not isinstance(code, str)
+                            or re.fullmatch(r'[A-Z][A-Z0-9_]*', code) is None):
+                        code = 'RECOVERY_JOURNAL_INVALID'
+                    item = {
+                        'check': 'execution.recovery',
+                        'code': code,
+                        'message': 'execution recovery journal requires explicit inspection',
+                    }
+                    if isinstance(issue.get('job_id'), str):
+                        item['job_id'] = issue['job_id']
+                    result['errors'].append(item)
+                result['valid'] = False
+                warnings.append({
+                    'code': 'EXECUTION_RECOVERY_INVALID',
+                    'message': 'an execution recovery journal is invalid or unsafe and was not trusted'})
+            result['warnings'] = warnings
+    except Exception as exc:
+        # A missing execution journal is legacy/offline compatible; a present
+        # journal that cannot be inspected is an explicit recovery error.
+        code = getattr(exc, 'code', 'RECOVERY_JOURNAL_INVALID')
+        if (not isinstance(code, str)
+                or re.fullmatch(r'[A-Z][A-Z0-9_]*', code) is None):
+            code = 'RECOVERY_JOURNAL_INVALID'
+        result['execution_recovery'] = {
+            'valid': False, 'pending': [], 'recovered': [],
+            'errors': [{'code': code}],
+        }
+        result['valid'] = False
+        result['errors'].append({
+            'check': 'execution.recovery', 'code': code,
+            'message': 'execution recovery journal requires explicit inspection',
+        })
+        result['warnings'] = list(report_only) + [{
+            'code': 'EXECUTION_RECOVERY_INVALID',
+            'message': 'an execution recovery journal is invalid or unsafe and was not trusted'}]
+    return result
 
 # ---------------------------------------------------------------------------
 # Report export
@@ -2153,6 +2478,30 @@ def _report_target(run_dir, ref):
     return target
 
 
+def _managed_localized_refs(manifest):
+    """Return valid localized page refs confirmed by a validated manifest."""
+    if not isinstance(manifest, Mapping):
+        return set()
+    localized = manifest.get('localized_artifacts')
+    if not isinstance(localized, Mapping):
+        return set()
+    result = set()
+    for ref, entry in localized.items():
+        if not isinstance(ref, str) or not isinstance(entry, Mapping):
+            continue
+        if ref != 'reports/summary.zh-CN.html' and re.fullmatch(
+                r'reports/findings/[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.html',
+                ref) is None:
+            continue
+        if (set(entry) != {'sha256', 'size'}
+                or not isinstance(entry.get('sha256'), str)
+                or _SHA256_RE.fullmatch(entry['sha256']) is None
+                or type(entry.get('size')) is not int or entry['size'] < 0):
+            continue
+        result.add(ref)
+    return result
+
+
 def _write_regular(path, data):
     """Atomically replace one regular file in its own directory."""
     path = Path(path)
@@ -2193,7 +2542,7 @@ def _report_artifacts(rendered):
 
 
 def report_run(project=None, output=None, run_id=None, *, cwd=None,
-               environ=None, include_description=False):
+               environ=None, include_description=False, locale='en'):
     """Regenerate the three offline report views from trusted validated state."""
     context = run_store.locate_run(
         project=project, output=output, run_id=run_id, cwd=cwd, environ=environ)
@@ -2246,16 +2595,74 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
             'artifacts': artifact_entries,
             'include_description': bool(include_description),
         }
+        extras = {}
+        if locale == 'zh-CN':
+            import report_zh as _report_zh
+            dimension_map = _localized_dimensions(run_dir, rows)
+            zh_summary = _report_zh.render_summary(rows, summary, metadata=report_metadata,
+                                                    dimensions=dimension_map)
+            files['reports/summary.zh-CN.html'] = zh_summary.encode('utf-8')
+            extras['reports/summary.zh-CN.html'] = {'sha256': _sha256_hex(zh_summary.encode('utf-8')),
+                                                     'size': len(zh_summary.encode('utf-8'))}
+            for row in rows:
+                detail = _report_zh.render_finding(row, dimension_map[row['id']])
+                ref = 'reports/findings/' + row['id'] + '.html'
+                files[ref] = detail.encode('utf-8')
+                extras[ref] = {'sha256': _sha256_hex(detail.encode('utf-8')), 'size': len(detail.encode('utf-8'))}
+            manifest['locale'] = locale
+            manifest['template_version'] = 2
+            manifest['localized_artifacts'] = extras
         manifest_bytes = state._serialize(manifest)
         manifest_sha = _sha256_hex(manifest_bytes)
         files[REPORT_MANIFEST_REF] = manifest_bytes
         fp_mode, fp = _fingerprint_state(state_doc)
         evidence = _report_evidence(manifest, manifest_sha, fp_mode, fp)
 
-        # Snapshot for rollback before touching anything.
+        # Snapshot every file this transaction may touch: base report files,
+        # newly generated localized pages, and pages previously declared by a
+        # valid localized manifest (even when switching back to English).
+        old_managed_refs = set()
+        try:
+            old_manifest_target = _report_target(run_dir, REPORT_MANIFEST_REF)
+            old_manifest_bytes = old_manifest_target.read_bytes()
+        except FileNotFoundError:
+            old_manifest_bytes = None
+        except OSError:
+            raise CommandError(
+                'STATE_CONFLICT', 'a report artifact is unavailable') from None
+        old_manifest = None
+        if old_manifest_bytes is not None:
+            try:
+                old_manifest = json.loads(
+                    old_manifest_bytes.decode('utf-8'),
+                    parse_constant=state._reject_json_constant)
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                old_manifest = None
+        report_errors = [
+            issue for issue in validation['errors']
+            if str(issue.get('check', '')).startswith('report.')]
+        if not report_errors and _manifest_shape_ok(old_manifest, context['run_id']):
+            old_managed_refs = _managed_localized_refs(old_manifest)
+        delete_refs = old_managed_refs - set(extras)
+        snapshot_refs = list(REPORT_EVIDENCE_REFS)
+        for ref in extras:
+            if ref not in snapshot_refs:
+                snapshot_refs.append(ref)
+        for ref in sorted(delete_refs):
+            if ref not in snapshot_refs:
+                snapshot_refs.append(ref)
         old_files = {}
         targets = {}
-        for ref in REPORT_EVIDENCE_REFS:
+        preexisting_dirs = set()
+        snapshot_root = Path(run_dir).resolve(strict=True)
+        for ref in snapshot_refs:
+            current = (snapshot_root / ref).parent
+            while (current != snapshot_root
+                   and current.is_relative_to(snapshot_root)):
+                if current.is_dir():
+                    preexisting_dirs.add(current)
+                current = current.parent
+        for ref in snapshot_refs:
             target = _report_target(run_dir, ref)
             targets[ref] = target
             try:
@@ -2272,10 +2679,27 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
         stage_updates = []
         try:
             files_changed = False
-            for ref in REPORT_EVIDENCE_REFS:
+            for ref in REPORT_ARTIFACT_REFS:
                 if old_files.get(ref) != files[ref]:
                     files_changed = True
                 _write_regular(targets[ref], files[ref])
+            for ref in extras:
+                if old_files.get(ref) != files[ref]:
+                    files_changed = True
+                _write_regular(targets[ref], files[ref])
+            for ref in sorted(delete_refs):
+                if old_files.get(ref) is not None:
+                    files_changed = True
+                try:
+                    targets[ref].unlink()
+                except FileNotFoundError:
+                    pass
+            if old_files.get(REPORT_MANIFEST_REF) != files[REPORT_MANIFEST_REF]:
+                files_changed = True
+            # The manifest is committed last among artifacts so it never
+            # describes a half-written report.
+            _write_regular(targets[REPORT_MANIFEST_REF],
+                           files[REPORT_MANIFEST_REF])
             for finding_id in _ordered_ids(state_doc):
                 record = state_doc['findings'][finding_id]['stages']['report']
                 if finding_id in trusted:
@@ -2308,7 +2732,7 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
                     _write_regular(state_path, old_state_bytes)
             except (OSError, ValueError):
                 pass
-            for ref in REPORT_EVIDENCE_REFS:
+            for ref in snapshot_refs:
                 try:
                     old = old_files.get(ref)
                     if old is None:
@@ -2317,6 +2741,17 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
                         _write_regular(targets[ref], old)
                 except OSError:
                     pass
+            for target in sorted(targets.values(),
+                                 key=lambda item: len(item.parts), reverse=True):
+                current = target.parent
+                while (current != snapshot_root
+                       and current.is_relative_to(snapshot_root)
+                       and current not in preexisting_dirs):
+                    try:
+                        current.rmdir()
+                    except OSError:
+                        break
+                    current = current.parent
             raise
         try:
             after_analysis = _analyse(
@@ -2351,6 +2786,9 @@ def report_run(project=None, output=None, run_id=None, *, cwd=None,
             'stage_updates': stage_updates,
             'pending': after_readiness['pending'],
             'ready': after_readiness['ready'],
+            'locale': locale,
+            'report_locale': locale,
+            'localized_artifacts': list(extras),
         }
         return result
 

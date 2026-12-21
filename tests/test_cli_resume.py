@@ -5,15 +5,21 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tarfile
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 from cli_support import SCRIPTS, call, call_script, invoke, reply_from
+import cli_support
 import cli_fingerprints
 import cli_intake
 import cli_reports
 import cli_review
+import execution_journal
 import run_store
 import state
 from observations import record_observation
@@ -308,6 +314,59 @@ class ResumeCliTestCase(unittest.TestCase):
 
 
 class ResumeReadinessTests(ResumeCliTestCase):
+    def _write_execution_journal(self, run_dir, *, state_name='BUILDING'):
+        jobs = Path(run_dir) / 'execution' / 'jobs'
+        jobs.mkdir(parents=True, exist_ok=True)
+        os.chmod(jobs, 0o700)
+        job_id = 'job-' + 'a' * 32
+        path = execution_journal.write_journal(
+            run_dir, job_id, state=state_name, phase='build')
+        return execution_journal.journal_path(run_dir, job_id), path
+
+    def test_resume_exposes_pending_execution_journal_twice_read_only(self):
+        run_dir = self.init_with_finding()
+        journal_path, _doc = self._write_execution_journal(run_dir)
+        before = self.tree_hashes(self.workspace)
+        first = self.call('resume')
+        second = self.call('resume')
+        for reply in (first, second):
+            self.assertTrue(reply['success'], reply['errors'])
+            data = reply['data']
+            self.assertIn('execution_recovery', data)
+            self.assertTrue(data['execution_recovery']['pending'])
+            self.assertIn('EXECUTION_RECOVERY_REQUIRED',
+                          [w.get('code') for w in data['warnings']])
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertTrue(journal_path.is_file())
+
+    def test_resume_reports_malformed_execution_journal_without_mutation(self):
+        run_dir = self.init_with_finding()
+        journal_path, _doc = self._write_execution_journal(run_dir)
+        journal_path.write_text('{broken execution journal', encoding='utf-8')
+        before = self.tree_hashes(self.workspace)
+        reply = self.call('resume', code=3)
+        self.assertFalse(reply['success'])
+        data = reply['data']
+        self.assertFalse(data['valid'])
+        recovery = data['execution_recovery']
+        self.assertFalse(recovery['valid'])
+        self.assertIn('RECOVERY_JOURNAL_INVALID',
+                      [item.get('code') for item in recovery['errors']])
+        self.assertIn('RECOVERY_JOURNAL_INVALID',
+                      [item.get('code') for item in data['errors']])
+        self.assertIn('EXECUTION_RECOVERY_INVALID',
+                      [item.get('code') for item in data['warnings']])
+        self.assertEqual(self.tree_hashes(self.workspace), before)
+        self.assertTrue(journal_path.is_file())
+
+    def test_resume_without_execution_journal_keeps_legacy_shape(self):
+        self.init_with_finding()
+        reply = self.call('resume')
+        self.assertTrue(reply['success'], reply['errors'])
+        self.assertNotIn('execution_recovery', reply['data'])
+        self.assertNotIn('EXECUTION_RECOVERY_REQUIRED',
+                         [item.get('code') for item in reply['data']['warnings']])
+
     def test_resume_recovers_running_stage_idempotently_and_status_is_read_only(self):
         run_dir = self.init_with_finding()
         state_path = run_dir / 'state.json'
@@ -501,6 +560,12 @@ class ValidateTests(ResumeCliTestCase):
         report = self.call('report')
         self.assertTrue(report['data']['complete'])
         return run_dir
+
+    def test_nonempty_zh_is_fresh(self):
+        self.full_flow()
+        self.assertTrue(self.call('validate')['data']['valid'])
+        self.call('report', '--locale', 'zh-CN')
+        self.assertTrue(self.call('validate')['data']['valid'])
 
     def assert_tamper(self, relative, new_bytes, expected_codes, *,
                       record_id=None, finding_id=None):
@@ -2047,3 +2112,255 @@ class FingerprintTests(ResumeCliTestCase):
         self.assertEqual(self.read_state()['findings']['FIND-001']['stages']
                          ['static']['status'], 'PENDING')
         self.assertTrue(archive_dir.is_dir())
+
+
+class VerdictTransactionTests(ResumeCliTestCase):
+    def test_final_verdict_is_built_and_saved_while_workspace_lock_is_held(self):
+        self.init_with_finding()
+        self.archive_static('FIND-001')
+        self.archive_dynamic('FIND-001')
+        original_lock = run_store.workspace_lock
+        original_save = cli_review._save_final_verdict
+        depth = [0]
+        observed = []
+
+        @contextmanager
+        def tracked_lock(root):
+            with original_lock(root):
+                depth[0] += 1
+                try:
+                    yield
+                finally:
+                    depth[0] -= 1
+
+        def checked_save(*args, **kwargs):
+            observed.append(depth[0])
+            return original_save(*args, **kwargs)
+
+        with mock.patch.object(run_store, 'workspace_lock', tracked_lock), \
+                mock.patch.object(cli_review, '_save_final_verdict', checked_save):
+            result = cli_review.resolve_verdict(
+                'FIND-001', project=str(self.project),
+                run_id=self.run_dir.name, environ=self.env)
+        self.assertEqual(result['status'], 'FINAL')
+        self.assertEqual(observed, [1])
+
+    def test_concurrent_verdicts_serialize_and_both_updates_survive(self):
+        self.init_with_findings(2)
+        for finding_id in ('FIND-001', 'FIND-002'):
+            self.archive_static(finding_id)
+            self.archive_dynamic(finding_id)
+        trace = self.root / 'verdict-trace.log'
+        gate = self.root / 'verdict-gate'
+        script = self.crash_script('hold-verdict-lock.py', [
+            'import run_store, time',
+            f'_trace = {str(trace)!r}',
+            f'_gate = {str(gate)!r}',
+            'def _log(message):',
+            "    with open(_trace, 'a', encoding='utf-8') as handle:",
+            "        handle.write(message + '\\n')",
+            '_original_build = cli_review._build_final_document',
+            '_original_lock = run_store.workspace_lock',
+            'def _traced_lock(root):',
+            "    _log('LOCK_ATTEMPT')",
+            '    return _original_lock(root)',
+            'run_store.workspace_lock = _traced_lock',
+            'def _hold(*args, **kwargs):',
+            '    if args[1] == "FIND-001":',
+            "        _log('BUILDING')",
+            '        while not os.path.exists(_gate):',
+            '            time.sleep(0.05)',
+            '    return _original_build(*args, **kwargs)',
+            'cli_review._build_final_document = _hold',
+        ])
+        def spawn(finding_id, name):
+            return subprocess.Popen(
+                [sys.executable, str(script), 'verdict', finding_id,
+                 '--run', self.run_dir.name], cwd=self.project, env=self.env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True)
+        first = spawn('FIND-001', 'a')
+        second = None
+        try:
+            import time
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if trace.exists() and 'BUILDING' in trace.read_text(encoding='utf-8'):
+                    break
+                if first.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertIn('BUILDING', trace.read_text(encoding='utf-8'))
+            self.assertIsNone(first.poll())
+            second = spawn('FIND-002', 'b')
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                lines = trace.read_text(encoding='utf-8').splitlines() if trace.exists() else []
+                if lines.count('LOCK_ATTEMPT') >= 2:
+                    break
+                if second.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(
+                (trace.read_text(encoding='utf-8').splitlines().count('LOCK_ATTEMPT')),
+                2)
+            self.assertIsNone(second.poll(), 'second verdict should wait on the workspace lock')
+            gate.write_text('go', encoding='utf-8')
+            first_out, first_err = first.communicate(timeout=10)
+            second_out, second_err = second.communicate(timeout=10)
+            self.assertEqual(first.returncode, 0, first_err)
+            self.assertEqual(second.returncode, 0, second_err)
+            self.assertEqual(json.loads(first_out)['data']['status'], 'FINAL')
+            self.assertEqual(json.loads(second_out)['data']['status'], 'FINAL')
+        finally:
+            gate.write_text('go', encoding='utf-8')
+            for process in (first, second):
+                if process is None:
+                    continue
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                for stream in (process.stdout, process.stderr):
+                    try:
+                        stream.close()
+                    except (AttributeError, OSError, ValueError):
+                        pass
+        saved = self.read_state()
+        for finding_id in ('FIND-001', 'FIND-002'):
+            self.assertEqual(
+                saved['findings'][finding_id]['stages']['judge']['status'],
+                'COMPLETED')
+            self.assertTrue(
+                (self.run_dir / 'findings' / finding_id / 'verdict.json').is_file())
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_failed_verdict_save_preserves_other_completed_finding(self):
+        self.init_with_findings(2)
+        self.archive_static('FIND-002')
+        self.archive_dynamic('FIND-002')
+        self.assertEqual(
+            self.call('verdict', 'FIND-002')['data']['status'], 'FINAL')
+        self.archive_static('FIND-001')
+        self.archive_dynamic('FIND-001')
+        before = self.read_state()
+        original_save = cli_review.state.save
+
+        def fail_save(path, value):
+            if Path(path).name == 'state.json':
+                raise OSError('injected verdict state save failure')
+            return original_save(path, value)
+
+        with mock.patch.object(cli_review.state, 'save', side_effect=fail_save):
+            with self.assertRaises(OSError):
+                cli_review.resolve_verdict(
+                    'FIND-001', project=str(self.project),
+                    run_id=self.run_dir.name, environ=self.env)
+        after = self.read_state()
+        self.assertEqual(
+            after['findings']['FIND-002'], before['findings']['FIND-002'])
+        self.assertEqual(
+            after['findings']['FIND-001']['stages']['judge']['status'],
+            before['findings']['FIND-001']['stages']['judge']['status'])
+        self.assertTrue(
+            (self.run_dir / 'findings' / 'FIND-002' / 'verdict.json').is_file())
+
+    def test_post_write_failure_restores_state_and_removes_failed_verdict(self):
+        self.init_with_findings(2)
+        self.archive_static('FIND-002')
+        self.archive_dynamic('FIND-002')
+        self.assertEqual(
+            self.call('verdict', 'FIND-002')['data']['status'], 'FINAL')
+        self.archive_static('FIND-001')
+        self.archive_dynamic('FIND-001')
+        before = self.read_state()
+        original_save = cli_review.state.save
+        failed_once = [False]
+
+        def fail_after_write(path, value):
+            result = original_save(path, value)
+            if (Path(path).name == 'state.json' and not failed_once[0]):
+                failed_once[0] = True
+                raise OSError('injected post-write verdict state failure')
+            return result
+
+        with mock.patch.object(
+                cli_review.state, 'save', side_effect=fail_after_write):
+            with self.assertRaises(OSError):
+                cli_review.resolve_verdict(
+                    'FIND-001', project=str(self.project),
+                    run_id=self.run_dir.name, environ=self.env)
+        self.assertTrue(failed_once[0])
+        self.assertEqual(self.read_state(), before)
+        self.assertFalse(
+            (self.run_dir / 'findings' / 'FIND-001' / 'verdict.json').exists())
+        self.assertTrue(
+            (self.run_dir / 'findings' / 'FIND-002' / 'verdict.json').is_file())
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+class LegacyVerdictWithoutHistoryTests(ResumeCliTestCase):
+    def _legacy_verdict_fixture(self):
+        legacy_root = self.root / 'legacy-cli'
+        legacy_root.mkdir()
+        archive = subprocess.Popen(
+            ['git', '-C', str(Path(__file__).resolve().parents[1]),
+             'archive', '2af9f7e', 'skills/report-to-crash-verify'],
+            stdout=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=archive.stdout, mode='r|') as stream:
+                stream.extractall(legacy_root)
+        finally:
+            archive.stdout.close()
+        self.assertEqual(archive.wait(), 0)
+        legacy_rtc = (legacy_root / 'skills' / 'report-to-crash-verify'
+                      / 'scripts' / 'rtc.py')
+        self.assertTrue(legacy_rtc.is_file())
+        with mock.patch.object(cli_support, 'ENTRY', legacy_rtc):
+            run_dir = self.init_with_finding()
+            self.archive_static('FIND-001')
+            self.archive_dynamic('FIND-001')
+            verdict = self.call('verdict', 'FIND-001')
+        self.assertEqual(verdict['data']['status'], 'FINAL')
+        return run_dir
+
+    def test_legacy_verdict_without_history_stays_valid_and_is_not_rewritten(self):
+        run_dir = self._legacy_verdict_fixture()
+        verdict_path = run_dir / 'findings' / 'FIND-001' / 'verdict.json'
+        before = verdict_path.read_bytes()
+        document = json.loads(before)
+        self.assertNotIn('history_binding', document['extensions'])
+        self.assertFalse((run_dir / 'history.json').exists())
+        validated = self.call('validate')
+        self.assertTrue(validated['data']['valid'], validated['errors'])
+        resumed = self.call('resume')
+        self.assertTrue(resumed['success'], resumed['errors'])
+        self.assertEqual(verdict_path.read_bytes(), before)
+        self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_legacy_verdict_expires_after_relevant_history_is_imported(self):
+        run_dir = self._legacy_verdict_fixture()
+        verdict_path = run_dir / 'findings' / 'FIND-001' / 'verdict.json'
+        before = verdict_path.read_bytes()
+        record = {
+            'schema_version': 1, 'id': 'hist-legacy-001',
+            'source': 'curl-8.4.0', 'version': 'v1',
+            'environment': 'ubuntu-22.04-gcc12',
+            'configuration': {'sanitizer': 'asan'},
+            'kind': 'CI_TEST', 'status': 'PASSED',
+            'summary': 'legacy-compatible historical CI record',
+            'refs': ['archived://ci/legacy-001'],
+        }
+        history_path = self.write_text('history-legacy.json', json.dumps(record))
+        imported = self.call(
+            'history', 'import', '--file', str(history_path),
+            '--run', self.run_dir.name)
+        self.assertTrue(imported['data']['changed'])
+        bound = self.call(
+            'history', 'bind', '--record-id', 'hist-legacy-001',
+            '--finding-id', 'FIND-001', '--basis', 'STATIC-001',
+            '--run', self.run_dir.name)
+        self.assertTrue(bound['data']['changed'])
+        self.assertTrue(bound['data']['comparable'])
+        stale = self.call('validate', code=3)
+        codes = [item.get('code') for item in stale['data']['errors']]
+        self.assertIn('VERDICT_HISTORY_CHANGED', codes)
+        self.assertEqual(verdict_path.read_bytes(), before)

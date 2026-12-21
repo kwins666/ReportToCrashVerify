@@ -313,6 +313,7 @@ from pathlib import Path
 
 from jsonschema.exceptions import ValidationError
 
+import crash_stack
 import intake
 import observations
 import run_store
@@ -604,6 +605,13 @@ def _validate_record(record, finding, expected_finding_id):
         _bad('evidence version does not match the finding version')
     if kind == 'dynamic':
         _validate_dynamic_observation(record)
+        extensions = record.get('extensions')
+        if isinstance(extensions, Mapping) and 'rtc_execution' in extensions:
+            import execution_results
+            try:
+                execution_results.validate_record_binding(record, expected_finding_id, finding_version)
+            except execution_results.ResultEvidenceError:
+                _bad('execution evidence binding does not match this finding')
     _record_review_reasons(record)
     _normalized_refs(record, kind)
     return kind
@@ -739,6 +747,14 @@ def _build_manifest(record_id, kind, record, record_bytes, artifacts,
         'fingerprint_mode': baseline['fingerprint_mode'],
         'fingerprint': copy.deepcopy(baseline['fingerprint']),
     }
+    if kind == 'dynamic' and isinstance(record.get('extensions'), Mapping) and 'rtc_execution' in record['extensions']:
+        binding = record['extensions']['rtc_execution']
+        ref_to_digest = {ref: _sha256_hex(data) for ref, data in artifacts}
+        expected = binding.get('artifact_sha256') if isinstance(binding, Mapping) else None
+        if not isinstance(expected, Mapping) or any(ref not in ref_to_digest or ref_to_digest[ref] != digest
+                                                    for ref, digest in expected.items()):
+            _bad('execution evidence artifacts do not match their binding')
+        manifest['execution_provenance'] = copy.deepcopy(binding)
     try:
         manifest_bytes = _serialize_bytes(manifest)
     except (TypeError, ValueError, UnicodeError, RecursionError):
@@ -880,6 +896,13 @@ def _inspect_archive(run_dir, record_id):
 def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
                       manifest, manifest_bytes):
     keys = set(manifest)
+    execution_provenance = manifest.get('execution_provenance')
+    if execution_provenance is not None:
+        if set(manifest) != set(_MANIFEST_KEYS) | {'execution_provenance'}:
+            return False
+        if kind != 'dynamic' or not isinstance(record.get('extensions'), Mapping) or record['extensions'].get('rtc_execution') != execution_provenance:
+            return False
+        keys = set(_MANIFEST_KEYS)
     if keys not in (_LEGACY_MANIFEST_KEYS, _MANIFEST_KEYS):
         return False
     if keys == _MANIFEST_KEYS:
@@ -937,6 +960,7 @@ def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
     if stat.S_ISLNK(blob_info.st_mode) or not stat.S_ISDIR(blob_info.st_mode):
         return False
     total = 0
+    artifacts = {}
     for entry in refs:
         if not isinstance(entry, dict) or set(entry) != _MANIFEST_REF_KEYS:
             return False
@@ -958,6 +982,22 @@ def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
             return False
         if (not blob or len(blob) != entry['size']
                 or _sha256_hex(blob) != entry['sha256']):
+            return False
+        artifacts[entry['ref']] = blob
+    if kind == 'dynamic':
+        try:
+            crash_stack.validate_record_crash_stack(record, artifacts)
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            return False
+    if execution_provenance is not None:
+        try:
+            import execution_results
+            execution_results.validate_execution_extension(
+                run_dir, record,
+                artifacts={entry['ref']: _read_bounded_regular(
+                    blobs_dir / entry['sha256'], MAX_ARTIFACT_BYTES)
+                    for entry in refs})
+        except Exception:
             return False
     return True
 
@@ -1535,6 +1575,11 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
         refs = _normalized_refs(record, kind)
         artifacts = _read_artifacts(base, refs)
         try:
+            crash_stack.validate_record_crash_stack(
+                record, dict(artifacts))
+        except ValueError as exc:
+            _bad(str(exc))
+        try:
             record_bytes = _serialize_bytes(record)
         except (TypeError, ValueError, UnicodeError, RecursionError):
             _bad('evidence record cannot be serialized')
@@ -2075,7 +2120,15 @@ def _save_final_verdict(context, state_doc, finding_id, doc, record_ids,
         _conflict('run state is missing or invalid')
     old_state = copy.deepcopy(state_doc)
     old_verdict = existing_verdict
+    retraction = None
     try:
+        if existing_verdict is not None:
+            # The judge state archives the superseded evidence descriptor and
+            # points at the content-addressed verdict body.  Preserve that
+            # body before replacing the current verdict so re-resolving after
+            # a history binding change does not leave a dangling history pin.
+            retraction = _retract_verdict(
+                run_dir, finding_id, state_doc=state_doc, force=True)
         _replace_regular_file(verdict_path, verdict_bytes)
         evidence = {
             'refs': [verdict_ref],
@@ -2100,7 +2153,10 @@ def _save_final_verdict(context, state_doc, finding_id, doc, record_ids,
                 _replace_regular_file(state_path, old_state_bytes)
         except (OSError, ValueError):
             pass
-        _restore_file_bytes(verdict_path, old_verdict)
+        if retraction is not None:
+            _undo_retraction(retraction)
+        else:
+            _restore_file_bytes(verdict_path, old_verdict)
         raise
     return _final_data(
         context['run_id'], finding_id, doc, changed=True, idempotent=False,
@@ -2241,6 +2297,10 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
             finding, finding_id, branches, result, inputs['reason_set'],
             reviews, review_records,
             baseline=_state_baseline_snapshot(state_doc))
+        import cli_history
+        history_binding = cli_history.verdict_history_binding(
+            run_dir, finding_id, finding.get('version'))
+        doc['extensions']['history_binding'] = history_binding
         try:
             intake.validate_verdict(doc)
         except (ValidationError, ValueError, TypeError, KeyError):
@@ -2248,8 +2308,7 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
         record_ids = _record_ids_for(branches, review_records)
         review_ids = [archive['id'] for archive in review_records]
         return _save_final_verdict(
-            context, state_doc, finding_id, doc, record_ids, review_ids,
-            result)
+            context, state_doc, finding_id, doc, record_ids, review_ids, result)
 
 
 def adopt_orphan_archives(run_dir, state_doc):

@@ -50,6 +50,24 @@ projection live in ``cli_reports``.  ``validate`` maps an integrity failure to
 ``success: false`` with exit 3 while keeping the structured checks/errors in
 ``data``.  Optional real-baseline collection/binding lives in
 ``cli_fingerprints``; the CLI never fabricates a source/build fingerprint.
+
+v0.3 Task 1 registers ``plan``.  ``execution_plan`` validates the closed,
+data-only plan contract against a trusted versioned execution config and test
+catalog in the run workspace, derives a canonical content ID and atomically
+persists ``<run>/execution/plans/<id>.json``.  It records a proposal only:
+no process/Docker execution, approval or dynamic evidence is produced.  A
+missing config/catalog is a failed envelope with ``MISSING_MATERIAL`` (exit
+3) and structured ``data.gaps``; nothing is written in that case.
+
+Attribution Task 4 registers ``attribution`` with ``record``, ``compare``,
+``adjudicate`` and ``status``.  ``cli_attribution`` is the process boundary
+for the immutable records and read-only derived summary in
+``attribution_store``.  ``record``/``compare`` append frozen opinions or a
+comparison, ``adjudicate`` appends only an explicit human draft and
+``status`` acquires no lock and never writes.  Conflicts, pending reviews and
+undetermined opinions are successful business states (exit 0); corrupt
+finding records are isolated into structured errors while valid findings are
+still returned.  No command prompts or auto-adjudicates.
 """
 
 from __future__ import annotations
@@ -84,6 +102,10 @@ ERROR_EXIT_CODES = {
     'MISSING_MATERIAL': EXIT_STATE,
     'IO_ERROR': EXIT_IO,
     'INTERNAL_ERROR': EXIT_INTERNAL,
+    'CONTROLLER_UNAVAILABLE': EXIT_STATE,
+    'CONTROLLER_PROTOCOL_ERROR': EXIT_STATE,
+    'EXECUTION_BLOCKED': EXIT_STATE,
+    'EXECUTION_STATUS_UNKNOWN': EXIT_STATE,
 }
 
 MAX_ERROR_MESSAGE = 200
@@ -285,7 +307,8 @@ def _report_handler(args):
 
     data = report_run(
         project=args.project, output=args.output, run_id=args.run,
-        include_description=args.include_description)
+        include_description=args.include_description,
+        locale=getattr(args, 'locale', 'en'))
     return response(data, run_id=data.get('run_id'))
 
 
@@ -300,6 +323,155 @@ def _fingerprint_handler(args):
         data = refresh(**options)
     else:
         data = show(**options)
+    return response(data, run_id=data.get('run_id'))
+
+
+def _history_handler(args):
+    from cli_history import bind_history, import_history, list_history
+    if args.action == 'import':
+        if not args.file:
+            raise CommandError('BAD_ARGUMENTS', 'history import requires --file')
+        data = import_history(file_path=args.file, project=args.project,
+                              output=args.output, run_id=args.run)
+    elif args.action == 'bind':
+        if not args.record_id or not args.finding_id or not args.basis:
+            raise CommandError(
+                'BAD_ARGUMENTS',
+                'history bind requires --record-id, --finding-id and --basis')
+        data = bind_history(
+            record_id=args.record_id, finding_id=args.finding_id,
+            basis=list(args.basis), project=args.project,
+            output=args.output, run_id=args.run)
+    else:
+        from run_store import locate_run
+        context = locate_run(project=args.project, output=args.output, run_id=args.run)
+        data = {'run_id': context['run_id'], 'records': list_history(context['run_dir'])}
+    return response(data, run_id=data.get('run_id'))
+
+
+def _plan_handler(args):
+    from execution_plan import plan_run
+
+    data = plan_run(
+        project=args.project, output=args.output, run_id=args.run,
+        profile=args.profile)
+    if data.get('status') != 'PLANNED':
+        # Missing trusted execution inputs are a structured gap, not a plan.
+        # Return a failed envelope with the same stable exit code as other
+        # missing material while keeping the gap details in ``data``.
+        errors = [error_item(
+            'MISSING_MATERIAL',
+            'engineering test plan is blocked by missing inputs')]
+        return response(data, run_id=data.get('run_id'), errors=errors)
+    return response(data, run_id=data.get('run_id'))
+
+
+def _controller_operation(args, operation):
+    """Submit one closed execute/cancel request to the trusted controller.
+
+    The CLI never executes a recipe, starts Docker or fabricates an approval.
+    It forwards only validated plan/finding/run identifiers over the local
+    controller endpoint through ControllerClient.  Without a configured
+    endpoint (or when the controller is absent) the structured UNAVAILABLE
+    result is returned with no fallback execution.
+    """
+    from controller_client import ControllerClient, ControllerClientError
+
+    context = None
+    try:
+        from run_store import locate_run
+        context = locate_run(
+            project=args.project, output=args.output, run_id=args.run)
+    except CommandError:
+        if args.endpoint is not None:
+            raise
+        # No controller is configured: return the structured unavailable
+        # result even when local run resolution is unavailable.
+        context = None
+    run_id = context.get('run_id') if isinstance(context, Mapping) else args.run
+    workspace_root = (context.get('workspace_root')
+                      if isinstance(context, Mapping) else None)
+    try:
+        client = ControllerClient(args.endpoint, workspace_root=workspace_root)
+        if operation == 'execute':
+            result = client.execute_job(
+                args.plan_id, args.finding_id, run_id=run_id)
+        else:
+            result = client.cancel_job(args.plan_id, run_id=run_id)
+    except ControllerClientError as exc:
+        data = {
+            'schema_version': 1, 'ok': False, 'status': 'ERROR',
+            'code': exc.code, 'available': False, 'executed': False,
+            'operation': operation, 'response': None,
+        }
+        return response(data, run_id=run_id, errors=[error_item(
+            'BAD_ARGUMENTS', 'controller request or endpoint is invalid')])
+    if result.get('status') == 'UNAVAILABLE':
+        return response(result, run_id=run_id, errors=[error_item(
+            'CONTROLLER_UNAVAILABLE', 'trusted controller is unavailable')])
+    if (result.get('status') == 'UNKNOWN'
+            or result.get('reconciliation_required') is True):
+        return response(result, run_id=run_id, errors=[error_item(
+            'EXECUTION_STATUS_UNKNOWN',
+            'controller may have received the request; state is unknown and reconciliation is required')])
+    if result.get('status') == 'ERROR':
+        return response(result, run_id=run_id, errors=[error_item(
+            'CONTROLLER_PROTOCOL_ERROR',
+            'controller response was not trustworthy')])
+    if result.get('ok') is not True:
+        return response(result, run_id=run_id, errors=[error_item(
+            'EXECUTION_BLOCKED', 'controller did not complete the execution request')])
+    return response(result, run_id=run_id)
+
+
+def _execute_handler(args):
+    return _controller_operation(args, 'execute')
+
+
+def _cancel_handler(args):
+    return _controller_operation(args, 'cancel')
+
+
+def _attribution_handler(args):
+    from cli_attribution import (
+        adjudicate,
+        attribution_overview,
+        compare_opinions,
+        help_data,
+        record_opinion,
+    )
+
+    action = getattr(args, 'attribution_command', None)
+    if action is None:
+        if getattr(args, 'attribution_help', False):
+            return response(help_data())
+        raise CommandError('BAD_ARGUMENTS', 'attribution requires a subcommand')
+    options = dict(
+        project=args.project, output=args.output, run_id=args.run)
+    if action == 'record':
+        data = record_opinion(
+            args.finding_id, file_path=args.file_path, **options)
+    elif action == 'compare':
+        data = compare_opinions(
+            args.finding_id,
+            executor_id=args.executor_id,
+            blind_id=args.blind_id,
+            record_id=args.record_id,
+            actor=args.actor,
+            created_at=args.created_at,
+            public_difference=args.public_difference,
+            **options)
+    elif action == 'adjudicate':
+        data = adjudicate(
+            args.finding_id, file_path=args.file_path, **options)
+    else:
+        data = attribution_overview(
+            finding_id=args.finding_id, **options)
+        errors = [
+            error_item(item['code'], item['message'])
+            for item in data.get('errors', [])
+        ]
+        return response(data, run_id=data.get('run_id'), errors=errors)
     return response(data, run_id=data.get('run_id'))
 
 
@@ -465,6 +637,9 @@ def build_parser() -> RtcArgumentParser:
         '--include-description', dest='include_description',
         action='store_true',
         help='include the finding description (caller attests it is safe)')
+    report_parser.add_argument(
+        '--locale', choices=('en', 'zh-CN'), default='en',
+        help='report language; zh-CN adds localized pages and dimensions')
     report_parser.set_defaults(handler=_report_handler)
 
     fingerprint_parser = commands.add_parser(
@@ -484,6 +659,161 @@ def build_parser() -> RtcArgumentParser:
         choices=('show', 'bind', 'refresh'),
         help='show (default), bind or refresh the run baseline')
     fingerprint_parser.set_defaults(handler=_fingerprint_handler)
+
+    history_parser = commands.add_parser(
+        'history',
+        help='inspect, import or explicitly bind isolated historical evidence')
+    add_common_arguments(history_parser)
+    history_parser.add_argument('action', choices=('import', 'list', 'bind'))
+    history_parser.add_argument('--file', metavar='PATH', default=None)
+    history_parser.add_argument('--record-id', metavar='ID', default=None)
+    history_parser.add_argument('--finding-id', metavar='ID', default=None)
+    history_parser.add_argument('--basis', metavar='EVIDENCE_ID',
+                                action='append', default=None)
+    history_parser.set_defaults(handler=_history_handler)
+
+    plan_parser = commands.add_parser(
+        'plan',
+        help='validate and persist an immutable data-only engineering test plan',
+        description=(
+            'Build a closed, versioned plan from the trusted test catalog and '
+            'execution configuration in the run workspace, then atomically '
+            'persist it below <run>/execution/plans/<plan-id>.json. Requires '
+            'an explicit existing --run and matching --project (or cwd) '
+            'identity. This command only records a proposal: it starts no '
+            'program or container and grants no approval. Missing config or '
+            'catalog returns structured gaps without writing a plan.'))
+    add_common_arguments(plan_parser)
+    plan_parser.add_argument(
+        '--profile', metavar='PROFILE', required=True,
+        choices=('quick', 'standard', 'deep'),
+        help='approved resource/test tier: quick, standard or deep')
+    plan_parser.set_defaults(handler=_plan_handler)
+
+    execute_parser = commands.add_parser(
+        'execute',
+        help='submit one approved plan/finding to the trusted controller',
+        description=(
+            'Forward only the validated plan ID, existing finding ID and run '
+            'identity to the configured local controller endpoint through '
+            'ControllerClient. This command never runs Docker or a recipe '
+            'locally, never approves itself, and returns a structured '
+            'UNAVAILABLE result with no fallback execution when no controller '
+            'is reachable. Trusted recipe commands are fixed by the '
+            'controller.'))
+    add_common_arguments(execute_parser)
+    execute_parser.add_argument(
+        '--plan-id', dest='plan_id', metavar='ID', required=True,
+        help='immutable engineering test plan content ID')
+    execute_parser.add_argument(
+        '--finding-id', dest='finding_id', metavar='ID', required=True,
+        help='existing finding identifier such as FIND-001')
+    execute_parser.add_argument(
+        '--endpoint', metavar='PATH', default=None,
+        help='trusted controller local Unix-domain socket outside the workspace')
+    execute_parser.set_defaults(handler=_execute_handler)
+
+    cancel_parser = commands.add_parser(
+        'cancel',
+        help='request cancellation of one plan job from the trusted controller',
+        description=(
+            'Forward only the validated plan ID and run identity to the '
+            'configured local controller endpoint through ControllerClient. '
+            'Unknown plans or an absent controller return structured results; '
+            'no local process or fallback execution is started.'))
+    add_common_arguments(cancel_parser)
+    cancel_parser.add_argument(
+        '--plan-id', dest='plan_id', metavar='ID', required=True,
+        help='immutable engineering test plan content ID')
+    cancel_parser.add_argument(
+        '--endpoint', metavar='PATH', default=None,
+        help='trusted controller local Unix-domain socket outside the workspace')
+    cancel_parser.set_defaults(handler=_cancel_handler)
+
+    attribution_parser = commands.add_parser(
+        'attribution',
+        help='record, compare, adjudicate or summarize crash attribution reviews',
+        description=(
+            'Record one bounded frozen EXECUTOR/BLIND opinion, append a '
+            'COMPARISON of two frozen opinions, append an explicit human '
+            'ADJUDICATION draft, or read the derived status summary. The '
+            'host derives material dependencies and never prompts or '
+            'auto-adjudicates. Conflicts, PENDING and UNDETERMINED are '
+            'successful business states; corrupt finding records fail while '
+            'valid findings are preserved. Use "attribution --help" for '
+            'the four subcommands.'))
+    add_common_arguments(attribution_parser)
+    attribution_parser.add_argument(
+        '--help', dest='attribution_help', action='store_true',
+        help='list the attribution subcommands and their usage')
+    attribution_parser.set_defaults(handler=_attribution_handler)
+    attribution_commands = attribution_parser.add_subparsers(
+        dest='attribution_command', metavar='ACTION')
+
+    attribution_record = attribution_commands.add_parser(
+        'record',
+        help='record one frozen EXECUTOR or BLIND opinion')
+    add_common_arguments(attribution_record)
+    attribution_record.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', required=True,
+        help='numeric finding identifier such as FIND-001')
+    attribution_record.add_argument(
+        '--file', dest='file_path', metavar='PATH', required=True,
+        help=(
+            'bounded strict UTF-8 JSON EXECUTOR/BLIND opinion; the host '
+            'derives dependencies'))
+    attribution_record.set_defaults(handler=_attribution_handler)
+
+    attribution_compare = attribution_commands.add_parser(
+        'compare',
+        help='append a COMPARISON of two frozen attribution opinions')
+    add_common_arguments(attribution_compare)
+    attribution_compare.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', required=True,
+        help='numeric finding identifier such as FIND-001')
+    attribution_compare.add_argument(
+        '--executor', dest='executor_id', metavar='RECORD_ID', required=True,
+        help='existing frozen EXECUTOR opinion record id')
+    attribution_compare.add_argument(
+        '--blind', dest='blind_id', metavar='RECORD_ID', required=True,
+        help='existing frozen BLIND opinion record id')
+    attribution_compare.add_argument(
+        '--id', dest='record_id', metavar='RECORD_ID', required=True,
+        help='new comparison record id')
+    attribution_compare.add_argument(
+        '--actor', metavar='NAME', required=True,
+        help='identifier of the host actor appending the comparison')
+    attribution_compare.add_argument(
+        '--created-at', dest='created_at', metavar='ISO', default=None,
+        help='UTC ISO timestamp; defaults to the current UTC time')
+    attribution_compare.add_argument(
+        '--public-difference', dest='public_difference', metavar='TEXT',
+        default=None,
+        help='optional public explanation of the difference')
+    attribution_compare.set_defaults(handler=_attribution_handler)
+
+    attribution_adjudicate = attribution_commands.add_parser(
+        'adjudicate',
+        help='append only an explicit human ADJUDICATION draft')
+    add_common_arguments(attribution_adjudicate)
+    attribution_adjudicate.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', required=True,
+        help='numeric finding identifier such as FIND-001')
+    attribution_adjudicate.add_argument(
+        '--file', dest='file_path', metavar='PATH', required=True,
+        help=(
+            'bounded strict UTF-8 JSON ADJUDICATION draft; the host '
+            'derives dependencies'))
+    attribution_adjudicate.set_defaults(handler=_attribution_handler)
+
+    attribution_status = attribution_commands.add_parser(
+        'status',
+        help='read attribution status and aggregate pending counts')
+    add_common_arguments(attribution_status)
+    attribution_status.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', default=None,
+        help='limit the read-only summary to one finding')
+    attribution_status.set_defaults(handler=_attribution_handler)
     return parser
 
 

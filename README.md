@@ -1,5 +1,13 @@
 # Report-to-Crash-Verify
 
+> **v0.3 development checkpoint (not released).** Offline remediation,
+> source-snapshot, execution-planning and attribution-review foundations are
+> on `feature/v0.3-docker-validation`, together with one scoped real
+> case-001 debug-ASan and host-mediated attribution acceptance. The
+> [v0.3 acceptance status](docs/acceptance-v0.3.md) and
+> [case-001 follow-up](docs/acceptance-v0.3-case001.md) separate verified
+> behavior from remaining NOT_RUN gates.
+
 Report-to-Crash-Verify is an **offline review slice** for one existing suspected
 C/C++ userland vulnerability report. The v0.2 host **Skill** interprets the
 request and existing evidence; the `rtc.py` CLI validates, archives, tracks
@@ -25,9 +33,10 @@ Implemented and offline-tested in this revision:
   under its run directory.
 - **Machine-readable commands**: `init`, `status`, `import`, `list`, `show`,
   `evidence`, `verdict`, `fingerprint [show|bind|refresh]`, `resume`,
-  `validate`, `report`. Every invocation emits exactly one JSON envelope; exit
-  codes are `0` success/business result, `1` fixed `INTERNAL_ERROR`, `2` bad
-  arguments, `3` state conflict or missing material, `4` I/O failure.
+  `validate`, `report`, `attribution [record|compare|adjudicate|status]`.
+  Every invocation emits exactly one JSON envelope; exit codes are `0`
+  success/business result, `1` fixed `INTERNAL_ERROR`, `2` bad arguments, `3`
+  state conflict or missing material, `4` I/O failure.
 - **Four report inputs**: SARIF directly; JSON by RFC 6901 pointer; Markdown
   and natural-language text by exact decoded Unicode code-point ranges
   (`[start, end)`), with role-supplied extraction/context and immutable input
@@ -77,6 +86,16 @@ Implemented and offline-tested in this revision:
   only when the caller explicitly opts in with `--include-description`
   (attesting it is already safe). Untrusted values are escaped as data in
   Markdown and written through text nodes in the single-file offline HTML.
+- **Attribution review records**: immutable per-finding opinions, comparisons
+  and explicit human adjudications are appended by `rtc attribution`, with a
+  durable sorted index and structural current-head validation (never
+  timestamp choice), and read-only derived `human_pending`, `needs_review` and
+  `unresolved` status. Blind bundles use anonymous tokens and a host-only
+  reverse mapping; exact material dependencies come from the finding, current
+  verdict and its evidence archives. Conflicts stay unattended pending, with
+  no extra signature or automatic adjudication. Reports publish only the
+  bounded `attribution` allowlist; runs with no records omit the field. See
+  [docs/usage.md](docs/usage.md).
 - **Installation adapter (verified host: DSH `0.3.0-rc.4`)**: POSIX wrappers
   `install.sh` / `uninstall.sh` plus `tools/install_skill.py` and
   `tools/platforms/dsh.py`, with manifest-owned dev symlink or formal atomic
@@ -105,15 +124,26 @@ review of a curl advisory completed. The [acceptance record](docs/acceptance-v0.
 separates version applicability from the inconclusive verdict and documents
 the non-native Chinese report and browser isolation issue.
 
+### case-001 debug-ASan and attribution follow-up
+
+One authorized developer-side run of `case-001` on 2026-12-21 used a debug
+ASan rebuild and reproduced the target recursive stack with libcurl source
+locations; a same-build 200-entry control completed. Read-only validation
+passed and the regenerated zh-CN report kept a bounded 20-frame projection.
+A fresh blind-attribution reviewer received only the anonymized bundle and
+role brief; after the blind result, executor and blind opinions both recorded
+`TARGET`/`HIGH` (`AGREED`). This review used prompt/context isolation, not an
+OS-enforced sandbox. See the [case-001 follow-up](docs/acceptance-v0.3-case001.md).
+
 ### NOT_RUN / not delivered / not claimed
 
-- **Independent blind-agent test: NOT_RUN.** No Agent was run against a
-  sandbox containing only Skill/runtime/synthetic input copies without the
-  repository, scorer, design or answers. The automated synthetic pilot is
-  deterministic CLI/scorer verification, **not** blind or non-blind Agent
-  behavior evidence.
-- **Agent behavior scenarios: NOT_RUN.** The curl trial did not exercise
-  the full suite in `tests/agent-behavior/scenarios.md`.
+- **Full independent blind-agent acceptance: NOT_RUN.** One host-mediated
+  blind attribution review used a fresh subagent instructed to read only the
+  anonymized bundle and role brief. It was not an OS-enforced sandbox or the
+  full scenario suite. The automated synthetic pilot remains deterministic
+  CLI/scorer verification, not blind or non-blind Agent behavior evidence.
+- **Full Agent behavior scenarios: NOT_RUN.** The single case-001 attribution
+  review did not exercise the full suite in `tests/agent-behavior/scenarios.md`.
 - **Manual browser acceptance: NOT_RUN.** Offline HTML is statically/data/
   safety-tested; the suite launches no browser and records no manual or
   headless-Chrome smoke run. Do not claim browser-verified UI.
@@ -122,7 +152,8 @@ the non-native Chinese report and browser isolation issue.
 - **Real target / live execution: not delivered.** There is no live
   build/test/fuzz executor, sandbox controller, crash-input synthesis, LLM API,
   network adapter, or Agent launcher. A scheduled job is a plan, not
-  execution. Multi-platform compatibility is claimed only for DSH
+  execution; the manual case-001 run did not deliver or invoke such a runtime.
+  Multi-platform compatibility is claimed only for DSH
   `0.3.0-rc.4`; Claude Code and Codex are not verified/claimed.
 
 ## Architecture
@@ -332,14 +363,26 @@ Command details:
   render-only repeat. See [docs/usage.md](docs/usage.md) for the detailed
   layout, error codes and lifecycle.
 - **Report redaction:** default rows use an allowlist and omit descriptions,
-  raw report text, logs, evidence prose and imported snapshots. Title, paths,
-  locations and reference strings still come from input and must be redacted
-  by the caller before invocation. `--include-description` is an explicit
-  opt-in by a caller attesting the description is already safe; it does not
-  sanitize. The renderer's `[redacted raw log]` key guard is only a narrow
-  structural guard. Never pass a filtered subset back to the renderer; report
-  always renders complete rows. A finding without a trusted final verdict is
-  an incomplete row, never a false `CONFIRMED`.
+  raw report text, logs, evidence prose and imported snapshots. The sole
+  exception is the optional structured `crash_stack` excerpt copied only for a
+  current trusted final `CONFIRMED` row from its bound primary dynamic
+  archive: archive-validated exact sanitizer diagnostic lines and the old
+  archived 20-head/10-tail layout (all frames through 30 total; counts, spans,
+  and 16 KiB cap), with raw archives never migrated or rewritten. Public JSON
+  uses a separate derived `layout: "head20-v1"` view: at most 20 head frames,
+  empty `tail_frames`, and `omitted_frames` including former tail frames;
+  re-running `rtc report` regenerates stale report artifacts. Report code
+  never scans logs; omitting the field is legal and not a negative verdict.
+  Title, paths, locations, reference strings, and reviewer-selected stack
+  lines still come from input and must be publication-safe before invocation;
+  validation and escaping are not redaction. `--include-description` is an
+  explicit opt-in by a caller attesting the description is already safe; it
+  does not sanitize. The renderer's `[redacted raw log]` key guard is only a
+  narrow structural guard. Never pass a filtered subset back to the renderer;
+  report always renders complete rows. A finding without a trusted final
+  verdict is an incomplete row, never a false `CONFIRMED`. No automatic
+  address symbolization, debug-info/source inference, or rebuild is
+  implemented, and no reviewed `source_annotations` producer exists yet.
 
 ## Synthetic pilot (automated, not blind/manual acceptance)
 
@@ -466,8 +509,10 @@ service, installs into the real `$HOME`/DSH, or launches a browser.
   conservatively non-reusable.
 - **Platform scope:** only DSH `0.3.0-rc.4` was verified. The automated
   installer tests simulate backends and host metadata.
-- **NOT_RUN:** independent blind-agent scenarios, controlled baseline/retest
-  and manual browser UI acceptance. A one-off preview is not UI acceptance.
+- **NOT_RUN:** the full independent blind-agent scenario suite, controlled
+  baseline/retest, and manual browser UI acceptance. The single case-001
+  host-mediated attribution review does not close these gates; a one-off
+  preview is not UI acceptance.
 - `examples/review.json` and `tests/pilot/**` contain only synthetic public
   fixtures/inputs; no real source, vulnerability, log, token, credential, or
   target output is included.

@@ -1,5 +1,29 @@
 # Usage guide — v0.2 offline CLI, Skill, and low-level APIs
 
+For the v0.3 development checkpoint, read [v0.3 acceptance status](acceptance-v0.3.md).
+The new offline commands are:
+
+- `rtc plan --profile quick|standard|deep --run ID` — a data-only plan; missing
+  trusted catalog/config returns `MISSING_MATERIAL` with `data.gaps`.
+- `rtc execute --plan-id ID --finding-id FIND-### --run ID --endpoint PATH` and
+  `rtc cancel ...` — closed request through a controller endpoint; absent or
+  unreachable controller is a structured unavailable result (never a local run).
+- `rtc history import --file PATH --run ID`, `rtc history list --run ID`, and
+  `rtc history bind --record-id ID --finding-id FIND-### --basis EVIDENCE_ID
+  --run ID` (repeat `--basis` as needed) — isolated historical record index and
+  an explicit versioned Finding-to-history binding. History never creates a
+  current dynamic result; only bound, complete, comparable dependencies stale
+  that Finding's verdict. Malformed or dangling bindings are errors.
+- `rtc report --locale zh-CN --run ID` — adds `reports/summary.zh-CN.html` and
+  `reports/findings/<id>.html` with digest entries in `reports/manifest.json`.
+- `rtc attribution record|compare|adjudicate|status` — appends immutable
+  attribution opinions/comparisons/explicit adjudications, or reads derived
+  review status and pending counts. See
+  [Attribution review records and status](#attribution-review-records-and-status).
+
+These interfaces do **not** mean a controller or Docker isolation is deployed;
+real execution is still NOT_RUN.
+
 This guide describes the **v0.2 offline review slice**. The host Skill
 orchestrates through the `rtc.py` CLI, which validates imports, archives
 already-authorized evidence, resolves conservative verdicts, tracks resumable
@@ -273,6 +297,131 @@ refuses stale bound export; `resume` refreshes the baseline and resets stale
 stages before adoption decisions. `resume`/`validate` never fabricate or
 bind a baseline.
 
+### Attribution review records and status
+
+Attribution review is independent of the final verdict: it never rewrites
+evidence archives or `verdict.json`. The host builds the read-only blind input
+from one finding's exact material snapshot and exposes only
+`attribution_store.blind_bundle` (canonical bytes from `blind_bundle_bytes`,
+identified by `blind_bundle_sha256`) to an actually isolated reviewer context.
+Anonymized `finding_id`, evidence, reference, static-entry and provenance
+tokens replace original identifiers; the reverse
+`blind_bundle_record(...).mapping` / `blind_mapping(...)` is host-only and must
+never be given to the blind reviewer or included in the bundle. The snapshot
+map is a sorted run-relative path -> SHA-256 over exact file bytes for all
+currently stored `evidence/<record-id>/{record.json,manifest.json}` belonging
+to the finding (including state-pinned archives),
+`findings/<finding>/finding.json`, and the current
+`findings/<finding>/verdict.json` when present. It excludes `state.json`,
+reports, historical verdicts, logs/blobs, attribution records and unrelated
+findings; missing pinned material or unreadable/malformed archives fail
+closed. Bundle content is limited to allowlisted objective finding fields and
+static/dynamic evidence; review/limitation archives remain anonymous id +
+digest entries in the material map without content. A submitter cannot select
+a subset: the host ignores submitted `dependencies` and derives the complete
+map. Free text in objective material
+can still reveal identity or a conclusion; if isolation is not enforced or the
+material leaks, report `PENDING` and do not claim a blind review. A prompt or
+role brief alone is not isolation.
+
+Records are immutable files under
+`runs/<run>/attribution/<finding>/<record-id>.json`, with one authoritative
+sorted per-finding `index.json` (`{version: 1, records: [{id, kind, sha256}]}`)
+written atomically and fsynced after each accepted append; an identical retry
+is idempotent, different bytes under the same id are `STATE_CONFLICT`.
+Kinds are `EXECUTOR`, `BLIND`, `COMPARISON`, `ADJUDICATION`; status names are
+derived, never stored. A comparison freezes references to already recorded
+current `EXECUTOR` and `BLIND` opinions. `ADJUDICATION` is appended only from
+an explicit human draft: the first has `supersedes: null`, later ones must
+name the exact current chain head `{id, sha256}`. The unique head comes from
+these structural links, never file timestamps. Any change to the exact
+material map or a bound opinion/comparison makes an older adjudication
+`STALE`; it never falls back to a prior decision. An indexed record missing
+from disk is also `STALE`; a corrupt index fails closed. No extra signature or
+interactive prompt is added, `status` never writes, and neither `status` nor
+`report` auto-adjudicates.
+
+```bash
+# record frozen opinions (executor file has kind EXECUTOR; a blind file may
+# omit kind, which the host fills as BLIND)
+"$PY" "$E" attribution record --project "$P" --run "$RUN" \
+  --finding FIND-001 --file executor-opinion.json
+"$PY" "$E" attribution record --project "$P" --run "$RUN" \
+  --finding FIND-001 --file blind-opinion.json
+# compare the two current opposite-role opinions without changing them
+"$PY" "$E" attribution compare --project "$P" --run "$RUN" \
+  --finding FIND-001 --executor ATT-EXECUTOR-1 --blind ATT-BLIND-1 \
+  --id ATT-COMPARE-1 --actor host \
+  --public-difference "Synthetic public difference."
+# append only an explicit human draft; it is never inferred or auto-filled
+"$PY" "$E" attribution adjudicate --project "$P" --run "$RUN" \
+  --finding FIND-001 --file adjudication.json
+# read-only summary, optionally limited to one finding
+"$PY" "$E" attribution status --project "$P" --run "$RUN"
+"$PY" "$E" attribution status --project "$P" --run "$RUN" --finding FIND-001
+```
+
+An opinion file supplies `version: 1`, `id`, `run_id`, `finding_id`, `kind`
+(`EXECUTOR` or `BLIND`), `created_at`, `actor`, `owner`, `confidence`,
+`private_reason`, and optional `public_basis`. `owner` (and an adjudication
+`decision`) is one of `TARGET`, `HARNESS`, `DEPENDENCY`, `SANITIZER`,
+`ENVIRONMENT`, `MIXED`, `UNDETERMINED`; `confidence` is `LOW`, `MEDIUM` or
+`HIGH`. An adjudication draft supplies
+`version: 1`, `id`, `run_id`, `finding_id`, `kind: "ADJUDICATION"`,
+`created_at`, `actor`, `decision`, `rationale`, non-empty current
+`evidence_refs`, `comparison` `{id, sha256}`, `review_refs` (both opinion
+refs), and `supersedes` (`null` first). The host derives `dependencies`.
+`compare` accepts `--created-at ISO` (default: current UTC). `rationale`
+becomes the public basis when the adjudication is current and
+`public_difference` may be shown for current non-pending/non-stale statuses
+(hidden for PENDING/STALE); treat both as publication text. `private_reason`
+stays in the host record and is never projected into reports.
+
+`rtc attribution status` acquires no lock and returns `data.findings` in
+numeric finding order plus aggregate lists/counts:
+
+- `human_pending`: only unresolved `ATTRIBUTION_CONFLICT` findings (the
+  recorded owners differ, including one `UNDETERMINED` versus another owner).
+  They keep no current owner or public basis and stay pending until an
+  explicit adjudication; this is an unattended successful business result
+  (exit `0`), not a crash or auto-decision.
+- `needs_review`: only `PENDING` (no current valid comparison) or `STALE`
+  (bound context no longer current or an indexed record is missing) findings;
+  their individual status flag is `needs_review: true`.
+- `unresolved`: only agreeing `UNDETERMINED` opinions (`review_state:
+  UNDETERMINED`, unresolved flag).
+
+`AGREED` and `ADJUDICATED` belong to none of those buckets; `ADJUDICATED`
+exposes the explicit human `decision` as `current_owner` (it may itself be
+`UNDETERMINED`). A corrupt finding is isolated in `data.errors`; the envelope
+fails while valid findings remain in `data.findings`.
+
+For each finding with any attribution storage, public reports add the optional
+`attribution` row field with exactly `review_state`, `current_owner`,
+`confidence`, `public_basis`, `public_difference`, `disagreement_fields`,
+`human_pending`, `needs_review`, `unresolved`, and `stale_reason_codes`.
+Missing public text is `null`; accepted public text is single-line and capped
+at 512 UTF-8 bytes, with no fallback to private text. Conflict, pending and
+stale states hide the current owner, confidence and basis; pending/stale also
+hide the public difference and disagreement fields; stale reason codes are
+allowlisted. Attribution record ids/digests, actors, `private_reason`, raw
+dependencies, comparison/adjudication references, history and raw record
+objects never enter the row. Findings with no attribution storage omit
+`attribution` entirely; old runs remain readable and render unchanged. A
+change in the derived public attribution row or report view makes the previous
+report stale (`REPORT_STALE` / `rows_sha256`); regenerate the complete report with
+`rtc report --project "$P" --run "$RUN"` (plus `--locale zh-CN` when used)
+instead of hand-editing
+artifacts. `rtc report` never writes attribution records, changes verdicts or
+changes evidence versions.
+
+This feature performs no automatic address symbolization, debug-info lookup,
+source inference, or rebuild. No reviewed `source_annotations` producer exists
+yet, so do not claim verified stack-frame-to-source-line mapping; missing
+positions remain missing. Attribution/report-view checks use synthetic records
+and temporary workspaces only; they do not launch a browser or record manual
+browser acceptance (still `NOT_RUN`).
+
 ### Recovery, validation, report output, and redaction
 
 - **`validate`** strictly read-only: state schema/version/identity;
@@ -313,16 +462,37 @@ bind a baseline.
   static/dynamic/judge evidence versions, verdict bytes, imports and findings
   are untouched. Manifest records `include_description`; validation recomputes
   the same projection. Always renders complete rows; never filter a subset
-  back into the renderer.
+  back into the renderer. Template, CSS, or projection changes can make
+  existing report artifacts stale; `rtc report` regenerates the complete set
+  (including localized outputs) and is the intended upgrade path.
 - **Redaction/allowlist:** `PUBLIC_ROW_FIELDS` in `cli_reports.py` is the
   complete projection. Raw report text, `original_text`, logs, evidence prose
   (supporting/counter/unknown/review gaps), imported snapshots and unknown
-  fields never appear. Evidence is referenced by archive refs/record ids only.
-  Default omits `description`; `--include-description` is an explicit caller
-  attestation that the finding description is already safe to publish—it does
-  not sanitize. Titles, source paths, locations, and reference strings remain
-  caller redaction responsibility. The renderer `[redacted raw log]` key-name
-  guard is a narrow structural guard, not a sanitizer; do not put raw logs in
+  fields never appear, with one narrow exception: the optional structured
+  `crash_stack` excerpt projected only for a current trusted final `CONFIRMED`
+  row from its bound, resolved primary dynamic archive. The archive validator
+  checks its exact 1-based inclusive source lines against `source_log_ref`
+  (also in `dynamic.log_refs`): allowlisted `sanitizer`, single-line
+  `error_text`/`summary_text`, 1–20 `head_frames` from `#0`, 0–10
+  `tail_frames`, `total_frames`/`omitted_frames` (all frames for totals up to
+  20 in head; 20 head plus remaining tail for 21–30 with no omissions; 20
+  head and last 10 tail with the rest omitted above 30), ordered spans, and at
+  most 16 KiB UTF-8 selected text. Raw archive bytes and this old 20+10 layout
+  are unchanged. The report view is a separate derived
+  `layout: "head20-v1"` projection: at most the first 20 `head_frames`,
+  `tail_frames: []`, `omitted_frames = total_frames - len(head_frames)`
+  (including former tail frames), and the `tail` span removed. Never feed that
+  view back to `rtc evidence` as if it were an archive excerpt. Archive
+  reload/validation repeats the old check; report code never scans a log and a
+  missing field is valid and not a negative verdict. The optional attribution
+  row uses the exact bounded allowlist above. Evidence is otherwise referenced
+  by archive refs/record ids only. Default omits `description`;
+  `--include-description` is an explicit caller attestation that the finding
+  description is already safe to publish—it does not sanitize. Titles, source
+  paths, locations, reference strings, and reviewer-selected crash-stack lines
+  remain caller/reviewer publication-safety responsibility; validation and
+  escaping are not redaction. The renderer `[redacted raw log]` key-name guard
+  is a narrow structural guard, not a sanitizer; do not put other raw logs in
   rows. Offline HTML/JavaScript is statically tested; a manual browser
   acceptance run is NOT_RUN (no browser launched by tests).
 
@@ -768,8 +938,11 @@ data, raw logs and unsafe free text. Known raw-log-like keys at any depth are
 replaced by `[redacted raw log]` as a narrow structural guard; `output`/`outputs`
 are preserved and must be safe. `log_ref`, `log_refs`, `source_ref`,
 `evidence_refs`, titles, descriptions, reasons and all other free text are
-retained as supplied. Do not include raw logs in a public row; only link to a
-separately controlled reference whose text is safe to publish.
+retained as supplied. Apart from the archive-validated `crash_stack` excerpt
+described in the CLI report contract, do not include raw logs in a public row;
+only link to a separately controlled reference whose text is safe to publish.
+For `crash_stack`, the reviewer chooses exact source lines and attests they are
+publication-safe; escaping is not sanitization.
 
 ### Browser filtering and export contract
 
@@ -867,7 +1040,9 @@ compare bars and list counts, exercise combined filters, search, sort, detail
 comparison (including detail focus after filtering/sorting), reset, and the
 subset export, and confirm hostile `<img onerror=...>`, `</script>`, quotes and
 Unicode strings display as text. Treat this UI as statically verified only
-until that manual run is recorded.
+until that manual run is recorded. Attribution summaries, pending counts and
+crash-stack omission markers are covered only by synthetic/static tests; no
+browser automation or manual browser acceptance is claimed.
 
 ## 8. Artifacts and a minimal workflow
 
@@ -1118,16 +1293,71 @@ Report rows are a deliberate allowlist, not the full finding/evidence object:
 `version`, `readiness`, `duplicate_of`, allowlisted `locations` fields,
 `source`, `source_ref`, static/dynamic stages, the reported `title` and (only
 with `--include-description`) an explicitly caller-vetted `description`, and
-the trusted verdict projection.  Raw report text, `original_text`, logs,
-evidence prose (supporting/counter/unknown reasons, review gaps) and imported
-snapshots are never embedded.  Evidence is referenced by archive refs and
-record ids only (`evidence_refs`, `evidence_record_ids`, `review_record_ids`,
-`verdict_ref`, `verdict_sha256`).  `verdict → final_verdict` and
-`basis → confirmation_type` exactly; `basis` is never a fallback for counts.
-A finding with no trusted final verdict gets a truthful incomplete row (the
-`final_verdict`/`confirmation_type` columns are absent), so a partial report
-can show `incomplete > 0` but never a false `CONFIRMED`.  `report --run`
+the trusted verdict projection, the optional bounded `attribution` summary
+when attribution storage exists, and the optional validated `crash_stack`
+only on a current trusted final `CONFIRMED` row.  Raw report text,
+`original_text`, logs, evidence prose (supporting/counter/unknown reasons,
+review gaps) and imported snapshots are otherwise never embedded.  Evidence is
+referenced by archive refs and record ids only (`evidence_refs`,
+`evidence_record_ids`, `review_record_ids`, `verdict_ref`, `verdict_sha256`).
+`verdict → final_verdict` and `basis → confirmation_type` exactly; `basis` is
+never a fallback for counts.  A finding with no trusted final verdict gets a
+truthful incomplete row (the `final_verdict`/`confirmation_type` columns are
+absent), and non-`CONFIRMED` rows never project `crash_stack`, so a partial
+report can show `incomplete > 0` but never a false `CONFIRMED`.  `report --run`
 always renders the complete row list; there is no row-subset filter.
+
+When attribution storage exists for a finding, its `attribution` row object
+has exactly `review_state`, `current_owner`, `confidence`, `public_basis`,
+`public_difference`, `disagreement_fields`, `human_pending`, `needs_review`,
+`unresolved`, and `stale_reason_codes`.  Public text is folded single-line,
+capped at 512 UTF-8 bytes, and never falls back to private text;
+conflict/pending/stale hide owner/confidence/basis, and pending/stale also
+hide difference/disagreement fields.  Legacy findings without storage omit
+the field; corrupt attribution storage is a validation error and does not
+silently produce `PENDING`.
+
+The narrow `crash_stack` exception is the structured object
+`{sanitizer, error_text, summary_text, head_frames, tail_frames, total_frames,
+omitted_frames, source_log_ref, source_spans}`; raw archives have no `layout`
+key.  `sanitizer` is an allowlisted
+standard family; `error_text` and `summary_text` are the exact single source
+lines starting with the sanitizer's `ERROR:`/`WARNING:` or `SUMMARY:` form.
+`head_frames` contains `#0` onward (at most 20), `tail_frames` the final
+frames (at most 10), with `total_frames == head + tail + omitted`; up to 20
+frames all appear in head, 21–30 use 20 head plus the remaining tail with
+`omitted_frames: 0`, and over 30 use 20 head plus the last 10 tail with the
+rest omitted.  `source_spans` in the raw archive gives ordered,
+non-overlapping 1-based inclusive ranges for `error`, `head`, optional `tail`
+(only when tail frames exist), and `summary`; `source_log_ref` must belong to
+`dynamic.log_refs` and name the actual nonempty artifact.  `rtc evidence` and
+archive reload check every string against those source lines, consecutive
+frame numbers including the omitted gap, and counts; selected text is capped
+at 16 KiB UTF-8.  Raw archive bytes and this old 20+10 layout are never
+migrated or rewritten.
+
+The public report view is a separate derived `layout: "head20-v1"` object:
+`head_frames` keeps at most the first 20 frames (all when total is smaller),
+`tail_frames` is `[]`, `omitted_frames = total_frames - len(head_frames)` (so
+former tail frames are counted as omitted), and only the `tail` span is
+removed from `source_spans`; `total_frames` and remaining spans stay.  A raw
+25-frame excerpt (20 head + 5 tail + 0 omitted) becomes public 20 head + 0
+tail + 5 omitted; raw 249 (20 + 10 + 219) becomes public 20 + 0 + 229.
+Again, this public view exists only on a current trusted final `CONFIRMED`
+row from its bound, resolved primary dynamic archive.  It is not accepted
+evidence input—never feed it back to `rtc evidence` or write it over an
+archive.  The field is optional on old records and when no accepted sanitizer
+excerpt exists; its absence is never a negative verdict.  Renderers never
+scan logs: they format only the validated structured value (raw archives via
+this public projection), with localized omission markers.  The reviewer must
+attest the chosen lines are safe to publish; provenance validation and
+escaping are not redaction, and all other raw logs/prose remain excluded.
+
+This feature performs no automatic address symbolization, debug-info lookup,
+source inference, or rebuild.  No reviewed `source_annotations` producer
+exists yet, so do not claim verified stack-frame-to-source-line mapping;
+missing positions stay missing rather than being guessed from addresses,
+binaries or report text.
 
 Report generation is validate-first: any non-report integrity error refuses
 the export.  It writes `reports/summary.json`, `.md`, `.html` and then
@@ -1141,13 +1371,26 @@ render-only repeat (`state.rerun(..., "report")` then `report`) never changes
 static/dynamic/judge evidence versions, the verdict bytes, imports or finding
 bytes; the manifest records `include_description` so validation recomputes the
 same projection.  `report.changed` is false for an identical repeat.
+Attribution record changes can change the derived rows and `rows_sha256`, so
+the previous report becomes stale until `rtc report` regenerates the complete
+set.  Regeneration formats the current derived status; it never appends
+attribution records, alters adjudications, or rewrites verdict/evidence bytes.
 
 **Redaction remains the caller's responsibility.**  The renderer's raw-log key
 placeholder is a narrow structural guard, not a sanitizer.  Default rows omit
-free-text descriptions and evidence prose; `title`, source paths, locations
-and references still come from report/review input and must be safe to
-publish before invoking the CLI.  `--include-description` is an explicit
-caller attestation that the description is safe; it does not sanitize it.
+free-text descriptions and evidence prose; `title`, source paths, locations,
+references, and the selected `crash_stack` lines still come from report/review
+input and must be safe to publish before invoking the CLI.  For `crash_stack`
+the reviewer attests the exact lines are publication-safe; source-line/count
+validation and escaping are not redaction.  `--include-description` is an
+explicit caller attestation that the description is safe; it does not sanitize
+it.  An adjudication `rationale` becomes public basis when current and
+`public_difference` can be shown for current non-pending/non-stale statuses;
+both are caller-supplied publication text and are not sanitized.
+Template/CSS changes may make old
+report artifacts stale; `rtc report` regenerates the complete report set and
+is the intended upgrade path.  Attribution/report-view tests use synthetic
+records only; no browser automation or manual browser acceptance is claimed.
 
 #### Optional real-baseline fingerprints
 
@@ -1203,6 +1446,10 @@ performs the verified CLI-specific readiness instead, and `validate` reports
   DSH `0.3.0-rc.4` only.
 - The renderer is not a sanitizer; the caller owns redaction. State helpers
   assume one trusted writer and are not a filesystem-race/process sandbox.
+- Attribution status is derived from recorded opinions, not proof of the
+  opinion's truth. No extra signature, automatic adjudication, automatic
+  address symbolization, debug-info/source inference, rebuild, or reviewed
+  `source_annotations` producer is implemented.
 - `examples/review.json` contains illustrative synthetic evidence reference
   strings. They contain no real vulnerability, source, raw log, secret, or
   execution output.

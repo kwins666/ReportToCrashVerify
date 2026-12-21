@@ -44,7 +44,10 @@ are `STATE_CONFLICT`.
   observation obeys the same observation/coverage rules. Mismatched
   observation fields, missing/empty `log_refs`, missing coverage on a boolean
   claim, and missing/zero-byte log or coverage artifacts are rejected. The
-  CLI never produces dynamic logs or executes a target.
+  CLI never produces dynamic logs or executes a target. An optional
+  `crash_stack` on a reproduced, related primary observation records exact
+  reviewed sanitizer diagnostic lines for confirmed reports; controls and
+  malformed provenance are rejected (see `dynamic-testing.md`).
 - Limitation shape: `limitation.{branch, status, reason, gaps}` with branch
   `static|dynamic`, status `FAILED|SKIPPED|BLOCKED`, nonempty reason, unique
   gap strings. The branch is unavailable; no branch verdict is invented.
@@ -200,6 +203,13 @@ it and return `INCONCLUSIVE` rather than guessing.
 Public display rows are prepared by the caller after review. Raw logs, source
 excerpts, free text, paths, and `log_ref` references may contain secrets or
 personal data and must be redacted before they are passed to `report.render`.
+The sole narrow exception is the reviewed `crash_stack` field: only a current
+trusted final `CONFIRMED` row projects that optional, archive-validated
+structured excerpt (exact `ERROR`/`SUMMARY` lines, bounded head/tail frames,
+omission count, and source line spans) from its bound primary dynamic record.
+The reviewer attests that those exact selected lines are publication-safe;
+provenance validation and renderer escaping are not redaction or sanitization.
+No other raw log, evidence prose, or source excerpt is projected.
 The renderer's replacement of raw-log-like mapping keys is a narrow structural
 guard, not a complete sanitizer: it does not scan prose, titles,
 descriptions, generic `output` fields, or reference strings, and it does not

@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:report-to-crash-verify:execution-plan:v1",
+  "title": "Immutable engineering test plan",
+  "description": "Data-only plan describing an authorized, bounded, isolated engineering test proposal. It contains no commands, argv, scripts, credentials, or approval grants. This schema mirrors the structural rules of scripts/execution_plan.py: closed objects, per-profile conditional limits maxima, and newline-proof, length-bounded patterns. Numeric representation caveat: JSON Schema's integer type is mathematical, so integral floats such as 1.0 or 1e0 satisfy 'integer', minimum, maximum and the schema_version const here even though the runtime rejects Python float instances. The authoritative validators are execution_plan.parse_plan_json and execution_plan.validate_plan; they also reject float instances, duplicate keys, non-finite constants and non-UTF-8 or malformed JSON, which this schema applied to decoded instances cannot observe.",
+  "$comment": "Patterns are written for the pinned Python jsonschema validator: they are anchored at end of input with \\Z and bounded with maxLength because '$' in that regex engine may match before a trailing newline. The allOf branches apply a tier's maxima only when profiles is exactly that canonical singleton; $defs/limits already supplies the closed integer types and lower bounds. Do not use this schema alone for strict integer parity: jsonschema's Draft202012Validator accepts 1.0 as an integer, while execution_plan.validate_plan rejects it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "project_id",
+    "run_id",
+    "source_sha256",
+    "image_digest",
+    "platform",
+    "recipe_id",
+    "test_ids",
+    "profiles",
+    "limits",
+    "policy_version"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {"profiles": {"const": ["quick"]}},
+        "required": ["profiles"]
+      },
+      "then": {
+        "properties": {"limits": {"$ref": "#/$defs/quickLimits"}}
+      }
+    },
+    {
+      "if": {
+        "properties": {"profiles": {"const": ["standard"]}},
+        "required": ["profiles"]
+      },
+      "then": {
+        "properties": {"limits": {"$ref": "#/$defs/standardLimits"}}
+      }
+    },
+    {
+      "if": {
+        "properties": {"profiles": {"const": ["deep"]}},
+        "required": ["profiles"]
+      },
+      "then": {
+        "properties": {"limits": {"$ref": "#/$defs/deepLimits"}}
+      }
+    }
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "project_id": {"$ref": "#/$defs/projectId"},
+    "run_id": {"$ref": "#/$defs/runId"},
+    "source_sha256": {"$ref": "#/$defs/digest"},
+    "image_digest": {"$ref": "#/$defs/digest"},
+    "platform": {"$ref": "#/$defs/platform"},
+    "recipe_id": {"$ref": "#/$defs/identifier"},
+    "test_ids": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/identifier"}
+    },
+    "profiles": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "uniqueItems": true,
+      "items": {"type": "string", "enum": ["quick", "standard", "deep"]}
+    },
+    "limits": {"$ref": "#/$defs/limits"},
+    "policy_version": {"$ref": "#/$defs/identifier"}
+  },
+  "$defs": {
+    "projectId": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}\\Z"
+    },
+    "runId": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\Z"
+    },
+    "digest": {
+      "type": "string",
+      "maxLength": 71,
+      "pattern": "^sha256:[0-9a-f]{64}\\Z"
+    },
+    "identifier": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,127}\\Z"
+    },
+    "platform": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["os", "architecture"],
+      "properties": {
+        "os": {"enum": ["linux"]},
+        "architecture": {"enum": ["amd64", "arm64"]}
+      }
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpu_count",
+        "memory_bytes",
+        "max_duration_seconds",
+        "build_retries",
+        "test_retries"
+      ],
+      "properties": {
+        "cpu_count": {"type": "integer", "minimum": 1},
+        "memory_bytes": {"type": "integer", "minimum": 1},
+        "max_duration_seconds": {"type": "integer", "minimum": 1},
+        "build_retries": {"type": "integer", "minimum": 0},
+        "test_retries": {"type": "integer", "minimum": 0}
+      }
+    },
+    "quickLimits": {
+      "description": "Upper bounds when profiles is exactly ['quick'].",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_count": {"maximum": 2},
+        "memory_bytes": {"maximum": 4294967296},
+        "max_duration_seconds": {"maximum": 900},
+        "build_retries": {"maximum": 1},
+        "test_retries": {"maximum": 1}
+      }
+    },
+    "standardLimits": {
+      "description": "Upper bounds when profiles is exactly ['standard'].",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_count": {"maximum": 4},
+        "memory_bytes": {"maximum": 8589934592},
+        "max_duration_seconds": {"maximum": 3600},
+        "build_retries": {"maximum": 2},
+        "test_retries": {"maximum": 2}
+      }
+    },
+    "deepLimits": {
+      "description": "Upper bounds when profiles is exactly ['deep'].",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_count": {"maximum": 8},
+        "memory_bytes": {"maximum": 17179869184},
+        "max_duration_seconds": {"maximum": 10800},
+        "build_retries": {"maximum": 3},
+        "test_retries": {"maximum": 3}
+      }
+    }
+  }
+}

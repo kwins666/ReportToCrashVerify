@@ -208,6 +208,50 @@ free text may contain secrets or personal data. Redact before any public
 display row. The renderer's raw-log key placeholders are only a narrow
 structural guard; `log_ref` and other reference text are not sanitized.
 
+### Optional reviewed sanitizer `crash_stack` excerpt
+
+For a completed, reproduced, related sanitizer observation, the test reviewer
+may add an optional primary-observation `dynamic.crash_stack` field so a
+finally `CONFIRMED` report can show a bounded crash stack without publishing
+the full run log. Add it only when the primary `dynamic.dynamic_verdict` is
+`REPRODUCED` and `related` is `true`; never attach it to a control or any
+nested `dynamic.observations` entry (the CLI rejects a nested `crash_stack`).
+A record without this field remains valid, and its absence is not a negative
+verdict.
+
+Select exact source lines from the referenced sanitizer log and keep them as
+literal strings, never reworded or truncated frames:
+
+- `sanitizer` must be an exact allowlisted standard family
+  (`AddressSanitizer`, `DataFlowSanitizer`, `HWAddressSanitizer`,
+  `MemorySanitizer`, or `ThreadSanitizer`).
+- `error_text` is the exact `ERROR:` (or `WARNING:`) diagnostic line for that
+  family (an optional sanitizer PID prefix is allowed); `summary_text` is the
+  exact matching `SUMMARY: <family>:` line.
+- `head_frames` holds the first frames `#0` onward (1–20), `tail_frames` the
+  last frames (0–10), and `source_spans` lists the 1-based inclusive ranges in
+  the order `error`, `head`, optional `tail` (only when `tail_frames` is
+  nonempty), `summary`. `source_log_ref` must name a log already listed in
+  `dynamic.log_refs`.
+- State all counts: up to 20 total frames go in `head_frames` with no tail or
+  omissions; 21–30 show 20 head frames plus the remaining tail frames with
+  `omitted_frames: 0`; over 30 show 20 head and the last 10 tail frames with
+  `omitted_frames = total_frames - 30` (for example 249 frames gives 20 head,
+  10 tail, and 219 omitted). `total_frames` must equal head + tail + omitted,
+  and all selected text must fit the 16 KiB UTF-8 excerpt cap.
+
+The CLI (`rtc evidence`, archive reload, and validation) checks the excerpt
+against the referenced source artifact: exact source text, ordered non-
+overlapping spans, consecutive frame numbers including the omitted gap, and
+all counts. A mismatched line, frame number, span, or count is rejected; never
+silently shorten an excerpt to fit. Do not copy callback logs, connection or
+setup lines, raw URLs, unrelated output, or provenance metadata beyond
+`source_log_ref`; choose only the diagnostic lines listed above. Publication
+safety is the reviewer's responsibility: confirm the selected lines contain no
+credentials, personal data, or unwanted host paths before proposing them.
+Escaping at render time is not redaction, and report code never scans the log
+to choose an excerpt.
+
 ## Failure isolation
 
 One blocked, skipped, or failed finding does not block independent findings.

@@ -778,6 +778,53 @@ class AttributionCliTest(unittest.TestCase):
         self.assertFalse(decided['unresolved'])
         self.assertTrue(self.call('validate', *self.common())['data']['valid'])
 
+    def test_unsafe_temp_named_entries_are_not_ignored(self):
+        finding_dir = self.run_dir / 'attribution' / 'FIND-001'
+        finding_dir.mkdir(parents=True)
+        regular = finding_dir / '.leftover.tmp'
+        regular.write_bytes(b'')
+        reported = self.call('report', *self.common())
+        self.assertEqual(reported['data']['row_count'], 5)
+        self.assertNotIn('attribution', self.report_row('FIND-001'))
+        self.assertTrue(self.call('validate', *self.common())['data']['valid'])
+
+        cases = (
+            ('symlink', lambda path: path.symlink_to(self.root / 'target')),
+            ('directory', lambda path: path.mkdir()),
+        )
+        for label, create in cases:
+            with self.subTest(entry=label):
+                unsafe = finding_dir / '.bad.tmp'
+                create(unsafe)
+                try:
+                    attribution_before = self.tree_snapshot(
+                        self.run_dir / 'attribution')
+                    validated = self.call(
+                        'validate', *self.common(), code=3)
+                    self.assertFalse(validated['data']['valid'])
+                    issues = [issue for issue in validated['data']['errors']
+                              if issue['check'] == 'attribution.status']
+                    self.assertEqual(
+                        [(issue['finding_id'], issue['code'])
+                         for issue in issues],
+                        [('FIND-001', 'STATE_CONFLICT')])
+                    self.assertIn(
+                        {'id': 'attribution.status', 'ok': False,
+                         'errors': 1},
+                        validated['data']['checks'])
+                    refused = self.call(
+                        'report', *self.common(), code=3)
+                    self.assertFalse(refused['success'])
+                    self.assertTrue(refused['errors'])
+                    self.assertEqual(
+                        self.tree_snapshot(self.run_dir / 'attribution'),
+                        attribution_before)
+                finally:
+                    if unsafe.is_symlink() or unsafe.is_file():
+                        unsafe.unlink()
+                    elif unsafe.is_dir():
+                        unsafe.rmdir()
+
     def test_corrupt_attribution_blocks_report_and_keeps_other_findings(self):
         self.pair('FIND-001', 'TARGET', 'TARGET')
         self.pair('FIND-002', 'TARGET', 'HARNESS')

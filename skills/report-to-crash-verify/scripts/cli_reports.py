@@ -504,10 +504,11 @@ def _attribution_present(run_dir, finding_id):
 
     Strictly read-only: no directory is created and no lock is taken.  An
     absent root/finding directory, an empty directory or one containing only
-    interrupted-publisher temp files means no attribution status exists.  An
-    unsafe path is reported as present so the store's validation turns it
-    into a stable ``attribution.status`` issue rather than silently omitting
-    corrupt attribution.
+    regular non-symlink interrupted-publisher temp files means no attribution
+    status exists.  Any other entry, including a symlink or directory merely
+    named like a temp file, is reported as present so the store's validation
+    turns it into a stable ``attribution.status`` issue rather than silently
+    omitting corrupt attribution.
     """
     run_dir = Path(run_dir)
     root = run_dir / attribution_store.ATTRIBUTION_DIRNAME
@@ -524,10 +525,17 @@ def _attribution_present(run_dir, finding_id):
     try:
         with os.scandir(finding_dir) as entries:
             for entry in entries:
-                if (entry.name.startswith('.')
+                if not (entry.name.startswith('.')
                         and entry.name.endswith('.tmp')):
-                    continue
-                return True
+                    return True
+                try:
+                    if entry.is_symlink():
+                        return True
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return True
+                if not stat.S_ISREG(info.st_mode):
+                    return True
     except OSError:
         return True
     return False

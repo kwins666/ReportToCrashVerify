@@ -72,6 +72,8 @@ def compare(a, b):
 2. `t test_attribution_store.py` 预期缺少存储接口。
 3. 角色说明限定只接收经过筛选的客观材料包，无原会话、工作区或历史报告读取权限。由独立上下文提交意见，不让执行者代填。使用新的匿名条目编号、已批准的只读材料副本和摘要；映射表留在记录层。禁止将任意原始对象 `deepcopy` 后仅删除几个键。若宿主不支持上下文隔离或材料本身泄露结论，记 `PENDING`，不宣称完成盲审。仅提示词不等于隔离。
 4. 在 `runs/<run>/attribution/<finding>/<record-id>.json` 写独立记录。按现有 ID 规则校验各段、拒绝符号链接与跨运行引用。持 `run_store.workspace_lock`，校验依赖后在同目录写临时文件，完整落盘后以不覆盖的原子发布操作提交。重复 ID 同内容返回已有记录，不同内容拒绝。对照只能引用已经落盘且摘要匹配的 BLIND 与 EXECUTOR；追加新 COMPARISON，不修改任何意见。测试模拟发布中断、重试和两人并发提交。摘要校验不等于防御有权替换整个工作区的人。
+
+   当前材料范围是一个只读派生快照，不是新写文件：取同一 finding 的全部 `evidence/<id>/record.json` 与 `manifest.json`、`findings/<finding>/finding.json`、当前 `verdict.json`（存在时）；排除 state、报告、历史 verdict、日志和无关 finding。按相对引用排序，摘要直接对精确文件字节计算。独立意见的 `dependencies` 必须精确等于该材料 map；不能由提交者自行选择子集。这样新增、替换或撤回相关归档都会改变当前 map；无关 finding 和报告重生成不改变它。缺失被快照引用的文件是损坏，不按正常过期静默处理。
 5. `t test_attribution_store.py && t test_attribution.py` 全绿。`git add "$S/attribution.py" "$S/attribution_store.py" "$S/../agents/crash-attribution-reviewer.md" tests/test_attribution_store.py && git commit -m 'feat: freeze isolated reviews before comparison'`。
 
 ### Task 3: 人工裁定与精确过期
@@ -80,7 +82,7 @@ def compare(a, b):
 
 1. 构造冲突 → 裁定 A → 裁定 B 取代 A。断言旧记录字节不变、只有 B 有效；无关记录更新不影响 B，相关记录删除、替换或同 ID 内容变化均使 B 失效。补过期链回退、跨条目引用、并发分叉、循环引用、缺理由负例。
 2. `t test_attribution_store.py` 预期当前未支持裁定。
-3. ADJUDICATION 必填裁定人、UTC 时间、决定、理由、证据引用、双方审查和对照引用及摘要、`supersedes`（首次为 null）。人工操作显式提交，不由自动分支代填。锁内校验期望前任仍是当前链头；不得按文件时间选胜者。由受信记录解析器计算完整依赖集合，不能由提交人删减。校验当前引用的 ID 集合和每项摘要：
+3. ADJUDICATION 必填裁定人、UTC 时间、决定、理由、证据引用、双方审查和对照引用及摘要、`supersedes`（首次为 null）。人工操作显式提交，不由自动分支代填。锁内校验期望前任仍是当前链头；不得按文件时间选胜者。由受信记录解析器计算完整依赖集合，不能由提交人删减。意见的 `dependencies` 是当前材料 map；对照是材料 map 加两份意见引用；裁定是材料 map 加两份意见、对照（以及非空时任选定的前任裁定）引用。`supersedes` 用 `{id,sha256}`，结构链头不用时间推断。校验当前引用的 ID 集合和每项摘要：
 
 ```python
 def is_current(bound, current):

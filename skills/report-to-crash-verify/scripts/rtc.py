@@ -58,6 +58,16 @@ persists ``<run>/execution/plans/<id>.json``.  It records a proposal only:
 no process/Docker execution, approval or dynamic evidence is produced.  A
 missing config/catalog is a failed envelope with ``MISSING_MATERIAL`` (exit
 3) and structured ``data.gaps``; nothing is written in that case.
+
+Attribution Task 4 registers ``attribution`` with ``record``, ``compare``,
+``adjudicate`` and ``status``.  ``cli_attribution`` is the process boundary
+for the immutable records and read-only derived summary in
+``attribution_store``.  ``record``/``compare`` append frozen opinions or a
+comparison, ``adjudicate`` appends only an explicit human draft and
+``status`` acquires no lock and never writes.  Conflicts, pending reviews and
+undetermined opinions are successful business states (exit 0); corrupt
+finding records are isolated into structured errors while valid findings are
+still returned.  No command prompts or auto-adjudicates.
 """
 
 from __future__ import annotations
@@ -422,6 +432,49 @@ def _cancel_handler(args):
     return _controller_operation(args, 'cancel')
 
 
+def _attribution_handler(args):
+    from cli_attribution import (
+        adjudicate,
+        attribution_overview,
+        compare_opinions,
+        help_data,
+        record_opinion,
+    )
+
+    action = getattr(args, 'attribution_command', None)
+    if action is None:
+        if getattr(args, 'attribution_help', False):
+            return response(help_data())
+        raise CommandError('BAD_ARGUMENTS', 'attribution requires a subcommand')
+    options = dict(
+        project=args.project, output=args.output, run_id=args.run)
+    if action == 'record':
+        data = record_opinion(
+            args.finding_id, file_path=args.file_path, **options)
+    elif action == 'compare':
+        data = compare_opinions(
+            args.finding_id,
+            executor_id=args.executor_id,
+            blind_id=args.blind_id,
+            record_id=args.record_id,
+            actor=args.actor,
+            created_at=args.created_at,
+            public_difference=args.public_difference,
+            **options)
+    elif action == 'adjudicate':
+        data = adjudicate(
+            args.finding_id, file_path=args.file_path, **options)
+    else:
+        data = attribution_overview(
+            finding_id=args.finding_id, **options)
+        errors = [
+            error_item(item['code'], item['message'])
+            for item in data.get('errors', [])
+        ]
+        return response(data, run_id=data.get('run_id'), errors=errors)
+    return response(data, run_id=data.get('run_id'))
+
+
 def build_parser() -> RtcArgumentParser:
     """Return the root parser.  Tasks 2+ attach command parsers here."""
     parser = RtcArgumentParser(
@@ -676,6 +729,91 @@ def build_parser() -> RtcArgumentParser:
         '--endpoint', metavar='PATH', default=None,
         help='trusted controller local Unix-domain socket outside the workspace')
     cancel_parser.set_defaults(handler=_cancel_handler)
+
+    attribution_parser = commands.add_parser(
+        'attribution',
+        help='record, compare, adjudicate or summarize crash attribution reviews',
+        description=(
+            'Record one bounded frozen EXECUTOR/BLIND opinion, append a '
+            'COMPARISON of two frozen opinions, append an explicit human '
+            'ADJUDICATION draft, or read the derived status summary. The '
+            'host derives material dependencies and never prompts or '
+            'auto-adjudicates. Conflicts, PENDING and UNDETERMINED are '
+            'successful business states; corrupt finding records fail while '
+            'valid findings are preserved. Use "attribution --help" for '
+            'the four subcommands.'))
+    add_common_arguments(attribution_parser)
+    attribution_parser.add_argument(
+        '--help', dest='attribution_help', action='store_true',
+        help='list the attribution subcommands and their usage')
+    attribution_parser.set_defaults(handler=_attribution_handler)
+    attribution_commands = attribution_parser.add_subparsers(
+        dest='attribution_command', metavar='ACTION')
+
+    attribution_record = attribution_commands.add_parser(
+        'record',
+        help='record one frozen EXECUTOR or BLIND opinion')
+    add_common_arguments(attribution_record)
+    attribution_record.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', required=True,
+        help='numeric finding identifier such as FIND-001')
+    attribution_record.add_argument(
+        '--file', dest='file_path', metavar='PATH', required=True,
+        help=(
+            'bounded strict UTF-8 JSON EXECUTOR/BLIND opinion; the host '
+            'derives dependencies'))
+    attribution_record.set_defaults(handler=_attribution_handler)
+
+    attribution_compare = attribution_commands.add_parser(
+        'compare',
+        help='append a COMPARISON of two frozen attribution opinions')
+    add_common_arguments(attribution_compare)
+    attribution_compare.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', required=True,
+        help='numeric finding identifier such as FIND-001')
+    attribution_compare.add_argument(
+        '--executor', dest='executor_id', metavar='RECORD_ID', required=True,
+        help='existing frozen EXECUTOR opinion record id')
+    attribution_compare.add_argument(
+        '--blind', dest='blind_id', metavar='RECORD_ID', required=True,
+        help='existing frozen BLIND opinion record id')
+    attribution_compare.add_argument(
+        '--id', dest='record_id', metavar='RECORD_ID', required=True,
+        help='new comparison record id')
+    attribution_compare.add_argument(
+        '--actor', metavar='NAME', required=True,
+        help='identifier of the host actor appending the comparison')
+    attribution_compare.add_argument(
+        '--created-at', dest='created_at', metavar='ISO', default=None,
+        help='UTC ISO timestamp; defaults to the current UTC time')
+    attribution_compare.add_argument(
+        '--public-difference', dest='public_difference', metavar='TEXT',
+        default=None,
+        help='optional public explanation of the difference')
+    attribution_compare.set_defaults(handler=_attribution_handler)
+
+    attribution_adjudicate = attribution_commands.add_parser(
+        'adjudicate',
+        help='append only an explicit human ADJUDICATION draft')
+    add_common_arguments(attribution_adjudicate)
+    attribution_adjudicate.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', required=True,
+        help='numeric finding identifier such as FIND-001')
+    attribution_adjudicate.add_argument(
+        '--file', dest='file_path', metavar='PATH', required=True,
+        help=(
+            'bounded strict UTF-8 JSON ADJUDICATION draft; the host '
+            'derives dependencies'))
+    attribution_adjudicate.set_defaults(handler=_attribution_handler)
+
+    attribution_status = attribution_commands.add_parser(
+        'status',
+        help='read attribution status and aggregate pending counts')
+    add_common_arguments(attribution_status)
+    attribution_status.add_argument(
+        '--finding', dest='finding_id', metavar='FINDING_ID', default=None,
+        help='limit the read-only summary to one finding')
+    attribution_status.set_defaults(handler=_attribution_handler)
     return parser
 
 

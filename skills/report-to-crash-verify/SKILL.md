@@ -105,6 +105,7 @@ explicitly on later commands.
 | `validate` | Strictly read-only integrity check; exit `3` on failure with details in `data.errors`. |
 | `fingerprint [show\|bind\|refresh]` | Read-only baseline view; explicit bind of a pristine unbound git checkout; refresh/invalidate known changes. |
 | `report [--include-description]` | Project validated state into allowlisted public rows and write JSON, Markdown, HTML plus manifest. |
+| `attribution record\|compare\|adjudicate\|status ...` | Record frozen `EXECUTOR`/`BLIND` opinions (host-derived dependencies), append a comparison of two frozen opinions, append only an explicit human adjudication, or read derived review status and pending counts. |
 
 Typical command flow (run from anywhere; use the installed paths above):
 
@@ -119,6 +120,20 @@ Typical command flow (run from anywhere; use the installed paths above):
 "$RTC_PY" "$RTC_ENTRY" report --project "$PROJECT" --run "$RUN"
 "$RTC_PY" "$RTC_ENTRY" validate --project "$PROJECT" --run "$RUN"
 ```
+
+After independent attribution opinions have been submitted, append their
+comparisons and then read the summary (no interactive signature is needed):
+
+```bash
+"$RTC_PY" "$RTC_ENTRY" attribution compare --finding FIND-001 \
+  --executor EXECUTOR-RECORD --blind BLIND-RECORD --id COMPARE-RECORD \
+  --actor host --project "$PROJECT" --run "$RUN"
+"$RTC_PY" "$RTC_ENTRY" attribution status --project "$PROJECT" --run "$RUN"
+```
+
+Only an explicit human draft is appended with
+`attribution adjudicate --finding FIND-001 --file adjudication.json`.
+`rtc report` never writes attribution records and never auto-adjudicates.
 
 ## Workflow: read only the reference for the current phase
 
@@ -175,7 +190,12 @@ Typical command flow (run from anywhere; use the installed paths above):
    external commands or invents a baseline. `report` validates first and writes
    `reports/summary.{json,md,html}` and `reports/manifest.json`; repeating it
    with the same inputs is idempotent and never reruns review. Findings
-   without a trusted final verdict are truthful incomplete rows.
+   without a trusted final verdict are truthful incomplete rows. After
+   independent attribution opinions have been submitted, append comparisons
+   with `rtc attribution compare` and read `rtc attribution status`; no
+   manual sign-off is required, report rendering never writes attribution
+   records, and only an explicit `rtc attribution adjudicate --file` draft
+   may append a human decision. Never auto-adjudicate a conflict.
 
 ### Evidence records: exact shapes and limits
 
@@ -239,6 +259,38 @@ idempotent no-op; changing bytes under the same record id is `STATE_CONFLICT`.
 A legacy combined static+dynamic record is rejected by the CLI (`one record
 per branch`). Replacing a branch archives old pins in history and retracts a
 stale final verdict to `findings/<id>/history/verdict-<sha256>.json`.
+
+### Attribution opinions, comparisons and adjudications
+
+`rtc attribution --help` lists the four verbs. `record` and `adjudicate`
+read bounded (1 MiB), strict UTF-8 JSON files; neither prompts.
+
+- **`record --finding FIND-### --file PATH`** accepts one frozen `EXECUTOR` or
+  `BLIND` opinion (`owner`, `confidence`, `private_reason`, optional
+  `public_basis` and common record identity fields). The host ignores any
+  submitted `dependencies` and derives the current material snapshot. A
+  `COMPARISON` or `ADJUDICATION` document is rejected on this path.
+- **`compare --finding FIND-### --executor RECORD_ID --blind RECORD_ID --id
+  RECORD_ID --actor NAME [--created-at ISO] [--public-difference TXT]`**
+  appends a `COMPARISON` only when both frozen opinions are current for the
+  same material snapshot. It never edits either opinion. An omitted
+  `--created-at` uses the current UTC time.
+- **`adjudicate --finding FIND-### --file PATH`** accepts only an explicit
+  human `ADJUDICATION` draft with `id`, `actor`, UTC `created_at`,
+  `decision`, `rationale`, `evidence_refs`, `comparison`, `review_refs` and
+  `supersedes` (first decision: `null`). The host derives the complete
+  dependency list, validates the current comparison and requires a later
+  adjudication to name the exact current head. It never chooses a decision,
+  fills a rationale, calls `input()`, or auto-adjudicates.
+- **`status [--finding FIND-###]`** is read-only and acquires no lock. It
+  enumerates findings numerically and returns each derived status in
+  `data.findings`, plus `data.human_pending` (only unresolved
+  `ATTRIBUTION_CONFLICT` findings), `data.needs_review` (only `PENDING` or
+  `STALE`) and `data.unresolved` (only agreeing `UNDETERMINED` opinions),
+  with counts in `data.counts`. `ATTRIBUTION_CONFLICT`, `PENDING` and
+  `UNDETERMINED` are successful business results (exit `0`). A corrupt
+  finding is isolated in `data.errors` and makes the envelope fail while
+  valid findings remain in the result.
 
 ### Trust: content-addressed unbound vs bound freshness
 
@@ -331,6 +383,11 @@ fake backends in temporary HOMEs; verify each actual installation separately.
 - `rtc report --locale zh-CN --run ID` writes a localized summary and one
   detail page per Finding, with digests in the report manifest. `validate`
   recomputes them; stale/tampered localized pages are rejected.
+- `rtc attribution record|compare|adjudicate|status` keeps independent
+  attribution opinions, comparisons and explicit human adjudications
+  append-only. Conflicts, pending reviews and double-unknown opinions are
+  successful read-only business states; corrupt records fail without hiding
+  valid findings. Report rendering never appends attribution state.
 - Real Docker/rootless isolation, real CMake/CTest, real sanitizer and
   coverage capture remain **NOT_RUN**. Recovery journals support pending-work
   reporting and a controller-side cleanup hook; a running service and

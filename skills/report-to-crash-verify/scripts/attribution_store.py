@@ -407,13 +407,35 @@ def _state_archive_pins(run_dir, finding_id):
             _conflict('run state has an invalid evidence pin')
         if 'record_id' in evidence and evidence['record_id'] is not None:
             add_pin(evidence['record_id'], evidence)
-        for key in ('evidence_record_ids', 'review_record_ids'):
-            value = evidence.get(key)
-            if value is None:
-                continue
-            if not isinstance(value, list):
+        evidence_ids = evidence.get('evidence_record_ids')
+        if evidence_ids is not None:
+            if isinstance(evidence_ids, list):
+                # Legacy list form.
+                for record_id in evidence_ids:
+                    add_pin(record_id, None)
+            elif isinstance(evidence_ids, Mapping):
+                # Real judge evidence shape from cli_review._record_ids_for:
+                # {"static": id|null, "dynamic": id|null,
+                #  "reviews": [id, ...]}.
+                if set(evidence_ids) - {'static', 'dynamic', 'reviews'}:
+                    _conflict('run state has an invalid evidence pin')
+                for key in ('static', 'dynamic'):
+                    record_id = evidence_ids.get(key)
+                    if record_id is not None:
+                        add_pin(record_id, None)
+                reviews = evidence_ids.get('reviews')
+                if reviews is not None:
+                    if not isinstance(reviews, list):
+                        _conflict('run state has an invalid evidence pin')
+                    for record_id in reviews:
+                        add_pin(record_id, None)
+            else:
                 _conflict('run state has an invalid evidence pin')
-            for record_id in value:
+        review_ids = evidence.get('review_record_ids')
+        if review_ids is not None:
+            if not isinstance(review_ids, list):
+                _conflict('run state has an invalid evidence pin')
+            for record_id in review_ids:
                 add_pin(record_id, None)
 
     for stage in stages.values():
@@ -638,6 +660,35 @@ def _validate_canonical(kind, document):
     except (ValidationError, ValueError, TypeError, KeyError):
         _conflict('{} material does not satisfy its canonical schema'.format(
             kind))
+
+
+def _validate_material_documents(run_dir, finding_id):
+    """Validate the finding and relevant evidence before an attribution write."""
+    files = _snapshot_bytes(Path(run_dir), finding_id)
+    finding_name = '{}/{}/{}'.format(
+        FINDINGS_DIRNAME, finding_id, FINDING_FILENAME)
+    try:
+        finding = _parse_json(files[finding_name])
+    except (KeyError, ValueError):
+        _conflict('the finding material is not valid JSON')
+    if (not isinstance(finding, Mapping)
+            or finding.get('id') != finding_id):
+        _conflict('the finding material does not match the requested finding')
+    _validate_canonical('finding', finding)
+    for name in sorted(files):
+        if not name.startswith(EVIDENCE_DIRNAME + '/'):
+            continue
+        if not name.endswith('/' + RECORD_FILENAME):
+            continue
+        try:
+            record = _parse_json(files[name])
+        except ValueError:
+            _conflict('an evidence record is not valid JSON')
+        if (not isinstance(record, Mapping)
+                or record.get('finding_id') != finding_id):
+            _conflict('an evidence record does not match the requested '
+                      'finding')
+        _validate_canonical('evidence', record)
 
 
 def _token_map(values, prefix):
@@ -1156,6 +1207,7 @@ def _opinion_candidate(payload, run_dir):
     if 'public_basis' in payload:
         _check_nonempty_text(payload['public_basis'], 'public_basis')
 
+    _validate_material_documents(run_dir, finding_id)
     materials = current_materials(run_dir, finding_id)
     candidate = {key: copy.deepcopy(value) for key, value in payload.items()
                  if key != 'dependencies'}
@@ -1201,6 +1253,7 @@ def _comparison_candidate(run_dir, finding_id, first_id, second_id, *,
     if public_difference is not None:
         _check_nonempty_text(public_difference, 'public_difference')
 
+    _validate_material_documents(run_dir, finding_id)
     first, first_raw = _load_record_bytes(run_dir, finding_id, first_id)
     second, second_raw = _load_record_bytes(run_dir, finding_id, second_id)
     if first.get('kind') not in OPINION_KINDS or second.get('kind') not in (

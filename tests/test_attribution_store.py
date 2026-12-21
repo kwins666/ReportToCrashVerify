@@ -1351,6 +1351,101 @@ class AttributionStoreTest(unittest.TestCase):
                          attribution_store.current_materials,
                          run_dir, FINDING_ID)
 
+    def test_accepts_real_judge_evidence_id_mapping_and_history(self):
+        run_dir = self.new_run('judge-shape', with_dynamic=True)
+        self.put_evidence(run_dir, review_evidence())
+        static_dir = run_dir / 'evidence' / 'EV-STATIC'
+        dynamic_dir = run_dir / 'evidence' / 'EV-DYNAMIC'
+        static_record = (static_dir / 'record.json').read_bytes()
+        static_manifest = (static_dir / 'manifest.json').read_bytes()
+        dynamic_record = (dynamic_dir / 'record.json').read_bytes()
+        dynamic_manifest = (dynamic_dir / 'manifest.json').read_bytes()
+        verdict_raw = (run_dir / 'findings' / FINDING_ID
+                       / 'verdict.json').read_bytes()
+        old_judge = {
+            'refs': ['findings/FIND-001/verdict.json'],
+            'verdict_ref': 'findings/FIND-001/verdict.json',
+            'verdict_sha256': 'a' * 64,
+            'evidence_record_ids': {
+                'static': 'EV-STATIC',
+                'dynamic': None,
+                'reviews': ['EV-REVIEW'],
+            },
+            'review_record_ids': ['EV-REVIEW'],
+        }
+        judge_evidence = {
+            'refs': ['findings/FIND-001/verdict.json'],
+            'verdict_ref': 'findings/FIND-001/verdict.json',
+            'verdict_sha256': sha256(verdict_raw),
+            'evidence_record_ids': {
+                'static': 'EV-STATIC',
+                'dynamic': 'EV-DYNAMIC',
+                'reviews': ['EV-REVIEW'],
+            },
+            'review_record_ids': ['EV-REVIEW'],
+        }
+        state_doc = read_json(run_dir / 'state.json')
+        state_doc['findings'] = {FINDING_ID: {'stages': {
+            'static': {
+                'status': 'COMPLETED',
+                'evidence': {
+                    'record_id': 'EV-STATIC',
+                    'record_sha256': sha256(static_record),
+                    'manifest_sha256': sha256(static_manifest),
+                },
+            },
+            'dynamic': {
+                'status': 'COMPLETED',
+                'evidence': {
+                    'record_id': 'EV-DYNAMIC',
+                    'record_sha256': sha256(dynamic_record),
+                    'manifest_sha256': sha256(dynamic_manifest),
+                },
+            },
+            'judge': {
+                'status': 'COMPLETED',
+                'evidence': judge_evidence,
+                'history': [old_judge],
+            },
+        }}}
+        write_json(run_dir / 'state.json', state_doc)
+
+        materials = attribution_store.current_materials(run_dir, FINDING_ID)
+        ids = {item['id'] for item in materials}
+        self.assertIn('evidence/EV-STATIC/record.json', ids)
+        self.assertIn('evidence/EV-DYNAMIC/record.json', ids)
+        self.assertIn('evidence/EV-REVIEW/record.json', ids)
+        bundle = attribution_store.blind_bundle(run_dir, FINDING_ID)
+        self.assertEqual({'static', 'dynamic'},
+                         {item['kind'] for item in bundle['evidence']})
+        stored = self.record_opinion(run_dir)
+        self.assertEqual('ATT-EXECUTOR', stored['id'])
+        self.assertEqual(
+            {item['id']: item['sha256'] for item in materials},
+            {item['id']: item['sha256']
+             for item in stored['dependencies']})
+
+    def test_record_opinion_validates_material_schemas_before_writing(self):
+        for label in ('finding', 'evidence'):
+            with self.subTest(material=label):
+                run_dir = self.new_run('invalid-write-' + label)
+                if label == 'finding':
+                    invalid = valid_finding()
+                    invalid['readiness'] = 'NOT_A_READINESS'
+                    write_json(
+                        run_dir / 'findings' / FINDING_ID / 'finding.json',
+                        invalid)
+                else:
+                    invalid = static_evidence()
+                    invalid['static']['verdict'] = 'NOT_A_VERDICT'
+                    self.put_evidence(run_dir, invalid)
+                self.assertError('STATE_CONFLICT',
+                                 attribution_store.record_opinion,
+                                 run_dir, self.opinion())
+                self.assertFalse(
+                    self.record_path(run_dir, 'ATT-EXECUTOR').exists())
+                self.assertFalse((run_dir / 'attribution').exists())
+
     def test_publish_fsyncs_new_directories_and_identical_retry_fsyncs(self):
         run_dir = self.new_run('fsync-dirs')
         original_fsync = attribution_store._fsync_directory

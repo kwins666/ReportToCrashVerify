@@ -1,9 +1,9 @@
 """Immutable attribution records and the filtered blind-review materials.
 
-This module is Task 2 of the attribution plan.  It provides the read-only
-material snapshot, the allowlisted blind bundle, opinion/comparison record
-creation and record loading.  Adjudication, expiry and the unattended CLI
-belong to later tasks and are intentionally absent here.
+This module covers Tasks 2 and 3 of the attribution plan: the read-only
+material snapshot, the allowlisted blind bundle, opinion/comparison/
+adjudication record creation, record loading and the derived read-only review
+status.  The unattended CLI and report projection belong to later tasks.
 
 Public API
 ----------
@@ -67,6 +67,72 @@ finding_id)``
     COMPARISON with references to both opinion records.  Existing opinions
     and the material snapshot are never rewritten.
 
+``create_adjudication(run_dir, finding_id, comparison, record_id, actor,
+created_at, decision, rationale, evidence_refs, supersedes=None, *,
+review_refs=None, dependencies=None)`` /
+``create_adjudication_locked``
+    Append one explicit human ADJUDICATION.  ``decision`` is an owner
+    (including the explicit conclusion ``UNDETERMINED``); ``rationale`` is
+    required and non-empty; ``created_at`` must be a real UTC ISO timestamp
+    ending in ``Z``.  ``comparison`` is a comparison record id or its exact
+    ``{id, sha256}`` reference.  ``evidence_refs`` must be a non-empty list
+    of exact references whose ids are a subset of the current material
+    snapshot and whose digests match those materials.  The host derives both
+    frozen opinion references from the validated current comparison (an
+    optional ``review_refs`` argument must match them), ignores any submitted
+    ``dependencies`` and recomputes the complete dependency map: current
+    materials, both EXECUTOR/BLIND opinions, the comparison and, when
+    non-null, the predecessor adjudication.  No decision is auto-filled.
+
+    A first adjudication is accepted only when no chain head exists and
+    ``supersedes`` is null.  Every later adjudication must name the exact
+    current head as ``{id, sha256}``.  The head is determined only by the
+    structural ``supersedes`` links (never by timestamps); forks, cycles,
+    multiple heads, self references and cross-finding references are
+    rejected.  A stale head may be superseded after a fresh review and
+    comparison, but the new adjudication must bind that current context.
+    Old records are never rewritten.  An identical retry returns the stored
+    record; the same id with different content or a now-stale binding is a
+    ``STATE_CONFLICT``.
+
+``attribution_status(run_dir, finding_id)``
+    Return a complete, stable, read-only status mapping without acquiring a
+    lock or writing anything: ``finding_id``, ``review_state`` (one of
+    ``PENDING``, ``AGREED``, ``UNDETERMINED``, ``ATTRIBUTION_CONFLICT``,
+    ``ADJUDICATED``, ``STALE``), ``current_owner``, ``confidence``,
+    ``public_basis``, ``comparison_ref``, ``adjudication_ref``,
+    ``public_difference``, ``disagreement_fields``, ``human_pending``,
+    ``needs_review``, ``unresolved`` and ``stale_reason_codes``.  Hidden or
+    unsettled ownership is ``None``; an explicit conclusion may be
+    ``UNDETERMINED``.  ``human_pending`` marks only an unresolved
+    adjudication conflict, ``needs_review`` marks ``PENDING`` or ``STALE``,
+    and ``unresolved`` marks two agreeing ``UNDETERMINED`` opinions.
+
+    Every stored record under the finding is re-validated; corrupt records
+    or material snapshots raise ``CommandError`` instead of being skipped.
+    Without an adjudication, stale opinions/comparison are ``PENDING``.
+    With an adjudication, its chain head is current only while the exact
+    derived map (materials + both frozen opinions + comparison + optional
+    predecessor) still matches its dependencies; otherwise the state is
+    ``STALE`` with no owner, confidence or public basis and no fallback to a
+    prior opinion or adjudication.  Safe reason codes include
+    ``MATERIALS_CHANGED``, ``REVIEW_REF_MISSING``,
+    ``REVIEW_REF_DIGEST_MISMATCH``, ``REVIEW_REF_KIND``,
+    ``REVIEW_ROLES_INVALID``, ``COMPARISON_MISSING``,
+    ``COMPARISON_DIGEST_MISMATCH``, ``COMPARISON_KIND``,
+    ``COMPARISON_OPINIONS_MISMATCH``, ``COMPARISON_STALE``,
+    ``SUPERSEDES_MISSING``, ``SUPERSEDES_DIGEST_MISMATCH``,
+    ``SUPERSEDES_KIND`` and ``DEPENDENCIES_CHANGED``.
+
+    For ``AGREED`` and the two-opinion ``UNDETERMINED`` state the public
+    summary is deterministic: confidence is the lower opinion confidence
+    (``LOW`` < ``MEDIUM`` < ``HIGH``), ties list the EXECUTOR opinion first,
+    and the public basis is the first supplied ``public_basis`` in that
+    order (never a private field).  An ``ADJUDICATED`` status exposes the
+    human decision, uses its rationale as the public basis, and has no
+    confidence field.  Conflicts hide the owner and expose the comparison's
+    optional ``public_difference``.
+
 ``load_record(run_dir, finding_id, record_id)``
     Load and re-validate one stored record.  Identity fields must match the
     run directory and requested finding/record; the schema plus host rules
@@ -77,9 +143,11 @@ finding_id)``
 
 Locking and durability
 ----------------------
-Only the public write operations ``record_opinion`` and
-``create_comparison`` acquire ``run_store.workspace_lock(workspace_root)``.
-Reads and the ``*_locked`` helpers never acquire the lock.  Inside the lock
+Only the public write operations ``record_opinion``,
+``create_comparison`` and ``create_adjudication`` acquire
+``run_store.workspace_lock(workspace_root)``.  Reads, including
+``attribution_status``, and the ``*_locked`` helpers never acquire the lock.
+Inside the lock
 the host validates everything, writes deterministic canonical JSON to a
 unique temporary file in the destination directory, flushes and fsyncs it,
 publishes it with the no-clobber primitive ``os.link`` and removes the
@@ -103,6 +171,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -121,6 +190,9 @@ SCHEMA_PATH = (Path(__file__).resolve().parent.parent / 'schemas'
 RECORD_ID_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z')
 FINDING_RECORD_RE = re.compile(r'FIND-[0-9]{3,}\Z')
 HEX64_RE = re.compile(r'[0-9a-f]{64}\Z')
+UTC_TIMESTAMP_RE = re.compile(
+    r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+    r'(?:\.[0-9]{1,6})?Z\Z')
 
 ATTRIBUTION_DIRNAME = 'attribution'
 EVIDENCE_DIRNAME = 'evidence'
@@ -136,6 +208,7 @@ CONFIDENCE_VALUES = frozenset(('LOW', 'MEDIUM', 'HIGH'))
 OPINION_KINDS = frozenset(('EXECUTOR', 'BLIND'))
 RECORD_KINDS = frozenset(
     ('EXECUTOR', 'BLIND', 'COMPARISON', 'ADJUDICATION'))
+REVIEW_STATES = attribution.REVIEW_STATES
 
 _common_fields = (
     'version', 'id', 'run_id', 'finding_id', 'kind', 'created_at',
@@ -262,6 +335,52 @@ def _check_run_id(run_id):
 def _check_nonempty_text(value, name):
     if not isinstance(value, str) or not value:
         _bad('{} must be a non-empty string'.format(name))
+
+
+def _is_utc_timestamp(value):
+    """Return True for a real UTC ISO-8601 timestamp ending in ``Z``."""
+    if not isinstance(value, str) or UTC_TIMESTAMP_RE.fullmatch(value) is None:
+        return False
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + '+00:00')
+    except ValueError:
+        return False
+    offset = parsed.utcoffset()
+    return offset is not None and offset.total_seconds() == 0
+
+
+def _check_utc_timestamp(value, name='created_at'):
+    if not _is_utc_timestamp(value):
+        _bad('{} must be a UTC ISO timestamp ending in Z'.format(name))
+
+
+def _parse_reference_input(value, name):
+    """Validate one caller-supplied ``{id, sha256}`` reference."""
+    if (not isinstance(value, Mapping)
+            or set(value) != {'id', 'sha256'}):
+        _bad('{} must be an id and sha256 reference'.format(name))
+    reference_id = value.get('id')
+    digest = value.get('sha256')
+    if not isinstance(reference_id, str) or not reference_id:
+        _bad('{} has an invalid id'.format(name))
+    if not isinstance(digest, str) or HEX64_RE.fullmatch(digest) is None:
+        _bad('{} has an invalid sha256 digest'.format(name))
+    return reference_id, digest
+
+
+def _reference_or_id(value, name):
+    """Accept either an attribution record id or a full reference."""
+    if isinstance(value, str):
+        _check_record_id(value)
+        return value, None
+    reference_id, digest = _parse_reference_input(value, name)
+    _check_record_id(reference_id)
+    return reference_id, digest
+
+
+def _dependency_map(references):
+    """Return the normalized ID -> digest map for a validated reference list."""
+    return {item['id']: item['sha256'] for item in references}
 
 
 def _check_materials_arg(finding_id):
@@ -957,13 +1076,66 @@ def _validate_host_record(record, *, error):
                if isinstance(item, Mapping)]
         if len(ids) != len(set(ids)):
             raise error('attribution dependencies repeat an id')
-    if record.get('kind') == 'COMPARISON':
+    kind = record.get('kind')
+    if kind == 'COMPARISON':
         opinions = record.get('opinions')
         if isinstance(opinions, list):
             ids = [item.get('id') for item in opinions
                    if isinstance(item, Mapping)]
             if len(ids) != len(set(ids)):
                 raise error('comparison references repeat an opinion id')
+    elif kind == 'ADJUDICATION':
+        _validate_adjudication_host_record(record, error)
+
+
+def _validate_adjudication_host_record(record, error):
+    """Validate adjudication-only constraints that the closed schema omits."""
+    if not _is_utc_timestamp(record.get('created_at')):
+        raise error('adjudication created_at must be a UTC ISO timestamp '
+                    'ending in Z')
+    evidence_refs = record.get('evidence_refs')
+    review_refs = record.get('review_refs')
+    comparison = record.get('comparison')
+    supersedes = record.get('supersedes')
+    if (not isinstance(evidence_refs, list) or not evidence_refs
+            or not isinstance(review_refs, list)
+            or len(review_refs) != 2
+            or not isinstance(comparison, Mapping)
+            or (supersedes is not None
+                and not isinstance(supersedes, Mapping))):
+        raise error('adjudication references have an invalid shape')
+    for refs, label in ((evidence_refs, 'evidence_refs'),
+                        (review_refs, 'review_refs')):
+        ids = [item.get('id') for item in refs
+               if isinstance(item, Mapping)]
+        if len(ids) != len(refs) or len(ids) != len(set(ids)):
+            raise error('adjudication {} repeat an id'.format(label))
+    for ref in review_refs + [comparison] + (
+            [supersedes] if supersedes is not None else []):
+        if (not isinstance(ref, Mapping)
+                or not isinstance(ref.get('id'), str)
+                or RECORD_ID_RE.fullmatch(ref['id']) is None):
+            raise error('adjudication references an invalid record id')
+    if supersedes is not None and supersedes.get('id') == record.get('id'):
+        raise error('an adjudication cannot supersede itself')
+    # Evidence references must be exact dependency members.  Record
+    # references are also dependency members so a submitter cannot narrow or
+    # forge the effective scope by editing only one list.
+    dependency_ids = {}
+    for item in record.get('dependencies', []):
+        if isinstance(item, Mapping):
+            dependency_ids[item.get('id')] = item.get('sha256')
+    referenced = list(evidence_refs) + list(review_refs) + [comparison]
+    if supersedes is not None:
+        referenced.append(supersedes)
+    referenced_ids = []
+    for ref in referenced:
+        referenced_ids.append(ref['id'])
+        if dependency_ids.get(ref['id']) != ref['sha256']:
+            raise error('adjudication dependencies do not bind every '
+                        'referenced record')
+    if len(referenced_ids) != len(set(referenced_ids)):
+        raise error('adjudication references one id in more than one role')
 
 
 def _validate_stored_record(record, *, run_dir, finding_id, record_id):
@@ -1094,6 +1266,357 @@ def load_record(run_dir, finding_id, record_id):
     """Load and re-validate one immutable attribution record."""
     record, _ = _load_record_bytes(run_dir, finding_id, record_id)
     return record
+
+
+# -- derived status and structural chain ------------------------------------
+
+def _load_attribution_records(run_dir, finding_id):
+    """Load every stored attribution record for one finding, fail closed."""
+    run_dir = Path(run_dir)
+    _check_finding_id(finding_id)
+    attribution_root = run_dir / ATTRIBUTION_DIRNAME
+    if not _dir_is_safe(attribution_root):
+        return {}
+    finding_dir = attribution_root / finding_id
+    if not _dir_is_safe(finding_dir):
+        return {}
+    _reject_unsafe_entries(finding_dir)
+    records = {}
+    for entry in _scandir_sorted(
+            finding_dir, 'attribution storage directory is unreadable'):
+        if entry.name.startswith('.') and entry.name.endswith('.tmp'):
+            # A read-only status call never edits the workspace.  Leftover
+            # temporary files only denote an interrupted publisher and are
+            # not attribution records.
+            continue
+        if entry.name.startswith('.') or not entry.name.endswith('.json'):
+            _conflict('attribution storage contains an unexpected file')
+        record_id = entry.name[:-len('.json')]
+        if RECORD_ID_RE.fullmatch(record_id) is None:
+            _conflict('attribution storage contains an invalid record file')
+        records[record_id] = _load_record_bytes(
+            run_dir, finding_id, record_id)
+    return records
+
+
+def _adjudication_head(records):
+    """Return the unique structural chain head as ``(id, record, raw)``.
+
+    A supersedes link names its predecessor.  Missing predecessors are left
+    for freshness validation to classify as STALE (deletion or cross-finding
+    is never treated as valid history); cycles, forks and multiple
+    unsuperseded heads are structural corruption and fail closed.  File
+    timestamps never participate in head selection.
+    """
+    adjudications = {
+        record_id: value for record_id, value in records.items()
+        if value[0].get('kind') == 'ADJUDICATION'
+    }
+    if not adjudications:
+        return None
+    parents = {}
+    children = {record_id: [] for record_id in adjudications}
+    for record_id, (record, _) in adjudications.items():
+        supersedes = record.get('supersedes')
+        if supersedes is None:
+            parents[record_id] = None
+            continue
+        predecessor = supersedes.get('id')
+        if predecessor == record_id:
+            _conflict('an adjudication supersedes itself')
+        if predecessor in records and predecessor not in adjudications:
+            _conflict('an adjudication supersedes a non-adjudication record')
+        if predecessor in adjudications:
+            parents[record_id] = predecessor
+            children[predecessor].append(record_id)
+        else:
+            # The referenced predecessor is absent.  Keep the node as a
+            # structural root and let dependency freshness mark it STALE.
+            parents[record_id] = None
+    for predecessor, successors in children.items():
+        if len(successors) > 1:
+            _conflict('the adjudication chain forks at one predecessor')
+    for start in adjudications:
+        seen = set()
+        node = start
+        while node is not None:
+            if node in seen:
+                _conflict('the adjudication chain contains a cycle')
+            seen.add(node)
+            node = parents.get(node)
+    superseded = {
+        predecessor for predecessor, successors in children.items()
+        if successors
+    }
+    heads = [record_id for record_id in adjudications
+             if record_id not in superseded]
+    if len(heads) != 1:
+        _conflict('attribution has more than one adjudication chain head')
+    head_id = heads[0]
+    record, raw = adjudications[head_id]
+    return head_id, record, raw
+
+
+def _comparison_opinions_if_current(comparison, records, materials_map):
+    """Return the EXECUTOR/BLIND record pairs iff the comparison is current."""
+    opinion_refs = comparison.get('opinions')
+    if not isinstance(opinion_refs, list) or len(opinion_refs) != 2:
+        return None
+    if len({item.get('id') for item in opinion_refs}) != 2:
+        return None
+    opinions = {}
+    actual_refs = {}
+    for reference in opinion_refs:
+        entry = records.get(reference['id'])
+        if entry is None:
+            return None
+        record, raw = entry
+        actual_digest = hashlib.sha256(raw).hexdigest()
+        if actual_digest != reference['sha256']:
+            return None
+        kind = record.get('kind')
+        if kind not in OPINION_KINDS or kind in opinions:
+            return None
+        if _dependency_map(record.get('dependencies', [])) != materials_map:
+            return None
+        opinions[kind] = (record, raw)
+        actual_refs[reference['id']] = actual_digest
+    if set(opinions) != OPINION_KINDS:
+        return None
+    expected = dict(materials_map)
+    expected.update(actual_refs)
+    if not attribution.is_current(
+            _dependency_map(comparison.get('dependencies', [])), expected):
+        return None
+    expected_disagreement = {
+        'fields': attribution.disagreement_fields(
+            opinions['EXECUTOR'][0], opinions['BLIND'][0]),
+    }
+    if comparison.get('disagreement') != expected_disagreement:
+        return None
+    return opinions
+
+
+def _adjudication_stale_reasons(head, records, materials_map):
+    """Return safe reason codes when a head no longer binds current context."""
+    reasons = set()
+    bound = _dependency_map(head.get('dependencies', []))
+    bound_material_ids = {
+        key for key in bound if '/' in key
+    }
+    if (bound_material_ids != set(materials_map)
+            or any(bound.get(key) != digest
+                   for key, digest in materials_map.items())):
+        reasons.add('MATERIALS_CHANGED')
+    expected = dict(materials_map)
+
+    review_kinds = []
+    for reference in head.get('review_refs', []):
+        entry = records.get(reference['id'])
+        if entry is None:
+            reasons.add('REVIEW_REF_MISSING')
+            continue
+        record, raw = entry
+        actual_digest = hashlib.sha256(raw).hexdigest()
+        expected[reference['id']] = actual_digest
+        if actual_digest != reference['sha256']:
+            reasons.add('REVIEW_REF_DIGEST_MISMATCH')
+        kind = record.get('kind')
+        if kind not in OPINION_KINDS:
+            reasons.add('REVIEW_REF_KIND')
+        else:
+            review_kinds.append(kind)
+    if len(review_kinds) == 2 and set(review_kinds) != OPINION_KINDS:
+        reasons.add('REVIEW_ROLES_INVALID')
+
+    comparison_reference = head.get('comparison')
+    entry = records.get(comparison_reference['id'])
+    if entry is None:
+        reasons.add('COMPARISON_MISSING')
+    else:
+        comparison_record, comparison_raw = entry
+        actual_digest = hashlib.sha256(comparison_raw).hexdigest()
+        expected[comparison_reference['id']] = actual_digest
+        if actual_digest != comparison_reference['sha256']:
+            reasons.add('COMPARISON_DIGEST_MISMATCH')
+        if comparison_record.get('kind') != 'COMPARISON':
+            reasons.add('COMPARISON_KIND')
+        else:
+            recorded_opinions = _dependency_map(
+                comparison_record.get('opinions', []))
+            adjudicated_opinions = _dependency_map(
+                head.get('review_refs', []))
+            if recorded_opinions != adjudicated_opinions:
+                reasons.add('COMPARISON_OPINIONS_MISMATCH')
+            if _comparison_opinions_if_current(
+                    comparison_record, records, materials_map) is None:
+                reasons.add('COMPARISON_STALE')
+
+    supersedes = head.get('supersedes')
+    if supersedes is not None:
+        entry = records.get(supersedes['id'])
+        if entry is None:
+            reasons.add('SUPERSEDES_MISSING')
+        else:
+            predecessor, predecessor_raw = entry
+            actual_digest = hashlib.sha256(predecessor_raw).hexdigest()
+            expected[supersedes['id']] = actual_digest
+            if actual_digest != supersedes['sha256']:
+                reasons.add('SUPERSEDES_DIGEST_MISMATCH')
+            if predecessor.get('kind') != 'ADJUDICATION':
+                reasons.add('SUPERSEDES_KIND')
+    if not attribution.is_current(bound, expected):
+        reasons.add('DEPENDENCIES_CHANGED')
+    return sorted(reasons)
+
+
+def _status_result(finding_id, review_state, **fields):
+    """Return one stable, complete derived status mapping."""
+    if review_state not in REVIEW_STATES:
+        raise ValueError('unknown attribution review state')
+    result = {
+        'finding_id': finding_id,
+        'review_state': review_state,
+        'current_owner': None,
+        'confidence': None,
+        'public_basis': None,
+        'comparison_ref': None,
+        'adjudication_ref': None,
+        'public_difference': None,
+        'disagreement_fields': [],
+        'human_pending': False,
+        'needs_review': False,
+        'unresolved': False,
+        'stale_reason_codes': [],
+    }
+    for key, value in fields.items():
+        if key not in result:
+            raise ValueError('unknown attribution status field')
+        result[key] = copy.deepcopy(value)
+    return result
+
+
+def attribution_status(run_dir, finding_id):
+    """Return the derived, read-only attribution status for one finding.
+
+    No lock is acquired and no file is written.  Every stored attribution
+    record is re-validated through the immutable-record loader, so a corrupt
+    record or material snapshot raises ``CommandError`` instead of being
+    skipped.  A stale adjudication yields ``STALE`` with no owner or public
+    basis and never falls back to a predecessor or the original opinions.
+    """
+    run_dir = Path(run_dir)
+    _check_finding_id(finding_id)
+    _validate_material_documents(run_dir, finding_id)
+    materials = current_materials(run_dir, finding_id)
+    materials_map = _dependency_map(materials)
+    records = _load_attribution_records(run_dir, finding_id)
+    head = _adjudication_head(records)
+
+    if head is not None:
+        head_id, head_record, head_raw = head
+        adjudication_ref = {
+            'id': head_id,
+            'sha256': hashlib.sha256(head_raw).hexdigest(),
+        }
+        reasons = _adjudication_stale_reasons(
+            head_record, records, materials_map)
+        if reasons:
+            return _status_result(
+                finding_id, 'STALE',
+                current_owner=None,
+                confidence=None,
+                public_basis=None,
+                comparison_ref=head_record.get('comparison'),
+                adjudication_ref=adjudication_ref,
+                public_difference=None,
+                disagreement_fields=[],
+                human_pending=False,
+                needs_review=True,
+                unresolved=False,
+                stale_reason_codes=reasons,
+            )
+        comparison_record = records[head_record['comparison']['id']][0]
+        opinions = _comparison_opinions_if_current(
+            comparison_record, records, materials_map)
+        return _status_result(
+            finding_id, 'ADJUDICATED',
+            current_owner=head_record['decision'],
+            confidence=None,
+            public_basis=head_record['rationale'],
+            comparison_ref=head_record['comparison'],
+            adjudication_ref=adjudication_ref,
+            public_difference=comparison_record.get('public_difference'),
+            disagreement_fields=attribution.disagreement_fields(
+                opinions['EXECUTOR'][0], opinions['BLIND'][0]),
+            human_pending=False,
+            needs_review=False,
+            unresolved=False,
+            stale_reason_codes=[],
+        )
+
+    candidates = []
+    for record_id in sorted(records):
+        record, raw = records[record_id]
+        if record.get('kind') != 'COMPARISON':
+            continue
+        opinions = _comparison_opinions_if_current(
+            record, records, materials_map)
+        if opinions is not None:
+            candidates.append((record_id, record, raw, opinions))
+    if not candidates:
+        return _status_result(
+            finding_id, 'PENDING',
+            needs_review=True,
+        )
+    signatures = {
+        (opinions['EXECUTOR'][0].get('owner'),
+         opinions['BLIND'][0].get('owner'))
+        for _, _, _, opinions in candidates
+    }
+    if len(signatures) > 1:
+        _conflict('current comparisons disagree about the recorded owners')
+    record_id, comparison_record, comparison_raw, opinions = min(
+        candidates, key=lambda item: item[0])
+    executor, blind = (opinions['EXECUTOR'][0], opinions['BLIND'][0])
+    review_state = attribution.compare(
+        executor.get('owner'), blind.get('owner'))
+    comparison_ref = {
+        'id': record_id,
+        'sha256': hashlib.sha256(comparison_raw).hexdigest(),
+    }
+    disagreement = attribution.disagreement_fields(executor, blind)
+    public_difference = comparison_record.get('public_difference')
+    if review_state == 'ATTRIBUTION_CONFLICT':
+        return _status_result(
+            finding_id, 'ATTRIBUTION_CONFLICT',
+            current_owner=None,
+            confidence=None,
+            public_basis=None,
+            comparison_ref=comparison_ref,
+            adjudication_ref=None,
+            public_difference=public_difference,
+            disagreement_fields=disagreement,
+            human_pending=True,
+            needs_review=False,
+            unresolved=False,
+            stale_reason_codes=[],
+        )
+    summary = attribution.agreeing_summary(executor, blind)
+    return _status_result(
+        finding_id, review_state,
+        current_owner=executor.get('owner'),
+        confidence=summary['confidence'],
+        public_basis=summary['public_basis'],
+        comparison_ref=comparison_ref,
+        adjudication_ref=None,
+        public_difference=public_difference,
+        disagreement_fields=disagreement,
+        human_pending=False,
+        needs_review=False,
+        unresolved=review_state == 'UNDETERMINED',
+        stale_reason_codes=[],
+    )
 
 
 # -- immutable publishing ----------------------------------------------------
@@ -1331,13 +1854,225 @@ def create_comparison(run_dir, finding_id, first_id, second_id,
             public_difference=public_difference)
 
 
+# -- adjudications -----------------------------------------------------------
+
+def _review_refs_input(review_refs):
+    """Validate an optional caller-supplied pair of review references."""
+    if not isinstance(review_refs, list) or len(review_refs) != 2:
+        _bad('adjudication review_refs must contain exactly two references')
+    result = {}
+    for reference in review_refs:
+        record_id, digest = _parse_reference_input(
+            reference, 'review_refs')
+        _check_record_id(record_id)
+        if record_id in result:
+            _bad('adjudication review_refs repeat an opinion id')
+        result[record_id] = digest
+    return result
+
+
+def _adjudication_candidate(run_dir, finding_id, comparison, record_id,
+                            actor, created_at, decision, rationale,
+                            evidence_refs, supersedes=None, *,
+                            review_refs=None, dependencies=None):
+    """Validate explicit human input and build the host-bound adjudication.
+
+    ``dependencies`` is accepted for payload convenience but is always
+    recomputed: a submitter cannot narrow or forge the bound scope.
+    """
+    del dependencies
+    run_dir = Path(run_dir)
+    _check_record_id(record_id)
+    _check_finding_record_id(finding_id)
+    _check_nonempty_text(actor, 'actor')
+    _check_utc_timestamp(created_at)
+    if not isinstance(decision, str) or decision not in attribution.OWNERS:
+        _bad('adjudication decision must be a known owner')
+    _check_nonempty_text(rationale, 'rationale')
+    comparison_id, comparison_input_digest = _reference_or_id(
+        comparison, 'comparison')
+
+    supersedes_ref = None
+    if supersedes is not None:
+        supersedes_id, supersedes_digest = _parse_reference_input(
+            supersedes, 'supersedes')
+        _check_record_id(supersedes_id)
+        if supersedes_id == record_id:
+            _bad('an adjudication cannot supersede itself')
+        supersedes_ref = {
+            'id': supersedes_id,
+            'sha256': supersedes_digest,
+        }
+
+    if not isinstance(evidence_refs, list) or not evidence_refs:
+        _bad('adjudication evidence_refs must be a non-empty list')
+    evidence = []
+    evidence_ids = set()
+    for reference in evidence_refs:
+        reference_id, digest = _parse_reference_input(
+            reference, 'evidence_refs')
+        if reference_id in evidence_ids:
+            _bad('adjudication evidence_refs repeat an id')
+        evidence_ids.add(reference_id)
+        evidence.append({'id': reference_id, 'sha256': digest})
+    supplied_review = (
+        _review_refs_input(review_refs) if review_refs is not None else None)
+
+    _validate_material_documents(run_dir, finding_id)
+    materials = current_materials(run_dir, finding_id)
+    materials_map = _dependency_map(materials)
+    for reference in evidence:
+        if reference['id'] not in materials_map:
+            _bad('adjudication evidence reference is not a current material')
+        if materials_map[reference['id']] != reference['sha256']:
+            _bad('adjudication evidence reference digest does not match '
+                 'the current material')
+
+    records = _load_attribution_records(run_dir, finding_id)
+    entry = records.get(comparison_id)
+    if entry is None:
+        _missing('attribution record is missing')
+    comparison_record, comparison_raw = entry
+    comparison_digest = hashlib.sha256(comparison_raw).hexdigest()
+    if (comparison_input_digest is not None
+            and comparison_input_digest != comparison_digest):
+        _bad('adjudication comparison digest does not match the recorded '
+             'comparison')
+    if comparison_record.get('kind') != 'COMPARISON':
+        _bad('adjudication must reference a COMPARISON record')
+    opinions = _comparison_opinions_if_current(
+        comparison_record, records, materials_map)
+    if opinions is None:
+        _conflict('adjudication requires a current EXECUTOR/BLIND '
+                  'comparison for the current materials')
+    review_refs_final = copy.deepcopy(comparison_record['opinions'])
+    if (supplied_review is not None
+            and supplied_review != _dependency_map(review_refs_final)):
+        _bad('adjudication review_refs do not match the comparison opinions')
+    comparison_ref = {
+        'id': comparison_id,
+        'sha256': comparison_digest,
+    }
+
+    existing = records.get(record_id)
+    if existing is not None:
+        existing_record, _ = existing
+        if existing_record.get('kind') != 'ADJUDICATION':
+            _conflict('an attribution record with this id already exists '
+                      'with another kind')
+        same_request = (
+            existing_record.get('actor') == actor
+            and existing_record.get('created_at') == created_at
+            and existing_record.get('decision') == decision
+            and existing_record.get('rationale') == rationale
+            and existing_record.get('evidence_refs') == evidence
+            and existing_record.get('review_refs') == review_refs_final
+            and existing_record.get('comparison') == comparison_ref
+            and existing_record.get('supersedes') == supersedes_ref
+        )
+        if not same_request:
+            _conflict('an attribution record with this id already has '
+                      'different content')
+        if _adjudication_stale_reasons(
+                existing_record, records, materials_map):
+            _conflict('the existing adjudication is stale for current '
+                      'context')
+        return existing_record
+
+    head = _adjudication_head(records)
+    if head is None:
+        if supersedes_ref is not None:
+            _conflict('no adjudication chain head exists to supersede')
+        supersedes_actual = None
+    else:
+        head_id, _, head_raw = head
+        if supersedes_ref is None:
+            _conflict('a new adjudication must supersede the current '
+                      'adjudication head')
+        head_digest = hashlib.sha256(head_raw).hexdigest()
+        expected_head = {'id': head_id, 'sha256': head_digest}
+        if supersedes_ref != expected_head:
+            _conflict('supersedes must name the exact current adjudication '
+                      'head')
+        supersedes_actual = expected_head
+
+    references = {}
+    for reference in materials:
+        references[reference['id']] = copy.deepcopy(reference)
+    for reference in review_refs_final:
+        references[reference['id']] = copy.deepcopy(reference)
+    references[comparison_ref['id']] = comparison_ref
+    if supersedes_actual is not None:
+        references[supersedes_actual['id']] = supersedes_actual
+    dependencies_out = [
+        references[key] for key in sorted(references)
+    ]
+    candidate = {
+        'version': VERSION,
+        'id': record_id,
+        'run_id': run_dir.name,
+        'finding_id': finding_id,
+        'kind': 'ADJUDICATION',
+        'created_at': created_at,
+        'actor': actor,
+        'dependencies': dependencies_out,
+        'decision': decision,
+        'rationale': rationale,
+        'evidence_refs': evidence,
+        'review_refs': review_refs_final,
+        'comparison': comparison_ref,
+        'supersedes': supersedes_actual,
+    }
+    _validate_schema(
+        candidate,
+        error=lambda message: CommandError('BAD_ARGUMENTS', message),
+        message='attribution adjudication does not satisfy its schema')
+    _validate_host_record(
+        candidate,
+        error=lambda message: CommandError('BAD_ARGUMENTS', message))
+    return candidate
+
+
+def create_adjudication_locked(
+        run_dir, finding_id, comparison=None, record_id=None, actor=None,
+        created_at=None, decision=None, rationale=None, evidence_refs=None,
+        supersedes=None, *,
+        review_refs=None, dependencies=None):
+    """Append one explicit human ADJUDICATION under a held workspace lock."""
+    run_dir = Path(run_dir)
+    candidate = _adjudication_candidate(
+        run_dir, finding_id, comparison, record_id, actor, created_at,
+        decision, rationale, evidence_refs, supersedes,
+        review_refs=review_refs, dependencies=dependencies)
+    return _publish_record(
+        run_dir, finding_id, record_id, candidate)
+
+
+def create_adjudication(
+        run_dir, finding_id, comparison=None, record_id=None, actor=None,
+        created_at=None, decision=None, rationale=None, evidence_refs=None,
+        supersedes=None, *,
+        review_refs=None, dependencies=None):
+    """Append one immutable explicit human ADJUDICATION under the lock."""
+    run_dir = Path(run_dir)
+    with run_store.workspace_lock(_workspace_root(run_dir)):
+        return create_adjudication_locked(
+            run_dir, finding_id, comparison, record_id, actor, created_at,
+            decision, rationale, evidence_refs, supersedes,
+            review_refs=review_refs, dependencies=dependencies)
+
+
 __all__ = [
     'ANONYMOUS_FINDING_ID',
+    'REVIEW_STATES',
+    'attribution_status',
     'blind_bundle',
     'blind_bundle_bytes',
     'blind_bundle_record',
     'blind_bundle_sha256',
     'blind_mapping',
+    'create_adjudication',
+    'create_adjudication_locked',
     'create_comparison',
     'create_comparison_locked',
     'current_materials',

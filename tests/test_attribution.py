@@ -14,7 +14,13 @@ SCRIPTS = ROOT / 'skills' / 'report-to-crash-verify' / 'scripts'
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-from attribution import OWNERS, compare
+from attribution import (
+    OWNERS,
+    REVIEW_STATES,
+    agreeing_summary,
+    compare,
+    is_current,
+)
 
 
 SCHEMA_PATH = (ROOT / 'skills' / 'report-to-crash-verify' / 'schemas'
@@ -69,7 +75,21 @@ def comparison():
 
 
 def adjudication():
-    return base_record('ADJUDICATION')
+    value = base_record('ADJUDICATION')
+    value.update({
+        'decision': 'TARGET',
+        'rationale': 'The adjudicator accepted the recorded evidence.',
+        'evidence_refs': [
+            {'id': 'findings/FIND-001/finding.json', 'sha256': DIGEST_A},
+        ],
+        'review_refs': [
+            {'id': 'ATT-EXECUTOR', 'sha256': DIGEST_A},
+            {'id': 'ATT-BLIND', 'sha256': DIGEST_B},
+        ],
+        'comparison': {'id': 'ATT-COMPARE', 'sha256': DIGEST_B},
+        'supersedes': None,
+    })
+    return value
 
 
 def valid_records():
@@ -112,6 +132,52 @@ class ComparisonTests(unittest.TestCase):
             with self.subTest(left=left, right=right):
                 with self.assertRaises(ValueError):
                     compare(left, right)
+
+    def test_review_states_are_the_derived_state_contract(self):
+        self.assertEqual({
+            'PENDING', 'AGREED', 'UNDETERMINED',
+            'ATTRIBUTION_CONFLICT', 'ADJUDICATED', 'STALE',
+        }, set(REVIEW_STATES))
+        for state in ('AGREED', 'ADJUDICATED', 'STALE'):
+            with self.subTest(state=state):
+                self.assertNotIn(state, OWNERS)
+
+    def test_is_current_requires_a_nonempty_exact_binding(self):
+        bound = {'finding': DIGEST_A, 'opinion': DIGEST_B}
+        self.assertTrue(is_current(bound, copy.deepcopy(bound)))
+        self.assertFalse(is_current({}, {}))
+        self.assertFalse(is_current(None, bound))
+        self.assertFalse(is_current(bound, {**bound, 'comparison': DIGEST_A}))
+        self.assertFalse(is_current(bound, {**bound, 'finding': DIGEST_B}))
+        self.assertFalse(is_current(bound, {'finding': DIGEST_A}))
+
+    def test_agreeing_summary_uses_lower_confidence_and_frozen_order(self):
+        executor = {'kind': 'EXECUTOR', 'confidence': 'HIGH',
+                    'public_basis': 'executor basis'}
+        blind = {'kind': 'BLIND', 'confidence': 'LOW',
+                 'public_basis': 'blind basis'}
+        expected = {'confidence': 'LOW', 'public_basis': 'blind basis'}
+        self.assertEqual(expected, agreeing_summary(executor, blind))
+        self.assertEqual(expected, agreeing_summary(blind, executor))
+        tied_executor = {'kind': 'EXECUTOR', 'confidence': 'HIGH',
+                         'public_basis': 'executor basis'}
+        tied_blind = {'kind': 'BLIND', 'confidence': 'HIGH',
+                      'public_basis': 'blind basis'}
+        self.assertEqual(
+            {'confidence': 'HIGH', 'public_basis': 'executor basis'},
+            agreeing_summary(tied_executor, tied_blind))
+        self.assertEqual(
+            {'confidence': 'HIGH', 'public_basis': 'executor basis'},
+            agreeing_summary(tied_blind, tied_executor))
+        no_basis = {'kind': 'EXECUTOR', 'confidence': 'MEDIUM'}
+        with_basis = {'kind': 'BLIND', 'confidence': 'LOW',
+                      'public_basis': 'blind basis'}
+        self.assertEqual(
+            {'confidence': 'LOW', 'public_basis': 'blind basis'},
+            agreeing_summary(no_basis, with_basis))
+        self.assertEqual(
+            {'confidence': 'MEDIUM', 'public_basis': None},
+            agreeing_summary(no_basis, dict(no_basis, kind='BLIND')))
 
 
 class AttributionSchemaTests(unittest.TestCase):
@@ -335,6 +401,108 @@ class AttributionSchemaTests(unittest.TestCase):
         record = comparison()
         record['public_difference'] = ''
         self.assertInvalidRecord(record)
+
+    def test_adjudication_requires_its_closed_review_contract(self):
+        for field in (
+                'decision', 'rationale', 'evidence_refs', 'review_refs',
+                'comparison', 'supersedes'):
+            record = adjudication()
+            del record[field]
+            with self.subTest(field=field):
+                self.assertInvalidRecord(record)
+        record = adjudication()
+        record['unexpected_field'] = 'not part of the adjudication'
+        self.assertInvalidRecord(record)
+
+    def test_adjudication_decision_uses_the_owner_enum(self):
+        for owner in sorted(OWNERS):
+            record = adjudication()
+            record['decision'] = owner
+            with self.subTest(decision=owner):
+                self.assertValidRecord(record)
+        for bad in ('AGREED', 'PENDING', 'STALE', 'ATTRIBUTION_CONFLICT', ''):
+            record = adjudication()
+            record['decision'] = bad
+            with self.subTest(decision=bad):
+                self.assertInvalidRecord(record)
+
+    def test_adjudication_requires_nonempty_rationale(self):
+        record = adjudication()
+        record['rationale'] = ''
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['rationale'] = None
+        self.assertInvalidRecord(record)
+
+    def test_adjudication_evidence_refs_are_nonempty_references(self):
+        for value in (None, [], [{'id': 'finding'}],
+                      [{'id': 'finding', 'sha256': 'A' * 64}],
+                      [{'id': 'finding', 'sha256': DIGEST_A, 'extra': True}],
+                      ['finding']):
+            record = adjudication()
+            record['evidence_refs'] = value
+            with self.subTest(evidence_refs=value):
+                self.assertInvalidRecord(record)
+        record = adjudication()
+        record['evidence_refs'].append(copy.deepcopy(
+            record['evidence_refs'][0]))
+        self.assertInvalidRecord(record)
+
+    def test_adjudication_review_refs_are_exactly_two_distinct_references(self):
+        record = adjudication()
+        record['review_refs'] = record['review_refs'][:1]
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['review_refs'].append(
+            {'id': 'ATT-THIRD', 'sha256': DIGEST_A})
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['review_refs'][1] = copy.deepcopy(record['review_refs'][0])
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        del record['review_refs'][0]['sha256']
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['review_refs'][0]['unexpected'] = 'field'
+        self.assertInvalidRecord(record)
+
+    def test_adjudication_comparison_and_supersedes_reference_shapes(self):
+        record = adjudication()
+        record['comparison'] = {'id': 'ATT-COMPARE'}
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['comparison'] = [{'id': 'ATT-COMPARE', 'sha256': DIGEST_A}]
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['comparison'] = {
+            'id': 'ATT-COMPARE', 'sha256': DIGEST_B, 'unexpected': 'field'}
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['supersedes'] = {'id': 'ATT-ADJ-OLD'}
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['supersedes'] = {
+            'id': 'ATT-ADJ-OLD', 'sha256': DIGEST_A, 'unexpected': 'field'}
+        self.assertInvalidRecord(record)
+        record = adjudication()
+        record['supersedes'] = {
+            'id': 'ATT-ADJ-OLD', 'sha256': DIGEST_A}
+        self.assertValidRecord(record)
+
+    def test_adjudication_does_not_accept_opinion_or_comparison_fields(self):
+        for extra in (
+                {'owner': 'TARGET'},
+                {'confidence': 'HIGH'},
+                {'private_reason': 'private'},
+                {'public_basis': 'basis'},
+                {'opinions': [{'id': 'ATT-1', 'sha256': DIGEST_A}]},
+                {'disagreement': {'fields': ['owner']}},
+                {'public_difference': 'difference'},
+        ):
+            record = adjudication()
+            record.update(extra)
+            with self.subTest(extra=extra):
+                self.assertInvalidRecord(record)
 
 
 if __name__ == '__main__':

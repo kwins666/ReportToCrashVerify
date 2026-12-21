@@ -1513,6 +1513,911 @@ class AttributionStoreTest(unittest.TestCase):
         self.assertError('STATE_CONFLICT', attribution_store.load_record,
                          run_dir, FINDING_ID, stored['id'])
 
+    # -- adjudications and derived status -------------------------------------
+
+    def _material_ref(self, run_dir, material_id):
+        return copy.deepcopy(next(
+            item for item in attribution_store.current_materials(
+                run_dir, FINDING_ID)
+            if item['id'] == material_id))
+
+    def _record_ref(self, run_dir, record_id):
+        return {
+            'id': record_id,
+            'sha256': sha256(
+                self.record_path(run_dir, record_id).read_bytes()),
+        }
+
+    def _conflict_run(self, name):
+        run_dir = self.new_run(name)
+        executor, blind = self._two_opinions(run_dir)
+        comparison = attribution_store.create_comparison(
+            run_dir, FINDING_ID, executor['id'], blind['id'],
+            record_id='ATT-COMPARE', actor='host', created_at=CREATED,
+            public_difference='The opinions name different owners.')
+        return run_dir, executor, blind, comparison
+
+    def _adjudicate(self, run_dir, comparison, *, record_id='ATT-ADJ',
+                    decision='TARGET',
+                    rationale='The human adjudicator reviewed the record.',
+                    evidence_refs=None, supersedes=None, actor='adjudicator-1',
+                    created_at=CREATED, **kwargs):
+        if evidence_refs is None:
+            evidence_refs = [self._material_ref(
+                run_dir, 'findings/{}/finding.json'.format(FINDING_ID))]
+        return attribution_store.create_adjudication(
+            run_dir, FINDING_ID, comparison, record_id, actor, created_at,
+            decision, rationale, evidence_refs, supersedes, **kwargs)
+
+    def test_status_without_records_is_pending_and_does_not_write(self):
+        run_dir = self.new_run('no-records')
+        before = sorted(
+            (path.relative_to(run_dir).as_posix(), path.read_bytes())
+            for path in run_dir.rglob('*') if path.is_file())
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual({
+            'finding_id': FINDING_ID,
+            'review_state': 'PENDING',
+            'current_owner': None,
+            'confidence': None,
+            'public_basis': None,
+            'comparison_ref': None,
+            'adjudication_ref': None,
+            'public_difference': None,
+            'disagreement_fields': [],
+            'human_pending': False,
+            'needs_review': True,
+            'unresolved': False,
+            'stale_reason_codes': [],
+        }, status)
+        self.assertFalse((run_dir / 'attribution').exists())
+        after = sorted(
+            (path.relative_to(run_dir).as_posix(), path.read_bytes())
+            for path in run_dir.rglob('*') if path.is_file())
+        self.assertEqual(before, after)
+
+    def test_status_is_pending_until_a_current_comparison_exists(self):
+        run_dir = self.new_run('pending-progress')
+        executor = attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-EXECUTOR'))
+        self.assertEqual(
+            'PENDING',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        blind = attribution_store.record_opinion(
+            run_dir, self.opinion('BLIND', 'ATT-BLIND', owner='HARNESS'))
+        self.assertEqual(
+            'PENDING',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        attribution_store.create_comparison(
+            run_dir, FINDING_ID, executor['id'], blind['id'],
+            record_id='ATT-COMPARE', actor='host', created_at=CREATED)
+        self.assertEqual(
+            'ATTRIBUTION_CONFLICT',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        # A comparison whose materials are stale is not an adjudicable or
+        # reportable current review: without an adjudication it is PENDING.
+        self.put_evidence(run_dir, static_evidence('EV-NEW'))
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('PENDING', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertIsNone(status['comparison_ref'])
+        self.assertIsNone(status['adjudication_ref'])
+        self.assertFalse(status['human_pending'])
+        self.assertTrue(status['needs_review'])
+        self.assertFalse(status['unresolved'])
+        self.assertEqual([], status['stale_reason_codes'])
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-ADJ').exists())
+
+    def test_status_reports_conflict_agreement_and_both_undetermined(self):
+        run_dir, _, _, comparison = self._conflict_run('status-conflict')
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ATTRIBUTION_CONFLICT', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertIsNone(status['public_basis'])
+        self.assertEqual(
+            self._record_ref(run_dir, 'ATT-COMPARE'),
+            status['comparison_ref'])
+        self.assertIsNone(status['adjudication_ref'])
+        self.assertEqual('The opinions name different owners.',
+                         status['public_difference'])
+        self.assertEqual(['owner', 'confidence', 'public_basis'],
+                         status['disagreement_fields'])
+        self.assertTrue(status['human_pending'])
+        self.assertFalse(status['needs_review'])
+        self.assertFalse(status['unresolved'])
+        self.assertEqual([], status['stale_reason_codes'])
+
+        agreed = self.new_run('status-agreed')
+        executor = self.opinion(
+            'EXECUTOR', 'ATT-EXECUTOR', owner='TARGET', confidence='HIGH',
+            public_basis='executor public basis')
+        blind = self.opinion(
+            'BLIND', 'ATT-BLIND', owner='TARGET', confidence='LOW',
+            public_basis='blind public basis')
+        executor = attribution_store.record_opinion(agreed, executor)
+        blind = attribution_store.record_opinion(agreed, blind)
+        attribution_store.create_comparison(
+            agreed, FINDING_ID, executor['id'], blind['id'],
+            record_id='ATT-COMPARE', actor='host', created_at=CREATED)
+        status = attribution_store.attribution_status(agreed, FINDING_ID)
+        self.assertEqual('AGREED', status['review_state'])
+        self.assertEqual('TARGET', status['current_owner'])
+        self.assertEqual('LOW', status['confidence'])
+        self.assertEqual('blind public basis', status['public_basis'])
+        self.assertEqual(
+            self._record_ref(agreed, 'ATT-COMPARE'),
+            status['comparison_ref'])
+        self.assertIsNone(status['adjudication_ref'])
+        self.assertEqual(['confidence', 'public_basis'],
+                         status['disagreement_fields'])
+        self.assertFalse(status['human_pending'])
+        self.assertFalse(status['needs_review'])
+        self.assertFalse(status['unresolved'])
+        self.assertEqual([], status['stale_reason_codes'])
+
+        tied = self.new_run('status-agreed-tie')
+        executor = self.opinion(
+            'EXECUTOR', 'ATT-EXECUTOR', owner='TARGET', confidence='HIGH',
+            public_basis='executor tie basis')
+        blind = self.opinion(
+            'BLIND', 'ATT-BLIND', owner='TARGET', confidence='HIGH',
+            public_basis='blind tie basis')
+        executor = attribution_store.record_opinion(tied, executor)
+        blind = attribution_store.record_opinion(tied, blind)
+        attribution_store.create_comparison(
+            tied, FINDING_ID, executor['id'], blind['id'],
+            record_id='ATT-COMPARE', actor='host', created_at=CREATED)
+        status = attribution_store.attribution_status(tied, FINDING_ID)
+        self.assertEqual('AGREED', status['review_state'])
+        self.assertEqual('HIGH', status['confidence'])
+        self.assertEqual('executor tie basis', status['public_basis'])
+
+        unknown = self.new_run('status-undetermined')
+        executor = self.opinion(
+            'EXECUTOR', 'ATT-EXECUTOR', owner='UNDETERMINED',
+            confidence='MEDIUM', public_basis='executor unknown basis')
+        blind = self.opinion(
+            'BLIND', 'ATT-BLIND', owner='UNDETERMINED',
+            confidence='LOW', public_basis='blind unknown basis')
+        executor = attribution_store.record_opinion(unknown, executor)
+        blind = attribution_store.record_opinion(unknown, blind)
+        attribution_store.create_comparison(
+            unknown, FINDING_ID, executor['id'], blind['id'],
+            record_id='ATT-COMPARE', actor='host', created_at=CREATED)
+        status = attribution_store.attribution_status(unknown, FINDING_ID)
+        self.assertEqual('UNDETERMINED', status['review_state'])
+        self.assertEqual('UNDETERMINED', status['current_owner'])
+        self.assertEqual('LOW', status['confidence'])
+        self.assertEqual('blind unknown basis', status['public_basis'])
+        self.assertTrue(status['unresolved'])
+        self.assertFalse(status['human_pending'])
+        self.assertFalse(status['needs_review'])
+        self.assertEqual([], status['stale_reason_codes'])
+
+    def test_create_adjudication_binds_exact_current_context(self):
+        run_dir, executor, blind, comparison = self._conflict_run(
+            'adjudicate-context')
+        before = {
+            record_id: self.record_path(run_dir, record_id).read_bytes()
+            for record_id in ('ATT-EXECUTOR', 'ATT-BLIND', 'ATT-COMPARE')
+        }
+        evidence_refs = [
+            self._material_ref(
+                run_dir, 'findings/{}/finding.json'.format(FINDING_ID)),
+        ]
+        record = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='TARGET',
+            rationale='The human adjudicator accepts the target cause.',
+            evidence_refs=evidence_refs,
+            review_refs=comparison['opinions'],
+            dependencies=[{'id': 'forged', 'sha256': 'f' * 64}])
+        self.assertEqual('ADJUDICATION', record['kind'])
+        self.assertEqual(RUN_ID, record['run_id'])
+        self.assertEqual(FINDING_ID, record['finding_id'])
+        self.assertEqual('adjudicator-1', record['actor'])
+        self.assertEqual(CREATED, record['created_at'])
+        self.assertEqual('TARGET', record['decision'])
+        self.assertEqual(
+            'The human adjudicator accepts the target cause.',
+            record['rationale'])
+        self.assertEqual(evidence_refs, record['evidence_refs'])
+        self.assertEqual(comparison['opinions'], record['review_refs'])
+        self.assertEqual(self._record_ref(run_dir, 'ATT-COMPARE'),
+                         record['comparison'])
+        self.assertIsNone(record['supersedes'])
+        expected_dependencies = sorted(
+            attribution_store.current_materials(run_dir, FINDING_ID)
+            + record['review_refs'] + [record['comparison']],
+            key=lambda item: item['id'])
+        self.assertEqual(expected_dependencies, record['dependencies'])
+        self.assertNotIn('forged',
+                         {item['id'] for item in record['dependencies']})
+        self.assertNotIn('status', record)
+        self.assertNotIn('review_state', record)
+        self.assertNotIn('state', record)
+        for record_id, old_bytes in before.items():
+            self.assertEqual(
+                old_bytes, self.record_path(run_dir, record_id).read_bytes())
+        self.assertEqual(
+            canonical(record),
+            self.record_path(run_dir, 'ATT-ADJ').read_bytes())
+        self.assertEqual(record, attribution_store.load_record(
+            run_dir, FINDING_ID, 'ATT-ADJ'))
+
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ADJUDICATED', status['review_state'])
+        self.assertEqual('TARGET', status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertEqual(
+            'The human adjudicator accepts the target cause.',
+            status['public_basis'])
+        self.assertEqual(record['comparison'], status['comparison_ref'])
+        self.assertEqual(self._record_ref(run_dir, 'ATT-ADJ'),
+                         status['adjudication_ref'])
+        self.assertEqual('The opinions name different owners.',
+                         status['public_difference'])
+        self.assertEqual(['owner', 'confidence', 'public_basis'],
+                         status['disagreement_fields'])
+        self.assertFalse(status['human_pending'])
+        self.assertFalse(status['needs_review'])
+        self.assertFalse(status['unresolved'])
+        self.assertEqual([], status['stale_reason_codes'])
+        self.assertTrue(executor)
+        self.assertTrue(blind)
+
+    def test_adjudication_supersedes_the_current_head_without_rewriting_it(self):
+        run_dir, _, _, comparison = self._conflict_run('supersede')
+        first = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ-1',
+            decision='TARGET', rationale='First human decision.')
+        first_bytes = self.record_path(run_dir, 'ATT-ADJ-1').read_bytes()
+        comparison_bytes = self.record_path(
+            run_dir, 'ATT-COMPARE').read_bytes()
+        second = self._adjudicate(
+            run_dir, self._record_ref(run_dir, 'ATT-COMPARE'),
+            record_id='ATT-ADJ-2',
+            decision='HARNESS', rationale='Second human decision.',
+            supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+        self.assertEqual(
+            self._record_ref(run_dir, 'ATT-ADJ-1'),
+            second['supersedes'])
+        expected_dependencies = sorted(
+            attribution_store.current_materials(run_dir, FINDING_ID)
+            + second['review_refs'] + [second['comparison'],
+                                       second['supersedes']],
+            key=lambda item: item['id'])
+        self.assertEqual(expected_dependencies, second['dependencies'])
+        self.assertEqual(first_bytes,
+                         self.record_path(run_dir, 'ATT-ADJ-1').read_bytes())
+        self.assertEqual(comparison_bytes,
+                         self.record_path(run_dir, 'ATT-COMPARE').read_bytes())
+        self.assertEqual(first, attribution_store.load_record(
+            run_dir, FINDING_ID, 'ATT-ADJ-1'))
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ADJUDICATED', status['review_state'])
+        self.assertEqual('HARNESS', status['current_owner'])
+        self.assertEqual('Second human decision.', status['public_basis'])
+        self.assertEqual(self._record_ref(run_dir, 'ATT-ADJ-2'),
+                         status['adjudication_ref'])
+        self.assertNotEqual(self._record_ref(run_dir, 'ATT-ADJ-1'),
+                            status['adjudication_ref'])
+        # A third decision can explicitly supersede the new head as well.
+        third = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ-3',
+            decision='MIXED', rationale='Third human decision.',
+            supersedes=self._record_ref(run_dir, 'ATT-ADJ-2'))
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('MIXED', status['current_owner'])
+        self.assertEqual(self._record_ref(run_dir, 'ATT-ADJ-3'),
+                         status['adjudication_ref'])
+        self.assertTrue(third)
+
+        # A new adjudication must explicitly name the exact current head.
+        self.assertError(
+            'STATE_CONFLICT', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ-4', decision='TARGET')
+        self.assertError(
+            'STATE_CONFLICT', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ-4', decision='TARGET',
+            supersedes=self._record_ref(run_dir, 'ATT-ADJ-2'))
+        self.assertError(
+            'STATE_CONFLICT', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ-4', decision='TARGET',
+            supersedes={'id': 'ATT-ADJ-3', 'sha256': 'f' * 64})
+        self.assertError(
+            'BAD_ARGUMENTS', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ-4', decision='TARGET',
+            supersedes='ATT-ADJ-3')
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-ADJ-4').exists())
+
+    def test_first_adjudication_rejects_supersedes_and_self_reference(self):
+        run_dir, _, _, comparison = self._conflict_run('first-supersedes')
+        self.assertError(
+            'STATE_CONFLICT', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ', decision='TARGET',
+            supersedes={'id': 'ATT-MISSING', 'sha256': 'a' * 64})
+        self.assertError(
+            'BAD_ARGUMENTS', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ', decision='TARGET',
+            supersedes={'id': 'ATT-ADJ', 'sha256': 'a' * 64})
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-ADJ').exists())
+
+    def test_adjudication_rejects_bad_inputs_without_writing(self):
+        run_dir, executor, _, comparison = self._conflict_run(
+            'bad-adjudication-input')
+        evidence_refs = [self._material_ref(
+            run_dir, 'findings/{}/finding.json'.format(FINDING_ID))]
+        cases = [
+            dict(rationale=None),
+            dict(rationale=''),
+            dict(decision='PENDING'),
+            dict(decision='AGREED'),
+            dict(decision='ATTRIBUTION_CONFLICT'),
+            dict(decision=None),
+            dict(created_at='2026-12-21T03:00:00+00:00'),
+            dict(created_at='2026-12-21T03:00:00'),
+            dict(created_at='2026-12-21T03:00:00z'),
+            dict(created_at='2026-02-30T03:00:00Z'),
+            dict(created_at='yesterday'),
+            dict(created_at='2026-12-21 03:00:00Z'),
+            dict(created_at='2026-12-21T03:00:00.1234567Z'),
+            dict(actor=''),
+            dict(record_id='../escape'),
+            dict(evidence_refs=[]),
+            dict(evidence_refs='findings/FIND-001/finding.json'),
+            dict(evidence_refs=[{'id': 'findings/FIND-001/finding.json'}]),
+            dict(evidence_refs=[{
+                'id': 'findings/FIND-001/finding.json',
+                'sha256': 'f' * 64}]),
+            dict(evidence_refs=[{
+                'id': 'findings/FIND-001/missing.json',
+                'sha256': 'a' * 64}]),
+            dict(evidence_refs=evidence_refs + evidence_refs),
+            dict(review_refs=[
+                comparison['opinions'][0],
+                {'id': comparison['opinions'][1]['id'],
+                 'sha256': 'f' * 64}]),
+            dict(review_refs=[comparison['opinions'][0]]),
+            dict(review_refs=[
+                comparison['opinions'][0],
+                comparison['opinions'][0]]),
+            dict(comparison=executor['id']),
+            dict(comparison={
+                'id': comparison['id'],
+                'sha256': 'f' * 64}),
+        ]
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                kwargs = dict(record_id='ATT-BAD', decision='TARGET',
+                              rationale='A valid rationale.',
+                              evidence_refs=evidence_refs,
+                              comparison=comparison['id'])
+                kwargs.update(overrides)
+                record_id = kwargs.pop('record_id')
+                self.assertError(
+                    'BAD_ARGUMENTS', self._adjudicate, run_dir,
+                    kwargs.pop('comparison'), record_id=record_id, **kwargs)
+                self.assertFalse(
+                    self.record_path(run_dir, 'ATT-BAD').exists())
+        self.assertError(
+            'MISSING_MATERIAL', self._adjudicate, run_dir,
+            'ATT-MISSING-COMPARE', record_id='ATT-BAD', decision='TARGET')
+        self.assertError(
+            'BAD_ARGUMENTS', attribution_store.create_adjudication,
+            run_dir, FINDING_ID, comparison['id'], 'ATT-BAD',
+            'adjudicator-1', CREATED, 'TARGET',
+            evidence_refs=evidence_refs)
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-BAD').exists())
+
+    def test_bad_utc_review_refs_and_scope_fail_closed_on_stored_load(self):
+        run_dir, _, _, comparison = self._conflict_run('stored-adjudication')
+        record = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='TARGET', rationale='Stored decision.')
+        path = self.record_path(run_dir, 'ATT-ADJ')
+        good = path.read_bytes()
+        bad_timestamps = (
+            '2026-12-21T03:00:00+00:00',
+            '2026-12-21T03:00:00',
+            '2026-12-21T03:00:00z',
+            'not-a-timestamp',
+        )
+        for value in bad_timestamps:
+            candidate = {**record, 'created_at': value}
+            path.write_bytes(canonical(candidate))
+            with self.subTest(created_at=value):
+                self.assertError(
+                    'STATE_CONFLICT', attribution_store.load_record,
+                    run_dir, FINDING_ID, 'ATT-ADJ')
+        # A narrowed dependency scope must not validate as an ADJUDICATION.
+        candidate = copy.deepcopy(record)
+        candidate['dependencies'] = [
+            item for item in candidate['dependencies']
+            if item['id'].startswith('findings/')]
+        path.write_bytes(canonical(candidate))
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.load_record,
+            run_dir, FINDING_ID, 'ATT-ADJ')
+        # Shifted or repeated review references are corrupt, not usable.
+        candidate = copy.deepcopy(record)
+        candidate['review_refs'] = [
+            candidate['review_refs'][0], candidate['review_refs'][0]]
+        path.write_bytes(canonical(candidate))
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.load_record,
+            run_dir, FINDING_ID, 'ATT-ADJ')
+        candidate = copy.deepcopy(record)
+        candidate['review_refs'][1]['sha256'] = 'f' * 64
+        path.write_bytes(canonical(candidate))
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.load_record,
+            run_dir, FINDING_ID, 'ATT-ADJ')
+        path.write_bytes(good)
+        self.assertEqual(record, attribution_store.load_record(
+            run_dir, FINDING_ID, 'ATT-ADJ'))
+
+    def test_relevant_material_changes_make_adjudication_stale_without_fallback(
+            self):
+        scenarios = (
+            'add-evidence', 'replace-evidence', 'remove-verdict',
+            'add-verdict', 'replace-finding')
+        for label in scenarios:
+            with self.subTest(change=label):
+                run_dir = self.new_run('stale-' + label,
+                                       with_verdict=label != 'add-verdict')
+                executor, blind = self._two_opinions(run_dir)
+                comparison = attribution_store.create_comparison(
+                    run_dir, FINDING_ID, executor['id'], blind['id'],
+                    record_id='ATT-COMPARE', actor='host',
+                    created_at=CREATED)
+                self._adjudicate(
+                    run_dir, comparison['id'], record_id='ATT-ADJ-1',
+                    decision='TARGET', rationale='First decision.')
+                self._adjudicate(
+                    run_dir, comparison['id'], record_id='ATT-ADJ-2',
+                    decision='HARNESS', rationale='Second decision.',
+                    supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+                bytes_before = {
+                    record_id: self.record_path(
+                        run_dir, record_id).read_bytes()
+                    for record_id in ('ATT-ADJ-1', 'ATT-ADJ-2',
+                                      'ATT-COMPARE')}
+                if label == 'add-evidence':
+                    self.put_evidence(run_dir, static_evidence('EV-NEW'))
+                elif label == 'replace-evidence':
+                    changed = static_evidence()
+                    changed['static']['reason'] = 'Changed evidence.'
+                    self.put_evidence(run_dir, changed)
+                elif label == 'remove-verdict':
+                    (run_dir / 'findings' / FINDING_ID
+                     / 'verdict.json').unlink()
+                elif label == 'add-verdict':
+                    write_json(
+                        run_dir / 'findings' / FINDING_ID / 'verdict.json',
+                        valid_verdict())
+                else:
+                    changed = valid_finding()
+                    changed['title'] = 'Changed finding title'
+                    write_json(
+                        run_dir / 'findings' / FINDING_ID / 'finding.json',
+                        changed)
+                status = attribution_store.attribution_status(
+                    run_dir, FINDING_ID)
+                self.assertEqual('STALE', status['review_state'])
+                self.assertIsNone(status['current_owner'])
+                self.assertIsNone(status['confidence'])
+                self.assertIsNone(status['public_basis'])
+                self.assertEqual(
+                    self._record_ref(run_dir, 'ATT-ADJ-2'),
+                    status['adjudication_ref'])
+                self.assertFalse(status['human_pending'])
+                self.assertTrue(status['needs_review'])
+                self.assertFalse(status['unresolved'])
+                self.assertIn('MATERIALS_CHANGED',
+                              status['stale_reason_codes'])
+                for code in status['stale_reason_codes']:
+                    self.assertRegex(code, r'^[A-Z_]+$')
+                for record_id, old_bytes in bytes_before.items():
+                    self.assertEqual(
+                        old_bytes,
+                        self.record_path(run_dir, record_id).read_bytes())
+                # Loading never rewrites or silently relabels an old record.
+                self.assertEqual(
+                    'ADJUDICATION',
+                    attribution_store.load_record(
+                        run_dir, FINDING_ID, 'ATT-ADJ-2')['kind'])
+
+    def test_removed_or_replaced_bound_records_make_adjudication_stale(self):
+        for label in ('delete-review', 'replace-review', 'delete-comparison',
+                      'replace-comparison', 'delete-predecessor',
+                      'replace-predecessor'):
+            with self.subTest(change=label):
+                run_dir, _, _, comparison = self._conflict_run(
+                    'bound-' + label)
+                self._adjudicate(
+                    run_dir, comparison['id'], record_id='ATT-ADJ-1',
+                    decision='TARGET', rationale='First decision.')
+                self._adjudicate(
+                    run_dir, comparison['id'], record_id='ATT-ADJ-2',
+                    decision='HARNESS', rationale='Second decision.',
+                    supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+                if label == 'delete-review':
+                    self.record_path(run_dir, 'ATT-BLIND').unlink()
+                    expected = 'REVIEW_REF_MISSING'
+                elif label == 'replace-review':
+                    path = self.record_path(run_dir, 'ATT-BLIND')
+                    changed = read_json(path)
+                    changed['public_basis'] = 'Replaced public basis.'
+                    path.write_bytes(canonical(changed))
+                    expected = 'REVIEW_REF_DIGEST_MISMATCH'
+                elif label == 'delete-comparison':
+                    self.record_path(run_dir, 'ATT-COMPARE').unlink()
+                    expected = 'COMPARISON_MISSING'
+                elif label == 'replace-comparison':
+                    path = self.record_path(run_dir, 'ATT-COMPARE')
+                    changed = read_json(path)
+                    changed['public_difference'] = 'Replaced difference.'
+                    path.write_bytes(canonical(changed))
+                    expected = 'COMPARISON_DIGEST_MISMATCH'
+                elif label == 'delete-predecessor':
+                    self.record_path(run_dir, 'ATT-ADJ-1').unlink()
+                    expected = 'SUPERSEDES_MISSING'
+                else:
+                    path = self.record_path(run_dir, 'ATT-ADJ-1')
+                    changed = read_json(path)
+                    changed['rationale'] = 'Replaced predecessor rationale.'
+                    path.write_bytes(canonical(changed))
+                    expected = 'SUPERSEDES_DIGEST_MISMATCH'
+                status = attribution_store.attribution_status(
+                    run_dir, FINDING_ID)
+                self.assertEqual('STALE', status['review_state'])
+                self.assertIsNone(status['current_owner'])
+                self.assertIsNone(status['confidence'])
+                self.assertIsNone(status['public_basis'])
+                self.assertTrue(status['needs_review'])
+                self.assertIn(expected, status['stale_reason_codes'])
+                for code in status['stale_reason_codes']:
+                    self.assertRegex(code, r'^[A-Z_]+$')
+
+    def test_unrelated_changes_do_not_affect_the_adjudicated_status(self):
+        run_dir, _, _, comparison = self._conflict_run('unrelated-decision')
+        self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='HARNESS', rationale='Current decision.')
+        before = self.record_path(run_dir, 'ATT-ADJ').read_bytes()
+        write_json(run_dir / 'reports' / 'summary.json', {'title': SENTINEL})
+        write_json(run_dir / 'findings' / FINDING_ID / 'history'
+                   / 'verdict-old.json', {'body': SENTINEL})
+        write_json(run_dir / 'logs' / 'run.log', {'body': SENTINEL})
+        write_json(run_dir / 'findings' / 'FIND-002' / 'finding.json',
+                   valid_finding('FIND-002'))
+        attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-UNRELATED'))
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ADJUDICATED', status['review_state'])
+        self.assertEqual('HARNESS', status['current_owner'])
+        self.assertEqual('Current decision.', status['public_basis'])
+        self.assertEqual(self._record_ref(run_dir, 'ATT-ADJ'),
+                         status['adjudication_ref'])
+        self.assertEqual([], status['stale_reason_codes'])
+        self.assertEqual(before,
+                         self.record_path(run_dir, 'ATT-ADJ').read_bytes())
+
+    def test_re_review_and_new_adjudication_recover_from_a_stale_head(self):
+        run_dir, _, _, comparison = self._conflict_run('re-review')
+        first = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ-1',
+            decision='TARGET', rationale='First decision.')
+        first_bytes = self.record_path(run_dir, 'ATT-ADJ-1').read_bytes()
+        self.put_evidence(run_dir, static_evidence('EV-NEW'))
+        self.assertEqual(
+            'STALE', attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        executor = attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-EXECUTOR-2',
+                                  owner='HARNESS', confidence='HIGH',
+                                  public_basis='new executor basis'))
+        blind = attribution_store.record_opinion(
+            run_dir, self.opinion('BLIND', 'ATT-BLIND-2',
+                                  owner='HARNESS', confidence='HIGH',
+                                  public_basis='new blind basis'))
+        comparison_two = attribution_store.create_comparison(
+            run_dir, FINDING_ID, executor['id'], blind['id'],
+            record_id='ATT-COMPARE-2', actor='host', created_at=CREATED)
+        # The stale comparison cannot be adjudicated again.
+        self.assertError(
+            'STATE_CONFLICT', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ-REJECTED',
+            decision='TARGET',
+            supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-ADJ-REJECTED').exists())
+        second = self._adjudicate(
+            run_dir, comparison_two['id'], record_id='ATT-ADJ-2',
+            decision='HARNESS', rationale='New decision for new materials.',
+            evidence_refs=[
+                self._material_ref(
+                    run_dir,
+                    'findings/{}/finding.json'.format(FINDING_ID)),
+                self._material_ref(
+                    run_dir, 'evidence/EV-NEW/record.json')],
+            supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+        self.assertEqual(comparison_two['opinions'], second['review_refs'])
+        self.assertEqual(self._record_ref(run_dir, 'ATT-ADJ-1'),
+                         second['supersedes'])
+        expected_dependencies = sorted(
+            attribution_store.current_materials(run_dir, FINDING_ID)
+            + second['review_refs'] + [second['comparison'],
+                                       second['supersedes']],
+            key=lambda item: item['id'])
+        self.assertEqual(expected_dependencies, second['dependencies'])
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ADJUDICATED', status['review_state'])
+        self.assertEqual('HARNESS', status['current_owner'])
+        self.assertEqual('New decision for new materials.',
+                         status['public_basis'])
+        self.assertEqual(self._record_ref(run_dir, 'ATT-ADJ-2'),
+                         status['adjudication_ref'])
+        self.assertEqual([], status['stale_reason_codes'])
+        self.assertEqual(first_bytes,
+                         self.record_path(run_dir, 'ATT-ADJ-1').read_bytes())
+        self.assertTrue(first)
+
+    def test_concurrent_adjudications_against_one_head_have_one_winner(self):
+        run_dir, _, _, comparison = self._conflict_run('adjudication-race')
+        evidence_refs = [self._material_ref(
+            run_dir, 'findings/{}/finding.json'.format(FINDING_ID))]
+        results = self._run_threads(
+            lambda item: self._adjudicate(
+                run_dir, comparison['id'], record_id=item[0],
+                decision=item[1], rationale='Race decision.',
+                evidence_refs=evidence_refs),
+            [('ATT-RACE-A', 'TARGET'), ('ATT-RACE-B', 'HARNESS')])
+        successes = [item[1] for item in results if item[0] == 'ok']
+        failures = [item[1] for item in results if item[0] == 'error']
+        self.assertEqual(1, len(successes))
+        self.assertEqual(['STATE_CONFLICT'], failures)
+        winner = successes[0]
+        loser_id = ('ATT-RACE-B' if winner['id'] == 'ATT-RACE-A'
+                    else 'ATT-RACE-A')
+        self.assertFalse(self.record_path(run_dir, loser_id).exists())
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ADJUDICATED', status['review_state'])
+        self.assertEqual(winner['decision'], status['current_owner'])
+        self.assertEqual(self._record_ref(run_dir, winner['id']),
+                         status['adjudication_ref'])
+        # Two explicit successors of the same current head also fork once.
+        results = self._run_threads(
+            lambda item: self._adjudicate(
+                run_dir, comparison['id'], record_id=item[0],
+                decision=item[1], rationale='Race superseding decision.',
+                evidence_refs=evidence_refs,
+                supersedes=self._record_ref(run_dir, winner['id'])),
+            [('ATT-RACE-C', 'TARGET'), ('ATT-RACE-D', 'HARNESS')])
+        successes = [item[1] for item in results if item[0] == 'ok']
+        failures = [item[1] for item in results if item[0] == 'error']
+        self.assertEqual(1, len(successes))
+        self.assertEqual(['STATE_CONFLICT'], failures)
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual(successes[0]['decision'], status['current_owner'])
+        self.assertEqual(self._record_ref(run_dir, successes[0]['id']),
+                         status['adjudication_ref'])
+
+    def test_status_is_read_only_and_adjudication_writes_take_the_lock(self):
+        run_dir, _, _, comparison = self._conflict_run('adjudication-locks')
+        original_lock = attribution_store.run_store.workspace_lock
+        calls = []
+
+        def tracking_lock(root):
+            calls.append(Path(root))
+            return original_lock(root)
+
+        with mock.patch.object(attribution_store.run_store,
+                               'workspace_lock', tracking_lock):
+            attribution_store.attribution_status(run_dir, FINDING_ID)
+            attribution_store.load_record(
+                run_dir, FINDING_ID, 'ATT-EXECUTOR')
+            attribution_store.current_materials(run_dir, FINDING_ID)
+            self.assertEqual([], calls)
+            first = self._adjudicate(
+                run_dir, comparison['id'], record_id='ATT-ADJ-1',
+                decision='TARGET', rationale='First locked decision.')
+            self.assertEqual(1, len(calls))
+            attribution_store.attribution_status(run_dir, FINDING_ID)
+            self.assertEqual(1, len(calls))
+            second = self._adjudicate(
+                run_dir, comparison['id'], record_id='ATT-ADJ-2',
+                decision='HARNESS', rationale='Second locked decision.',
+                supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+            self.assertEqual(2, len(calls))
+            attribution_store.attribution_status(run_dir, FINDING_ID)
+            self.assertEqual(2, len(calls))
+            with original_lock(run_dir.parent.parent):
+                held = attribution_store.create_adjudication_locked(
+                    run_dir, FINDING_ID, comparison['id'], 'ATT-ADJ-3',
+                    'adjudicator-1', CREATED, 'TARGET',
+                    'Held lock decision.',
+                    [self._material_ref(
+                        run_dir,
+                        'findings/{}/finding.json'.format(FINDING_ID))],
+                    self._record_ref(run_dir, 'ATT-ADJ-2'))
+            self.assertEqual(2, len(calls))
+            self.assertEqual('ATT-ADJ-3', held['id'])
+            status = attribution_store.attribution_status(
+                run_dir, FINDING_ID)
+            self.assertEqual(2, len(calls))
+            self.assertEqual('TARGET', status['current_owner'])
+            self.assertEqual(self._record_ref(run_dir, 'ATT-ADJ-3'),
+                             status['adjudication_ref'])
+        self.assertTrue(first and second)
+
+    def test_corrupt_records_fail_closed_in_status_and_chain_validation(self):
+        run_dir, _, _, comparison = self._conflict_run('corrupt-status')
+        self.assertError(
+            'MISSING_MATERIAL', attribution_store.attribution_status,
+            run_dir, 'FIND-999')
+        broken = self.record_path(run_dir, 'ATT-BROKEN')
+        broken.write_text('{broken', encoding='utf-8')
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.attribution_status,
+            run_dir, FINDING_ID)
+        broken.write_bytes(canonical({
+            **self.opinion('EXECUTOR', 'ATT-BROKEN'),
+            'unexpected_field': SENTINEL,
+        }))
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.attribution_status,
+            run_dir, FINDING_ID)
+        broken.unlink()
+        self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ-1',
+            decision='TARGET', rationale='First decision.')
+        self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ-2',
+            decision='HARNESS', rationale='Second decision.',
+            supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+        # A stored self-reference is never a valid chain link.
+        path = self.record_path(run_dir, 'ATT-ADJ-2')
+        saved_second = path.read_bytes()
+        changed = read_json(path)
+        changed['supersedes'] = {
+            'id': 'ATT-ADJ-2', 'sha256': 'a' * 64}
+        changed['dependencies'].append(
+            {'id': 'ATT-ADJ-2', 'sha256': 'a' * 64})
+        path.write_bytes(canonical(changed))
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.load_record,
+            run_dir, FINDING_ID, 'ATT-ADJ-2')
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.attribution_status,
+            run_dir, FINDING_ID)
+        path.write_bytes(saved_second)
+        # Rewriting the older record so the two records supersede each other
+        # creates a cycle that status must report rather than pick a winner.
+        path_one = self.record_path(run_dir, 'ATT-ADJ-1')
+        saved_first = path_one.read_bytes()
+        changed = read_json(path_one)
+        changed['supersedes'] = self._record_ref(run_dir, 'ATT-ADJ-2')
+        changed['dependencies'].append(
+            self._record_ref(run_dir, 'ATT-ADJ-2'))
+        changed['dependencies'].sort(key=lambda item: item['id'])
+        path_one.write_bytes(canonical(changed))
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.attribution_status,
+            run_dir, FINDING_ID)
+        path_one.write_bytes(saved_first)
+        # A second unsuperseded record is ambiguous, never chosen by time.
+        fork = read_json(path)
+        fork['id'] = 'ATT-ADJ-3'
+        fork['supersedes'] = self._record_ref(run_dir, 'ATT-ADJ-1')
+        fork['rationale'] = 'Forked decision.'
+        self.record_path(run_dir, 'ATT-ADJ-3').write_bytes(canonical(fork))
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.attribution_status,
+            run_dir, FINDING_ID)
+
+    def test_cross_finding_and_cycle_references_are_rejected(self):
+        run_dir, _, _, comparison = self._conflict_run('cross-finding')
+        first = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ-1',
+            decision='TARGET', rationale='First decision.')
+        # Add a second finding with its own valid materials, opinions,
+        # comparison and adjudication. References never cross that boundary.
+        write_json(run_dir / 'findings' / 'FIND-002' / 'finding.json',
+                   valid_finding('FIND-002'))
+        second_finding = 'FIND-002'
+        executor = self.opinion('EXECUTOR', 'ATT-EXECUTOR-2',
+                                finding_id=second_finding, owner='TARGET')
+        blind = self.opinion('BLIND', 'ATT-BLIND-2',
+                             finding_id=second_finding, owner='HARNESS')
+        executor = attribution_store.record_opinion(run_dir, executor)
+        blind = attribution_store.record_opinion(run_dir, blind)
+        comparison_two = attribution_store.create_comparison(
+            run_dir, second_finding, executor['id'], blind['id'],
+            record_id='ATT-COMPARE-2', actor='host', created_at=CREATED)
+        with self.assertRaises(CommandError):
+            attribution_store.create_adjudication(
+                run_dir, second_finding, comparison['id'],
+                'ATT-ADJ-2', 'adjudicator-1', CREATED, 'TARGET',
+                'Cross-finding comparison.', [
+                    {'id': 'findings/FIND-002/finding.json',
+                     'sha256': sha256(
+                         (run_dir / 'findings' / second_finding
+                          / 'finding.json').read_bytes())}])
+        record_two = attribution_store.create_adjudication(
+            run_dir, second_finding, comparison_two['id'],
+            'ATT-ADJ-2', 'adjudicator-1', CREATED, 'HARNESS',
+            'Second finding decision.', [
+                {'id': 'findings/FIND-002/finding.json',
+                 'sha256': sha256(
+                     (run_dir / 'findings' / second_finding
+                      / 'finding.json').read_bytes())}])
+        self.assertEqual(second_finding, record_two['finding_id'])
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.create_adjudication,
+            run_dir, second_finding, comparison_two['id'],
+            'ATT-ADJ-3', 'adjudicator-1', CREATED, 'TARGET',
+            'Cross-finding predecessor.', [
+                {'id': 'findings/FIND-002/finding.json',
+                 'sha256': sha256(
+                     (run_dir / 'findings' / second_finding
+                      / 'finding.json').read_bytes())}],
+            self._record_ref(run_dir, first['id']))
+        self.assertFalse(
+            self.record_path(run_dir, 'ATT-ADJ-3',
+                             'FIND-002').exists())
+
+    def test_adjudication_is_idempotent_and_retry_fails_closed_when_stale(self):
+        run_dir, _, _, comparison = self._conflict_run('adjudication-retry')
+        first = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='TARGET', rationale='Idempotent decision.')
+        path = self.record_path(run_dir, 'ATT-ADJ')
+        before = path.read_bytes()
+        again = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='TARGET', rationale='Idempotent decision.')
+        self.assertEqual(first, again)
+        self.assertEqual(before, path.read_bytes())
+        self.assertError(
+            'STATE_CONFLICT', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ', decision='HARNESS',
+            rationale='Changed rationale for the same id.')
+        self.assertEqual(before, path.read_bytes())
+        self.put_evidence(run_dir, static_evidence('EV-NEW'))
+        self.assertError(
+            'STATE_CONFLICT', self._adjudicate, run_dir,
+            comparison['id'], record_id='ATT-ADJ', decision='TARGET',
+            rationale='Idempotent decision.')
+        self.assertEqual(before, path.read_bytes())
+
+    def test_adjudication_can_explicitly_decide_undetermined(self):
+        run_dir, _, _, comparison = self._conflict_run('adjudicate-unknown')
+        record = self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='UNDETERMINED',
+            rationale='The human could not attribute the crash.')
+        self.assertEqual('UNDETERMINED', record['decision'])
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('ADJUDICATED', status['review_state'])
+        self.assertEqual('UNDETERMINED', status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertEqual('The human could not attribute the crash.',
+                         status['public_basis'])
+        self.assertFalse(status['human_pending'])
+        self.assertFalse(status['needs_review'])
+        self.assertFalse(status['unresolved'])
+        self.assertEqual([], status['stale_reason_codes'])
+
 
 if __name__ == '__main__':
     unittest.main()

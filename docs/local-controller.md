@@ -92,9 +92,16 @@ setup 脚本。
 - 一份慢夹具在构建容器实测运行后可经第二个 `rtc cancel` 取消；最终
   job 为 `CANCELLED`，`cleanup=CLEAN`、无残留容器、`executed_real=true`。
   取消的即时响应可能仍是 `BUILDING`/`TESTING`，最终清理须以终止状态为准。
-- 强杀 controller 后重启曾观察：遗留容器在重启后消失、socket 可重建；
-  但 job 记录未持久保存、ledger 仍 `ACTIVE`。因此 **重启恢复不完整，不
-  宣称通过**；不能据此将崩溃后的作业重新执行或视为成功。
+- 修复后复验：在真实 CTest 容器（`ctest --test-dir /work/build ...`）
+  运行期间强杀 controller；客户端返回 `UNKNOWN` 且容器仍存活。用同一
+  配置重启后，启动阶段先清理该确切归属的容器，再写入持久终态 job：
+  `CANCELLED` / `CONTROLLER_INTERRUPTED`、`ok=false`、`executed_real=true`，
+  不伪造测试退出码。
+  ledger 为 `CANCELED`、无活动 attempt，`test` 的 `last_outcome` 为
+  `ABNORMAL`、尝试计数保留；lease 为 `CANCELED`、project slot 为
+  `RELEASED`、journal 最后删除、Docker 无残留容器。恢复路径只结算既有
+  作业，不创建或启动替代容器；`executed_real=true` 来自成功 `docker
+  start` 后立即持久化的 `started=true` 证据。
 - 执行器目前只持久化命令退出状态/清理摘要，不保存完整 stdout/stderr 或
   工程产物；`log_bytes`/`artifact_bytes` 仍只是预算上限。日志与产物
   采集未完成。

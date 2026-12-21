@@ -143,8 +143,10 @@ A separate explicit developer process can serve the existing `rtc execute` /
 `rtc cancel` Unix-socket client on a dedicated namespaced Docker profile. On
 2026-12-21 a harmless CMake fixture was built and `synthetic_example_test`
 actually ran (after fixing the CTest working-directory argument), a second
-long-running fixture was cancelled through a second `rtc cancel`, and a forced
-controller kill left restart recovery incomplete. No raw command logs or
+long-running fixture was cancelled through a second `rtc cancel`, and a
+controller killed while a real CTest container was running was reconciled on
+restart into a durable `CANCELLED`/`CONTROLLER_INTERRUPTED` job with ledger
+and lease closed and its project slot released. No raw command logs or
 artifacts are persisted. This is same-user development evidence only; see
 [local-controller.md](docs/local-controller.md) for the exact results, limits
 and manual workflow.
@@ -510,8 +512,8 @@ service, installs into the real `$HOME`/DSH, or launches a browser.
   Agent launcher or network adapter.** The developer-only
   [local controller](docs/local-controller.md) accepts approved recipes over
   a manual Unix socket and has only fixture acceptance; it does not persist
-  raw logs/artifacts and restart recovery is incomplete. Use approved
-  recorded evidence outside that explicit development workflow.
+  raw logs/artifacts. Use approved recorded evidence outside that explicit
+  development workflow.
 - **SARIF source version gap:** current `rtc import --format sarif` has no
   caller-supplied source-version input, so SARIF findings stay `PARTIAL` and
   cannot archive evidence requiring a finding version. The SARIF synthetic run

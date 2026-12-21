@@ -395,7 +395,11 @@ fake backends in temporary HOMEs; verify each actual installation separately.
 
 Role briefs: [`agents/static-reviewer.md`](agents/static-reviewer.md),
 [`agents/test-reviewer.md`](agents/test-reviewer.md), and
-[`agents/judge.md`](agents/judge.md). They assume no platform-registered
+[`agents/judge.md`](agents/judge.md), plus
+[`agents/crash-attribution-reviewer.md`](agents/crash-attribution-reviewer.md)
+for independent attribution reports. Supply that reviewer only the anonymous
+`blind_bundle` bytes and digest; keep the host mapping table away from it.
+These roles assume no platform-registered
 agents; supply only each role's allowed inputs and never merge contexts. The
 static and test reviewers return proposed standalone evidence or limitation
 record files to the Orchestrator, who archives them with `rtc evidence`; the

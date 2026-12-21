@@ -311,10 +311,12 @@ def build_local_runtime(config, *, clock=None):
             executable=config['docker_executable'], environment=environment)
         executor = DockerExecutor(
             runner=runner,
+            executable=config['docker_executable'],
             workspace_capacity=_workspace_capacity_provider(
                 config['workspace_capacity_bytes']),
             owner_token=authority.controller_owner_token())
-        clock = clock or __import__('time').time
+        # ExecutionJobs accepts only integral trusted-clock readings.
+        clock = clock or (lambda: int(__import__('time').time()))
         from execution_jobs import ExecutionJobs
         jobs = ExecutionJobs(
             run_dir=config['run_dir'], workspace_root=config['workspace_root'],
@@ -332,5 +334,28 @@ def build_local_runtime(config, *, clock=None):
     return jobs, executor, backend
 
 
+def recover_pending_jobs(jobs, run_dir):
+    """Reconcile journals left by a previous controller process.
+
+    This delegates only to the reviewed recovery API. It never creates a
+    replacement container. Returns a bounded summary; any exception is left
+    for the caller to fail closed.
+    """
+    from execution_journal import pending_recovery
+    results = []
+    for journal in pending_recovery(run_dir):
+        job_id = journal.get('job_id')
+        result = jobs.recover(job_id=job_id)
+        results.append({
+            'job_id': job_id,
+            'status': result.get('status'),
+            'code': result.get('code'),
+            'cleanup': result.get('cleanup'),
+            'reconciled': result.get('reconciled'),
+        })
+    return results
+
+
 __all__ = ['LocalExecutionBackend', 'project_job', 'GATE_REQUEST',
-           'load_local_config', 'build_local_runtime', 'CONFIG_KEYS']
+           'load_local_config', 'build_local_runtime', 'CONFIG_KEYS',
+           'recover_pending_jobs']

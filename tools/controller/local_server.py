@@ -406,6 +406,25 @@ def main(argv=None, *, runtime_builder=None):
                     'code': 'ENVIRONMENT_UNAVAILABLE',
                     'message': 'execution environment is not verified'}]), sort_keys=True))
             return 3
+        try:
+            from .local_runtime import recover_pending_jobs
+            recovered = recover_pending_jobs(jobs, config['run_dir'])
+            if any(item.get('cleanup') not in ('CLEAN', 'NOT_APPLICABLE')
+                   or item.get('status') in ('BLOCKED', 'CLEANUP_PENDING')
+                   for item in recovered):
+                print(json.dumps(_envelope(False, {
+                    'status': 'RECOVERY_PENDING', 'executed': False},
+                    [{'code': 'RECOVERY_PENDING',
+                      'message': 'interrupted job recovery is not complete'}]),
+                    sort_keys=True))
+                return 3
+        except Exception:
+            print(json.dumps(_envelope(False, {
+                'status': 'RECOVERY_BLOCKED', 'executed': False},
+                [{'code': 'RECOVERY_BLOCKED',
+                  'message': 'interrupted job recovery could not be verified'}]),
+                sort_keys=True))
+            return 3
         server = LocalControllerServer(
             socket_path=config['socket_path'],
             workspace_root=config['workspace_root'], backend=backend)
@@ -424,7 +443,7 @@ def main(argv=None, *, runtime_builder=None):
             print(json.dumps(_envelope(True, {
                 'controller': 'rtc-local-development-controller',
                 'status': 'READY', 'development_only': True,
-                'executed': False}), flush=True), sort_keys=True)
+                'executed': False}), sort_keys=True), flush=True)
             server.serve_forever()
         finally:
             server.close()

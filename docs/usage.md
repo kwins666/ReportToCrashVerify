@@ -22,7 +22,13 @@ The new offline commands are:
   [Attribution review records and status](#attribution-review-records-and-status).
 
 These interfaces do **not** mean a controller or Docker isolation is deployed;
-real execution is still NOT_RUN.
+the default mode remains offline and real execution is NOT_RUN without an
+explicitly configured controller. A manual, same-user
+[development controller](local-controller.md) can serve these Unix-socket
+commands on a dedicated namespaced Docker profile; it is not a production
+trust boundary. `rtc execute`/`cancel` also accept `--timeout SECONDS` (0–300)
+for slow real jobs; timeout/disconnect returns an unknown result, not an
+execution failure or automatic retry.
 
 This guide describes the **v0.2 offline review slice**. The host Skill
 orchestrates through the `rtc.py` CLI, which validates imports, archives

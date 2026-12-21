@@ -320,7 +320,7 @@ def _builtin_recipe():
                 path=BUILTIN_TEST_PATH,
                 ctest_name=BUILTIN_TEST_ID,
                 test_steps=(
-                    ('ctest', '--test-dir=/work/build',
+                    ('ctest', '--test-dir', '/work/build',
                      '--output-on-failure', '-R',
                      '^' + BUILTIN_TEST_ID + '$'),
                 ),

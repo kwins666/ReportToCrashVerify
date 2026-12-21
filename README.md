@@ -6,7 +6,9 @@
 > case-001 debug-ASan and host-mediated attribution acceptance. The
 > [v0.3 acceptance status](docs/acceptance-v0.3.md) and
 > [case-001 follow-up](docs/acceptance-v0.3-case001.md) separate verified
-> behavior from remaining NOT_RUN gates.
+> behavior from remaining NOT_RUN gates. A manual, development-only
+> [local controller](docs/local-controller.md) now executes real fixture
+> recipes; it is not a production trust boundary.
 
 Report-to-Crash-Verify is an **offline review slice** for one existing suspected
 C/C++ userland vulnerability report. The v0.2 host **Skill** interprets the
@@ -135,6 +137,18 @@ role brief; after the blind result, executor and blind opinions both recorded
 `TARGET`/`HIGH` (`AGREED`). This review used prompt/context isolation, not an
 OS-enforced sandbox. See the [case-001 follow-up](docs/acceptance-v0.3-case001.md).
 
+### Local controller execution-chain follow-up
+
+A separate explicit developer process can serve the existing `rtc execute` /
+`rtc cancel` Unix-socket client on a dedicated namespaced Docker profile. On
+2026-12-21 a harmless CMake fixture was built and `synthetic_example_test`
+actually ran (after fixing the CTest working-directory argument), a second
+long-running fixture was cancelled through a second `rtc cancel`, and a forced
+controller kill left restart recovery incomplete. No raw command logs or
+artifacts are persisted. This is same-user development evidence only; see
+[local-controller.md](docs/local-controller.md) for the exact results, limits
+and manual workflow.
+
 ### NOT_RUN / not delivered / not claimed
 
 - **Full independent blind-agent acceptance: NOT_RUN.** One host-mediated
@@ -149,11 +163,12 @@ OS-enforced sandbox. See the [case-001 follow-up](docs/acceptance-v0.3-case001.m
   headless-Chrome smoke run. Do not claim browser-verified UI.
 - **Real copy install and uninstall: NOT_RUN.** Automated installer tests use
   temporary fixtures. `--doctor` alone cannot verify host loading.
-- **Real target / live execution: not delivered.** There is no live
-  build/test/fuzz executor, sandbox controller, crash-input synthesis, LLM API,
-  network adapter, or Agent launcher. A scheduled job is a plan, not
-  execution; the manual case-001 run did not deliver or invoke such a runtime.
-  Multi-platform compatibility is claimed only for DSH
+- **Production live execution: not delivered.** The manual development-only
+  [local controller](docs/local-controller.md) runs approved fixture recipes;
+  there is no production approval boundary, autonomous daemon, installed
+  controller, crash-input synthesis, LLM API, network adapter or Agent
+  launcher. A scheduled job is a plan, not execution. The separate developer
+  workflow is not a release claim. Multi-platform compatibility is claimed only for DSH
   `0.3.0-rc.4`; Claude Code and Codex are not verified/claimed.
 
 ## Architecture
@@ -491,10 +506,12 @@ service, installs into the real `$HOME`/DSH, or launches a browser.
 
 ## Known limitations and acceptance status
 
-- **No live fuzz/build executor, real fuzz integration, external service
-  contract, Agent launcher, or network adapter.** Use approved recorded
-  evidence; live integration would need separately confirmed execution
-  environment/isolation/resource limits and authorization.
+- **No production executor, real fuzz integration, external service contract,
+  Agent launcher or network adapter.** The developer-only
+  [local controller](docs/local-controller.md) accepts approved recipes over
+  a manual Unix socket and has only fixture acceptance; it does not persist
+  raw logs/artifacts and restart recovery is incomplete. Use approved
+  recorded evidence outside that explicit development workflow.
 - **SARIF source version gap:** current `rtc import --format sarif` has no
   caller-supplied source-version input, so SARIF findings stay `PARTIAL` and
   cannot archive evidence requiring a finding version. The SARIF synthetic run

@@ -15,6 +15,8 @@ from pathlib import Path
 
 import controller_client as client
 from tools.controller import local_server as server_module
+from tools.controller.local_runtime import LocalExecutionBackend, project_job
+from tests import test_execution_jobs as job_fixtures
 
 
 PLAN_ID = 'a' * 64
@@ -235,6 +237,110 @@ def stat_is_socket(mode):
 def stat_mode(mode):
     import stat
     return stat.S_IMODE(mode)
+
+
+class LocalExecutionBackendTests(job_fixtures.JobsTestBase):
+    def make_backend(self, *, issue=True):
+        self.harness = self.run_harness(issue=issue)
+        self.jobs = self.harness.jobs()
+        return LocalExecutionBackend(
+            jobs=self.jobs, principal=job_fixtures.PRINCIPAL,
+            run_id=job_fixtures.RUN_ID, clock=self.harness.clock)
+
+    def execute_request(self, backend):
+        return backend.execute({
+            'operation': 'execute', 'plan_id': self.harness.plan_id,
+            'finding_id': 'FIND-001', 'finding_ids': ['FIND-001'],
+            'run_id': job_fixtures.RUN_ID,
+        })
+
+    def test_missing_grant_blocks_before_probe_or_executor(self):
+        backend = self.make_backend(issue=False)
+        response = self.execute_request(backend)
+        self.assertEqual(response['status'], 'NEED_AUTHORIZATION')
+        self.assertIs(response['executed'], False)
+        self.assertEqual(self.harness.build_fake.probe_count, 0)
+        self.assertEqual(self.harness.build_fake.prepare_count, 0)
+        self.assertEqual(self.harness.build_fake.run_count, 0)
+
+    def test_fake_job_projects_exit_and_never_claims_real_execution(self):
+        backend = self.make_backend()
+        response = self.execute_request(backend)
+        self.assertEqual(response['status'], 'COMPLETED')
+        self.assertIs(response['executed'], False)
+        self.assertIs(response['executed_real'], False)
+        self.assertIs(response['simulated'], True)
+        self.assertEqual(response['test']['exit_code'], 0)
+        self.assertEqual(response['finding_ids'], ['FIND-001'])
+
+    def test_wrong_run_and_legacy_intent_are_rejected_before_job_lookup(self):
+        backend = self.make_backend()
+        wrong = backend.execute({
+            'operation': 'execute', 'plan_id': self.harness.plan_id,
+            'finding_id': 'FIND-001', 'finding_ids': ['FIND-001'],
+            'run_id': 'wrong-run'})
+        legacy = backend.execute({
+            'operation': 'execute', 'plan_id': self.harness.plan_id,
+            'intent': 'build'})
+        self.assertEqual(wrong['code'], 'RUN_IDENTITY_MISMATCH')
+        self.assertEqual(legacy['code'], 'LEGACY_INTENT_UNSUPPORTED')
+        self.assertEqual(self.harness.build_fake.probe_count, 0)
+
+    def test_projection_strips_commands_logs_and_unknown_fields(self):
+        result = project_job({
+            'status': 'COMPLETED', 'ok': True, 'executed': True,
+            'executed_real': True, 'private': 'secret',
+            'command': 'cat secret',
+            'build': {'status': 'COMPLETED', 'exit_code': 0,
+                      'commands': [['secret-argv']], 'log': 'secret-log'},
+            'test': {'status': 'EXECUTION_FAILED', 'exit_code': 7,
+                     'resource_ids': ['secret-container']},
+            'finding_ids': ['FIND-001'],
+        })
+        self.assertNotIn('private', result)
+        self.assertNotIn('command', result)
+        self.assertNotIn('commands', result['build'])
+        self.assertNotIn('log', result['build'])
+        self.assertNotIn('resource_ids', result['test'])
+        self.assertEqual(result['test']['exit_code'], 7)
+
+
+class _FakeJobs:
+    def __init__(self, job_id='job-' + '1' * 32):
+        self.job_id = job_id
+        self.cancelled = []
+
+    def job_id_for(self, plan_id):
+        return self.job_id
+
+    def cancel(self, job_id, *, now):
+        self.cancelled.append((job_id, now))
+        return {'job_id': job_id, 'status': 'CANCELLED', 'ok': True,
+                'executed': False, 'cleanup': 'CLEAN'}
+
+    def submit(self, *args, **kwargs):
+        raise AssertionError('submit must not be called')
+
+
+class BackendCancelMappingTests(unittest.TestCase):
+    def test_cancel_calls_only_the_lookup_job(self):
+        jobs = _FakeJobs()
+        backend = LocalExecutionBackend(
+            jobs=jobs, principal='developer', run_id='run-1', clock=lambda: 123)
+        result = backend.cancel({'operation': 'cancel', 'plan_id': PLAN_ID,
+                                 'run_id': 'run-1'})
+        self.assertEqual(result['status'], 'CANCELLED')
+        self.assertEqual(result['job_id'], jobs.job_id)
+        self.assertEqual(jobs.cancelled, [(jobs.job_id, 123)])
+
+    def test_cancel_unknown_job_has_no_side_effect(self):
+        jobs = _FakeJobs()
+        jobs.job_id = None
+        backend = LocalExecutionBackend(
+            jobs=jobs, principal='developer', run_id='run-1', clock=lambda: 1)
+        result = backend.cancel({'operation': 'cancel', 'plan_id': PLAN_ID})
+        self.assertEqual(result['code'], 'UNKNOWN_JOB')
+        self.assertEqual(jobs.cancelled, [])
 
 
 if __name__ == '__main__':

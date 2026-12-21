@@ -461,5 +461,99 @@ class ManualEntryPointTests(job_fixtures.JobsTestBase):
         self.assertEqual(harness.build_fake.probe_count, 0)
 
 
+class RealSocketJobLifecycleTests(job_fixtures.JobsTestBase):
+    def start_server(self, harness):
+        jobs = harness.jobs()
+        backend = LocalExecutionBackend(
+            jobs=jobs, principal=job_fixtures.PRINCIPAL,
+            run_id=harness.run_id, clock=harness.clock)
+        path = self.root / 'controller.sock'
+        server = server_module.LocalControllerServer(
+            socket_path=path, workspace_root=harness.workspace,
+            backend=backend)
+        server.bind()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.close)
+        self.addCleanup(lambda: thread.join(3))
+        return jobs, path
+
+    def test_authorized_socket_execute_returns_fake_job_and_no_real_claim(self):
+        harness = self.run_harness()
+        jobs, path = self.start_server(harness)
+        response = client.ControllerClient(str(path), timeout=5).execute_job(
+            harness.plan_id, 'FIND-001', run_id=harness.run_id)
+        self.assertEqual(response['status'], 'COMPLETED')
+        self.assertIs(response['executed'], False)
+        self.assertIs(response['executed_real'], False)
+        self.assertEqual(response['test']['exit_code'], 0)
+        self.assertEqual(harness.build_fake.run_count, 1)
+        self.assertEqual(harness.test_fake.run_count, 1)
+
+    def test_delayed_cancel_arrives_on_second_connection(self):
+        entered = threading.Event()
+        release = threading.Event()
+        harness = self.run_harness()
+
+        def block_test(_executor, _prepared):
+            entered.set()
+            self.assertTrue(release.wait(5))
+
+        harness.test_fake.on_run = block_test
+        jobs, path = self.start_server(harness)
+        endpoint = str(path)
+        result = {}
+
+        def execute():
+            result['response'] = client.ControllerClient(
+                endpoint, timeout=8).execute_job(
+                    harness.plan_id, 'FIND-001', run_id=harness.run_id)
+
+        worker = threading.Thread(target=execute)
+        worker.start()
+        self.assertTrue(entered.wait(3))
+        cancel_response = client.ControllerClient(endpoint, timeout=4).cancel_job(
+            harness.plan_id, run_id=harness.run_id)
+        release.set()
+        worker.join(5)
+        self.assertFalse(worker.is_alive())
+        # The cancel request can return while the active phase still owns
+        # cleanup; only the finalized execute response may report CANCELLED.
+        self.assertEqual(cancel_response['status'], 'TESTING')
+        self.assertIs(cancel_response['executed'], False)
+        self.assertEqual(result['response']['status'], 'CANCELLED')
+        self.assertGreaterEqual(harness.test_fake.cancel_count, 1)
+        self.assertIs(result['response']['executed'], False)
+        self.assertEqual(result['response']['test']['cleanup'], 'CLEAN')
+
+    def test_restart_with_terminal_state_does_not_launch_second_job(self):
+        harness = self.run_harness()
+        jobs, path = self.start_server(harness)
+        endpoint = str(path)
+        first = client.ControllerClient(endpoint, timeout=5).execute_job(
+            harness.plan_id, 'FIND-001', run_id=harness.run_id)
+        self.assertEqual(first['status'], 'COMPLETED')
+        # Fresh server/backend/manager with the same durable run and authority.
+        jobs2 = harness.jobs()
+        backend2 = LocalExecutionBackend(
+            jobs=jobs2, principal=job_fixtures.PRINCIPAL,
+            run_id=harness.run_id, clock=harness.clock)
+        second_path = self.root / 'controller-restarted.sock'
+        server2 = server_module.LocalControllerServer(
+            socket_path=second_path, workspace_root=harness.workspace,
+            backend=backend2)
+        server2.bind()
+        thread2 = threading.Thread(target=server2.serve_forever, daemon=True)
+        thread2.start()
+        self.addCleanup(server2.close)
+        self.addCleanup(lambda: thread2.join(3))
+        second = client.ControllerClient(str(second_path), timeout=5).execute_job(
+            harness.plan_id, 'FIND-001', run_id=harness.run_id)
+        self.assertEqual(second['job_id'], first['job_id'])
+        self.assertEqual(second['status'], 'COMPLETED')
+        self.assertEqual(harness.build_fake.run_count, 1)
+        self.assertEqual(harness.test_fake.run_count, 1)
+
+
 if __name__ == '__main__':
     unittest.main()

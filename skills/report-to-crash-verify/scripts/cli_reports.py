@@ -94,6 +94,8 @@ from pathlib import Path
 
 from jsonschema.exceptions import ValidationError
 
+import attribution as attribution_module
+import attribution_store
 import cli_intake
 import cli_fingerprints
 import cli_review
@@ -125,7 +127,7 @@ PUBLIC_ROW_FIELDS = (
     'static_verdict', 'dynamic_verdict', 'static_status', 'dynamic_status',
     'review_reasons', 'evidence_record_ids', 'review_record_ids',
     'evidence_refs', 'verdict_ref', 'verdict_sha256', 'description',
-    'crash_stack',
+    'crash_stack', 'attribution',
 )
 _LOCATION_FIELDS = ('path', 'function', 'start_line', 'start_column',
                     'end_line', 'end_column', 'role')
@@ -143,6 +145,7 @@ _CHECK_IDS = (
     'evidence.archives', 'evidence.branches', 'evidence.references',
     'evidence.history', 'evidence.fingerprint',
     'verdict.schema', 'verdict.bindings', 'verdict.fingerprint',
+    'attribution.status',
     'report.manifest', 'report.artifacts', 'report.freshness',
 )
 _CHECK_ORDER = {name: index for index, name in enumerate(_CHECK_IDS)}
@@ -283,8 +286,26 @@ def _stage_statuses(finding_state):
     }
 
 
+def public_stack(stack):
+    """Return the bounded public crash-stack view without touching archives.
+
+    Only the first 20 head frames are public.  Every other frame is counted
+    as omitted and tail references/spans are removed.  The source object and
+    all raw evidence archives remain unchanged.
+    """
+    out = copy.deepcopy(stack)
+    out['head_frames'] = out['head_frames'][:20]
+    out['tail_frames'] = []
+    out['omitted_frames'] = out['total_frames'] - len(out['head_frames'])
+    out['source_spans'] = [
+        span for span in out['source_spans'] if span.get('part') != 'tail']
+    out['layout'] = 'head20-v1'
+    return out
+
+
 def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
-                 include_description=False, crash_stack=None):
+                 include_description=False, crash_stack=None,
+                 attribution=None):
     """Project only allowlisted public fields from finding + trusted verdict.
 
     ``verdict`` must be the validated, byte-pinned final verdict document or
@@ -293,7 +314,9 @@ def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
     count columns stay absent so ``report.render`` counts the primary as
     incomplete.  ``crash_stack`` is supplied by the caller from the current
     verdict-bound evidence archive and is projected only for a trusted
-    ``CONFIRMED`` verdict; it is never derived from other fields.
+    ``CONFIRMED`` verdict; it is never derived from other fields.  It is a
+    bounded ``head20-v1`` public view.  ``attribution`` is an optional derived
+    attribution status that is copied only through the public allowlist.
     """
     classification = finding.get('classification')
     if not isinstance(classification, Mapping):
@@ -346,12 +369,15 @@ def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
         if (isinstance(verdict, Mapping)
                 and verdict.get('verdict') == 'CONFIRMED'
                 and crash_stack is not None):
-            row['crash_stack'] = copy.deepcopy(crash_stack)
+            row['crash_stack'] = public_stack(crash_stack)
+    if attribution is not None:
+        row['attribution'] = attribution_module.public_status(attribution)
     return row
 
 
 def _build_rows(state_doc, finding_docs, trusted_verdicts,
-                include_description=False, trusted_crash_stacks=None):
+                include_description=False, trusted_crash_stacks=None,
+                attribution_statuses=None):
     rows = []
     for finding_id in _ordered_ids(state_doc):
         finding = finding_docs.get(finding_id)
@@ -362,11 +388,14 @@ def _build_rows(state_doc, finding_docs, trusted_verdicts,
         sha = verdict_info['sha256'] if verdict_info is not None else None
         crash_stack = (trusted_crash_stacks.get(finding_id)
                        if trusted_crash_stacks is not None else None)
+        attribution = (attribution_statuses.get(finding_id)
+                       if attribution_statuses is not None else None)
         rows.append(_project_row(
             finding, state_doc['findings'][finding_id], verdict,
             verdict_sha256=sha,
             include_description=include_description,
-            crash_stack=crash_stack))
+            crash_stack=crash_stack,
+            attribution=attribution))
     return rows
 
 
@@ -468,6 +497,40 @@ def _lost_evidence_index(state_doc):
         index[(entry['finding_id'], entry['stage'],
                entry['record_id'])] = entry
     return index
+
+
+def _attribution_present(run_dir, finding_id):
+    """Return whether this finding has attribution storage to project.
+
+    Strictly read-only: no directory is created and no lock is taken.  An
+    absent root/finding directory, an empty directory or one containing only
+    interrupted-publisher temp files means no attribution status exists.  An
+    unsafe path is reported as present so the store's validation turns it
+    into a stable ``attribution.status`` issue rather than silently omitting
+    corrupt attribution.
+    """
+    run_dir = Path(run_dir)
+    root = run_dir / attribution_store.ATTRIBUTION_DIRNAME
+    finding_dir = root / finding_id
+    for directory in (root, finding_dir):
+        try:
+            info = os.lstat(directory)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return True
+    try:
+        with os.scandir(finding_dir) as entries:
+            for entry in entries:
+                if (entry.name.startswith('.')
+                        and entry.name.endswith('.tmp')):
+                    continue
+                return True
+    except OSError:
+        return True
+    return False
 
 
 def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
@@ -878,6 +941,32 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
                     if isinstance(candidate, Mapping):
                         trusted_crash_stacks[finding_id] = candidate
 
+    # Derived attribution status is read once per finding that actually has
+    # attribution storage.  No records means no field (and never a fabricated
+    # PENDING entry); corrupt storage is one isolated validation issue and
+    # does not discard other findings' public rows.
+    attribution_statuses = {}
+    for finding_id in state_doc['findings']:
+        if not _attribution_present(run_dir, finding_id):
+            continue
+        try:
+            attribution_statuses[finding_id] = (
+                attribution_store.attribution_status(run_dir, finding_id))
+        except CommandError as exc:
+            add('attribution.status', exc.code, exc.message,
+                finding_id=finding_id,
+                path=f'attribution/{finding_id}')
+        except OSError:
+            add('attribution.status', 'IO_ERROR',
+                'attribution status could not be read',
+                finding_id=finding_id,
+                path=f'attribution/{finding_id}')
+        except (ValueError, KeyError, TypeError):
+            add('attribution.status', 'STATE_CONFLICT',
+                'attribution status could not be derived',
+                finding_id=finding_id,
+                path=f'attribution/{finding_id}')
+
     # History must stay confined; branch history pins must still match valid
     # archives and judge history points at content-addressed verdict bodies.
     lost_evidence = _lost_evidence_index(state_doc)
@@ -982,7 +1071,8 @@ def _analyse(state_doc, run_dir, *, finding_docs=None, metadata=None,
         rows = _build_rows(
             state_doc, loaded_findings, trusted_verdicts,
             include_description=include_description,
-            trusted_crash_stacks=trusted_crash_stacks)
+            trusted_crash_stacks=trusted_crash_stacks,
+            attribution_statuses=attribution_statuses)
     verdict_sha_map = {
         fid: (trusted_verdicts[fid]['sha256']
               if fid in trusted_verdicts else None)

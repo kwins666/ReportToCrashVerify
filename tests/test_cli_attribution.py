@@ -18,6 +18,8 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import rtc
+import attribution_store
+import cli_reports
 
 
 CREATED = '2026-12-21T03:00:00Z'
@@ -236,7 +238,10 @@ class AttributionCliTest(unittest.TestCase):
             'FIND-004', 'TARGET',
             adjudication_id='ATT-ADJUDICATED-004',
             rationale='Explicit human decision for FIND-004.')
-        self.mutate_finding('FIND-004')
+        # Removing an indexed record makes the adjudication STALE without
+        # corrupting the run or rewriting the finding snapshot.
+        (self.run_dir / 'attribution' / 'FIND-004'
+         / 'ATT-COMPARE-4.json').unlink()
         self.record_opinion(
             'FIND-005', 'EXECUTOR', 'TARGET', 'ATT-EXECUTOR-5')
 
@@ -261,6 +266,13 @@ class AttributionCliTest(unittest.TestCase):
             else:
                 snapshot[relative] = ('other',)
         return snapshot
+
+    def report_row(self, finding_id):
+        envelope = json.loads(
+            (self.run_dir / 'reports' / 'summary.json').read_text(
+                encoding='utf-8'))
+        return next(row for row in envelope['rows']
+                    if row['id'] == finding_id)
 
     # -- tests ------------------------------------------------------------
 
@@ -627,6 +639,318 @@ class AttributionCliTest(unittest.TestCase):
             '--file', str(path), code=2)
         self.assertEqual(
             rejected['errors'][0]['code'], 'BAD_ARGUMENTS')
+
+
+    # -- Task 5: public report projection and freshness -------------------
+
+    def test_report_omits_attribution_without_records_and_creates_no_store(self):
+        before = self.tree_snapshot(self.workspace)
+        validated = self.call('validate', *self.common())
+        self.assertTrue(validated['data']['valid'])
+        self.assertEqual(self.tree_snapshot(self.workspace), before)
+
+        reported = self.call('report', *self.common())
+        self.assertEqual(reported['data']['row_count'], 5)
+        envelope = json.loads(
+            (self.run_dir / 'reports' / 'summary.json').read_text(
+                encoding='utf-8'))
+        for row in envelope['rows']:
+            self.assertNotIn('attribution', row)
+        self.assertFalse((self.run_dir / 'attribution').exists())
+        self.assertTrue(self.call('validate', *self.common())['data']['valid'])
+
+    def test_report_projects_public_attribution_and_tracks_freshness(self):
+        self.build_status_run()
+        reported = self.call('report', *self.common())
+        old_rows_sha = reported['data']['rows_sha256']
+        manifest_path = self.run_dir / 'reports' / 'manifest.json'
+        old_manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        self.assertEqual(old_manifest['rows_sha256'], old_rows_sha)
+
+        envelope = json.loads(
+            (self.run_dir / 'reports' / 'summary.json').read_text(
+                encoding='utf-8'))
+        rows = {row['id']: row for row in envelope['rows']}
+        allowed = {
+            'review_state', 'current_owner', 'confidence', 'public_basis',
+            'public_difference', 'disagreement_fields', 'human_pending',
+            'needs_review', 'unresolved', 'stale_reason_codes',
+        }
+        for row in rows.values():
+            self.assertIn('attribution', row)
+            self.assertEqual(set(row['attribution']), allowed)
+
+        agreed = rows['FIND-001']['attribution']
+        self.assertEqual(agreed['review_state'], 'AGREED')
+        self.assertEqual(agreed['current_owner'], 'TARGET')
+        self.assertEqual(agreed['confidence'], 'HIGH')
+        self.assertEqual(agreed['public_basis'],
+                         'Synthetic public basis for FIND-001.')
+        self.assertFalse(agreed['human_pending'])
+        self.assertFalse(agreed['needs_review'])
+        self.assertFalse(agreed['unresolved'])
+        self.assertEqual(agreed['stale_reason_codes'], [])
+
+        conflict = rows['FIND-002']['attribution']
+        self.assertEqual(conflict['review_state'], 'ATTRIBUTION_CONFLICT')
+        self.assertIsNone(conflict['current_owner'])
+        self.assertIsNone(conflict['confidence'])
+        self.assertIsNone(conflict['public_basis'])
+        self.assertEqual(conflict['public_difference'],
+                         'Public difference for FIND-002.')
+        self.assertEqual(conflict['disagreement_fields'], ['owner'])
+        self.assertTrue(conflict['human_pending'])
+        self.assertFalse(conflict['needs_review'])
+        self.assertFalse(conflict['unresolved'])
+
+        unknown = rows['FIND-003']['attribution']
+        self.assertEqual(unknown['review_state'], 'UNDETERMINED')
+        self.assertEqual(unknown['current_owner'], 'UNDETERMINED')
+        self.assertTrue(unknown['unresolved'])
+        self.assertFalse(unknown['human_pending'])
+        self.assertFalse(unknown['needs_review'])
+
+        stale = rows['FIND-004']['attribution']
+        self.assertEqual(stale['review_state'], 'STALE')
+        self.assertIsNone(stale['current_owner'])
+        self.assertIsNone(stale['confidence'])
+        self.assertIsNone(stale['public_basis'])
+        self.assertIsNone(stale['public_difference'])
+        self.assertEqual(stale['disagreement_fields'], [])
+        self.assertTrue(stale['needs_review'])
+        self.assertFalse(stale['human_pending'])
+        self.assertFalse(stale['unresolved'])
+        self.assertEqual(stale['stale_reason_codes'],
+                         ['INDEXED_RECORD_MISSING'])
+        self.assertNotIn('Explicit human decision for FIND-004.',
+                         json.dumps(stale))
+
+        pending = rows['FIND-005']['attribution']
+        self.assertEqual(pending['review_state'], 'PENDING')
+        self.assertIsNone(pending['current_owner'])
+        self.assertIsNone(pending['confidence'])
+        self.assertIsNone(pending['public_basis'])
+        self.assertTrue(pending['needs_review'])
+        self.assertFalse(pending['human_pending'])
+        self.assertFalse(pending['unresolved'])
+
+        summary_text = (self.run_dir / 'reports' / 'summary.json').read_text(
+            encoding='utf-8')
+        for sentinel in (
+                'PRIVATE_SENTINEL', 'ATT-EXECUTOR', 'ATT-BLIND',
+                'ATT-COMPARE', 'ATT-ADJUDICATED', 'actor-executor',
+                'actor-blind', 'comparison-host', 'human-reviewer',
+                'private_reason', 'comparison_ref', 'adjudication_ref',
+                'dependencies', 'findings/FIND-001/finding.json',
+                'attribution/FIND-'):
+            self.assertNotIn(sentinel, summary_text)
+        self.assertTrue(self.call('validate', *self.common())['data']['valid'])
+
+        # A previously fresh report becomes stale when only attribution
+        # changes; regenerating updates rows_sha256 without verdict changes.
+        self.adjudicate(
+            'FIND-002', 'TARGET', adjudication_id='ATT-ADJUDICATED-002',
+            rationale='Human resolves synthetic conflict.')
+        stale_validation = self.call('validate', *self.common(), code=3)
+        self.assertFalse(stale_validation['data']['valid'])
+        self.assertTrue(any(
+            issue['check'] == 'report.freshness'
+            and issue['code'] == 'REPORT_STALE'
+            for issue in stale_validation['data']['errors']))
+        self.assertEqual(
+            json.loads(manifest_path.read_text(encoding='utf-8'))
+            ['rows_sha256'], old_rows_sha)
+
+        regenerated = self.call('report', *self.common())
+        self.assertTrue(regenerated['data']['changed'])
+        self.assertNotEqual(regenerated['data']['rows_sha256'], old_rows_sha)
+        self.assertEqual(
+            json.loads(manifest_path.read_text(encoding='utf-8'))
+            ['rows_sha256'], regenerated['data']['rows_sha256'])
+        decided = self.report_row('FIND-002')['attribution']
+        self.assertEqual(decided['review_state'], 'ADJUDICATED')
+        self.assertEqual(decided['current_owner'], 'TARGET')
+        self.assertIsNone(decided['confidence'])
+        self.assertEqual(decided['public_basis'],
+                         'Human resolves synthetic conflict.')
+        self.assertFalse(decided['human_pending'])
+        self.assertFalse(decided['needs_review'])
+        self.assertFalse(decided['unresolved'])
+        self.assertTrue(self.call('validate', *self.common())['data']['valid'])
+
+    def test_corrupt_attribution_blocks_report_and_keeps_other_findings(self):
+        self.pair('FIND-001', 'TARGET', 'TARGET')
+        self.pair('FIND-002', 'TARGET', 'HARNESS')
+        self.call('report', *self.common())
+        summary_path = self.run_dir / 'reports' / 'summary.json'
+        manifest_path = self.run_dir / 'reports' / 'manifest.json'
+        old_summary = summary_path.read_bytes()
+        old_manifest = manifest_path.read_bytes()
+        corrupt = (self.run_dir / 'attribution' / 'FIND-002'
+                   / 'ATT-COMPARE-2.json')
+        original = corrupt.read_bytes()
+        corrupt.write_bytes(b'{')
+
+        validated = self.call('validate', *self.common(), code=3)
+        self.assertFalse(validated['data']['valid'])
+        issues = [issue for issue in validated['data']['errors']
+                  if issue['check'] == 'attribution.status']
+        self.assertEqual(
+            [(issue['finding_id'], issue['code']) for issue in issues],
+            [('FIND-002', 'STATE_CONFLICT')])
+        self.assertIn({'id': 'attribution.status', 'ok': False, 'errors': 1},
+                      validated['data']['checks'])
+
+        attribution_before = self.tree_snapshot(self.run_dir / 'attribution')
+        refused = self.call('report', *self.common(), code=3)
+        self.assertFalse(refused['success'])
+        self.assertTrue(refused['errors'])
+        self.assertEqual(summary_path.read_bytes(), old_summary)
+        self.assertEqual(manifest_path.read_bytes(), old_manifest)
+        self.assertEqual(
+            self.tree_snapshot(self.run_dir / 'attribution'),
+            attribution_before)
+
+        state_doc = json.loads(
+            (self.run_dir / 'state.json').read_text(encoding='utf-8'))
+        analysis = cli_reports._analyse(state_doc, self.run_dir)
+        analysis_issues = [issue for issue in analysis['issues']
+                           if issue['check'] == 'attribution.status']
+        self.assertEqual(
+            [(issue['finding_id'], issue['code'])
+             for issue in analysis_issues],
+            [('FIND-002', 'STATE_CONFLICT')])
+        rows = {row['id']: row for row in analysis['rows']}
+        self.assertEqual(rows['FIND-001']['attribution']['review_state'],
+                         'AGREED')
+        self.assertNotIn('attribution', rows['FIND-002'])
+        self.assertNotIn('attribution', rows['FIND-003'])
+        self.assertEqual(
+            self.tree_snapshot(self.run_dir / 'attribution'),
+            attribution_before)
+
+        corrupt.write_bytes(original)
+        self.assertTrue(self.call('validate', *self.common())['data']['valid'])
+        self.assertEqual(self.call('report', *self.common())['data']['changed'], False)
+
+    def test_analysis_reads_each_status_once_without_locks_or_writes(self):
+        self.build_status_run()
+        state_doc = json.loads(
+            (self.run_dir / 'state.json').read_text(encoding='utf-8'))
+        before = self.tree_snapshot(self.run_dir / 'attribution')
+        with mock.patch(
+                'cli_reports.run_store.workspace_lock',
+                side_effect=AssertionError('report analysis must not lock')), \
+                mock.patch(
+                    'cli_reports.attribution_store.attribution_status',
+                    wraps=attribution_store.attribution_status) as statuses:
+            analysis = cli_reports._analyse(state_doc, self.run_dir)
+        self.assertEqual(statuses.call_count, 5)
+        self.assertEqual(len(analysis['rows']), 5)
+        self.assertEqual(
+            [issue for issue in analysis['issues']
+             if issue['check'] == 'attribution.status'], [])
+        self.assertTrue(all(
+            'attribution' in row for row in analysis['rows']))
+        self.assertEqual(
+            self.tree_snapshot(self.run_dir / 'attribution'), before)
+
+    def test_attribution_projection_is_bounded_and_hides_private_fields(self):
+        state_doc = json.loads(
+            (self.run_dir / 'state.json').read_text(encoding='utf-8'))
+        finding = json.loads(
+            (self.run_dir / 'findings' / 'FIND-001' / 'finding.json')
+            .read_text(encoding='utf-8'))
+        finding_state = state_doc['findings']['FIND-001']
+        allowed = {
+            'review_state', 'current_owner', 'confidence', 'public_basis',
+            'public_difference', 'disagreement_fields', 'human_pending',
+            'needs_review', 'unresolved', 'stale_reason_codes',
+        }
+        base = {
+            'finding_id': 'FIND-001',
+            'review_state': 'ATTRIBUTION_CONFLICT',
+            'current_owner': 'TARGET',
+            'confidence': 'HIGH',
+            'public_basis': 'PRIVATE_SENTINEL basis',
+            'public_difference': 'line one\r\nline two ' + ('é' * 400),
+            'disagreement_fields': [
+                'public_basis', 'private_reason', 'owner', 'owner'],
+            'human_pending': True,
+            'needs_review': False,
+            'unresolved': False,
+            'stale_reason_codes': ['MATERIALS_CHANGED', 'bad-code'],
+            'comparison_ref': {'id': 'ATT-COMPARE-1', 'sha256': 'a' * 64},
+            'adjudication_ref': {'id': 'ATT-ADJ-1', 'sha256': 'b' * 64},
+            'private_reason': 'PRIVATE_SENTINEL',
+            'actor': 'actor-secret',
+            'dependencies': [{
+                'id': 'findings/FIND-001/finding.json', 'sha256': 'c' * 64}],
+            'history': [{'kind': 'ADJUDICATION'}],
+        }
+        projected = cli_reports._project_row(
+            finding, finding_state, None, attribution=base)
+        attr = projected['attribution']
+        self.assertEqual(set(attr), allowed)
+        self.assertEqual(attr['review_state'], 'ATTRIBUTION_CONFLICT')
+        self.assertIsNone(attr['current_owner'])
+        self.assertIsNone(attr['confidence'])
+        self.assertIsNone(attr['public_basis'])
+        self.assertTrue(attr['human_pending'])
+        self.assertEqual(attr['disagreement_fields'],
+                         ['owner', 'public_basis'])
+        self.assertEqual(attr['stale_reason_codes'], [])
+        difference = attr['public_difference']
+        self.assertNotIn('\n', difference)
+        self.assertNotIn('\r', difference)
+        self.assertLessEqual(len(difference.encode('utf-8')), 512)
+        self.assertTrue(difference.startswith('line one line two'))
+        serialized = json.dumps(projected)
+        for sentinel in (
+                'PRIVATE_SENTINEL', 'ATT-COMPARE-1', 'ATT-ADJ-1',
+                'actor-secret', 'findings/FIND-001/finding.json',
+                'private_reason', 'comparison_ref', 'adjudication_ref',
+                'dependencies', 'history'):
+            self.assertNotIn(sentinel, serialized)
+
+        for review_state in ('STALE', 'PENDING'):
+            with self.subTest(review_state=review_state):
+                status = dict(
+                    base, review_state=review_state,
+                    human_pending=False, needs_review=True,
+                    public_difference='old difference',
+                    stale_reason_codes=[
+                        'MATERIALS_CHANGED', 'bad-code', 'PRIVATE_SENTINEL'])
+                attr = cli_reports._project_row(
+                    finding, finding_state, None,
+                    attribution=status)['attribution']
+                self.assertIsNone(attr['current_owner'])
+                self.assertIsNone(attr['confidence'])
+                self.assertIsNone(attr['public_basis'])
+                self.assertIsNone(attr['public_difference'])
+                self.assertEqual(attr['disagreement_fields'], [])
+                self.assertEqual(
+                    attr['stale_reason_codes'],
+                    ['MATERIALS_CHANGED'] if review_state == 'STALE' else [])
+
+        decided = cli_reports._project_row(
+            finding, finding_state, None,
+            attribution=dict(
+                base, review_state='ADJUDICATED',
+                current_owner='HARNESS', confidence=None,
+                public_basis='Approved public rationale.',
+                public_difference='Public difference.', human_pending=False,
+                stale_reason_codes=['MATERIALS_CHANGED']))['attribution']
+        self.assertEqual(decided['current_owner'], 'HARNESS')
+        self.assertIsNone(decided['confidence'])
+        self.assertEqual(decided['public_basis'],
+                         'Approved public rationale.')
+        self.assertEqual(decided['disagreement_fields'],
+                         ['owner', 'public_basis'])
+        self.assertEqual(decided['stale_reason_codes'], [])
+        self.assertNotIn(
+            'attribution',
+            cli_reports._project_row(finding, finding_state, None))
 
 
 if __name__ == '__main__':

@@ -1,0 +1,140 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Attribution review record",
+  "description": "One immutable attribution contribution. Review states such as AGREED, ATTRIBUTION_CONFLICT, UNDETERMINED and PENDING are computed from recorded opinions and are never fields of a record.",
+  "type": "object",
+  "oneOf": [
+    {"$ref": "#/$defs/executor"},
+    {"$ref": "#/$defs/blind"},
+    {"$ref": "#/$defs/comparison"},
+    {"$ref": "#/$defs/adjudication"}
+  ],
+  "$defs": {
+    "nonemptyString": {"type": "string", "minLength": 1},
+    "runId": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\Z"
+    },
+    "findingId": {
+      "type": "string",
+      "pattern": "^FIND-[0-9]{3,}\\Z"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}\\Z"
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "sha256"],
+      "properties": {
+        "id": {"$ref": "#/$defs/nonemptyString"},
+        "sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {"$ref": "#/$defs/reference"}
+    },
+    "owner": {
+      "enum": [
+        "TARGET",
+        "HARNESS",
+        "DEPENDENCY",
+        "SANITIZER",
+        "ENVIRONMENT",
+        "MIXED",
+        "UNDETERMINED"
+      ]
+    },
+    "confidence": {"enum": ["LOW", "MEDIUM", "HIGH"]},
+    "disagreement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields"],
+      "properties": {
+        "fields": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["owner", "confidence", "public_basis"]}
+        }
+      }
+    },
+    "common": {
+      "type": "object",
+      "required": [
+        "version",
+        "id",
+        "run_id",
+        "finding_id",
+        "kind",
+        "created_at",
+        "actor",
+        "dependencies"
+      ],
+      "properties": {
+        "version": {"type": "integer", "const": 1},
+        "id": {"$ref": "#/$defs/nonemptyString"},
+        "run_id": {"$ref": "#/$defs/runId"},
+        "finding_id": {"$ref": "#/$defs/findingId"},
+        "kind": {
+          "enum": ["EXECUTOR", "BLIND", "COMPARISON", "ADJUDICATION"]
+        },
+        "created_at": {"$ref": "#/$defs/nonemptyString"},
+        "actor": {"$ref": "#/$defs/nonemptyString"},
+        "dependencies": {"$ref": "#/$defs/dependencies"}
+      }
+    },
+    "executor": {
+      "$ref": "#/$defs/common",
+      "required": ["owner", "confidence", "private_reason"],
+      "properties": {
+        "kind": {"const": "EXECUTOR"},
+        "owner": {"$ref": "#/$defs/owner"},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "private_reason": {"$ref": "#/$defs/nonemptyString"},
+        "public_basis": {"$ref": "#/$defs/nonemptyString"}
+      },
+      "unevaluatedProperties": false
+    },
+    "blind": {
+      "$ref": "#/$defs/common",
+      "required": ["owner", "confidence", "private_reason"],
+      "properties": {
+        "kind": {"const": "BLIND"},
+        "owner": {"$ref": "#/$defs/owner"},
+        "confidence": {"$ref": "#/$defs/confidence"},
+        "private_reason": {"$ref": "#/$defs/nonemptyString"},
+        "public_basis": {"$ref": "#/$defs/nonemptyString"}
+      },
+      "unevaluatedProperties": false
+    },
+    "comparison": {
+      "$ref": "#/$defs/common",
+      "required": ["opinions", "disagreement"],
+      "properties": {
+        "kind": {"const": "COMPARISON"},
+        "opinions": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/reference"}
+        },
+        "disagreement": {"$ref": "#/$defs/disagreement"},
+        "public_difference": {"$ref": "#/$defs/nonemptyString"}
+      },
+      "unevaluatedProperties": false
+    },
+    "adjudication": {
+      "$ref": "#/$defs/common",
+      "properties": {
+        "kind": {"const": "ADJUDICATION"}
+      },
+      "unevaluatedProperties": false
+    }
+  }
+}

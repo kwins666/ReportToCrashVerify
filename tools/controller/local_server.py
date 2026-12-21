@@ -15,6 +15,7 @@ import re
 import socket
 import stat
 import threading
+import argparse
 from collections.abc import Mapping
 
 CLIENT_SCHEMA_VERSION = 2
@@ -368,7 +369,79 @@ class LocalControllerServer:
             self._serve_thread.join(timeout=1.0)
 
 
+def _envelope(success, data, errors=()):
+    return {'success': bool(success), 'run_id': None, 'data': data,
+            'warnings': [], 'errors': list(errors)}
+
+
+def main(argv=None, *, runtime_builder=None):
+    """Run the explicit foreground development controller."""
+    parser = argparse.ArgumentParser(prog='rtc-local-controller')
+    parser.add_argument('command', choices=('serve',))
+    parser.add_argument('--config', required=True)
+    parser.add_argument('--development-only', action='store_true')
+    args = parser.parse_args(argv)
+    if not args.development_only:
+        print(json.dumps(_envelope(False, {}, [{
+            'code': 'DEVELOPMENT_FLAG_REQUIRED',
+            'message': 'explicit --development-only is required'}]),
+            sort_keys=True))
+        return 2
+    try:
+        if runtime_builder is None:
+            from .local_runtime import build_local_runtime, load_local_config
+            runtime_builder = build_local_runtime
+            runtime_builder.load_config = load_local_config
+        load_config = getattr(runtime_builder, 'load_config', None)
+        if load_config is None:
+            from .local_runtime import load_local_config as load_config
+        config = load_config(args.config)
+        jobs, executor, backend = runtime_builder(config)
+        probe = executor.probe()
+        if (not isinstance(probe, Mapping) or probe.get('ok') is not True
+                or probe.get('status') != 'READY'):
+            print(json.dumps(_envelope(False, {
+                'status': 'BLOCKED', 'code': 'ENVIRONMENT_UNAVAILABLE',
+                'executed': False}, [{
+                    'code': 'ENVIRONMENT_UNAVAILABLE',
+                    'message': 'execution environment is not verified'}]), sort_keys=True))
+            return 3
+        server = LocalControllerServer(
+            socket_path=config['socket_path'],
+            workspace_root=config['workspace_root'], backend=backend)
+        server.bind()
+        stop = threading.Event()
+
+        def request_stop(_signum, _frame):
+            stop.set()
+            server.close()
+
+        import signal
+        previous_handlers = []
+        for number in (signal.SIGINT, signal.SIGTERM):
+            previous_handlers.append((number, signal.signal(number, request_stop)))
+        try:
+            print(json.dumps(_envelope(True, {
+                'controller': 'rtc-local-development-controller',
+                'status': 'READY', 'development_only': True,
+                'executed': False}), flush=True), sort_keys=True)
+            server.serve_forever()
+        finally:
+            server.close()
+            for number, handler in previous_handlers:
+                signal.signal(number, handler)
+        return 0
+    except LocalControllerServerError as exc:
+        print(json.dumps(_envelope(False, {}, [{
+            'code': exc.code, 'message': exc.message}]), sort_keys=True))
+        return 3
+
+
 __all__ = [
     'LocalControllerServer', 'LocalControllerServerError', 'ProtocolError',
-    'decode_request', 'encode_response',
+    'decode_request', 'encode_response', 'main',
 ]
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

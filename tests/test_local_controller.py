@@ -7,6 +7,8 @@ socket is started by these tests.
 import json
 import os
 import socket
+import contextlib
+import io
 import tempfile
 import threading
 import time
@@ -14,8 +16,10 @@ import unittest
 from pathlib import Path
 
 import controller_client as client
+from tools.controller import local_operator as operator_module
 from tools.controller import local_server as server_module
 from tools.controller.local_runtime import LocalExecutionBackend, project_job
+from tools.controller.approval import ApprovalAuthority
 from tests import test_execution_jobs as job_fixtures
 
 
@@ -341,6 +345,120 @@ class BackendCancelMappingTests(unittest.TestCase):
         result = backend.cancel({'operation': 'cancel', 'plan_id': PLAN_ID})
         self.assertEqual(result['code'], 'UNKNOWN_JOB')
         self.assertEqual(jobs.cancelled, [])
+
+
+class ManualEntryPointTests(job_fixtures.JobsTestBase):
+    def config(self, h):
+        return {
+            'schema_version': 1, 'development_only': True,
+            'run_id': h.run_id, 'run_dir': str(h.run_dir),
+            'workspace_root': str(h.workspace),
+            'socket_path': str(self.root / 'controller.sock'),
+            'state_dir': str(self.root / 'controller-state'),
+            'principal': job_fixtures.PRINCIPAL,
+            'expires_in_seconds': 600,
+            'admin_max': job_fixtures.admin_policy(),
+            'host_capacity': job_fixtures.host_capacity(),
+            'image_catalog_path': str(job_fixtures.ROOT / 'tools/images/catalog.json'),
+            'workspace_capacity_bytes': 1024 * 1024,
+            'docker_executable': '/usr/bin/docker',
+            'docker_host': 'unix:///tmp/example.sock',
+        }
+
+    def write_config(self, config):
+        path = self.root / 'local-controller.json'
+        path.write_text(json.dumps(config), encoding='utf-8')
+        return path
+
+    def test_serve_requires_explicit_development_flag_before_binding(self):
+        harness = self.run_harness(issue=False)
+        config = self.config(harness)
+        path = self.write_config(config)
+        call = lambda: server_module.main(['serve', '--config', str(path)])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = call()
+        self.assertEqual(code, 2)
+        self.assertFalse(Path(config['socket_path']).exists())
+        self.assertIn('DEVELOPMENT_FLAG_REQUIRED', output.getvalue())
+
+    def test_denied_probe_creates_no_socket_or_job(self):
+        harness = self.run_harness(issue=False)
+        config = self.config(harness)
+        path = self.write_config(config)
+
+        class _DeniedExecutor:
+            def probe(self):
+                return {'ok': False, 'status': 'BLOCKED',
+                        'code': 'DOCKER_ISOLATION_UNVERIFIED'}
+
+        builder = lambda _config: (object(), _DeniedExecutor(), object())
+        builder.load_config = lambda _path: config
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = server_module.main(
+                ['serve', '--config', str(path), '--development-only'],
+                runtime_builder=builder)
+        self.assertEqual(code, 3)
+        self.assertFalse(Path(config['socket_path']).exists())
+        self.assertFalse((Path(config['state_dir']) / 'jobs').exists())
+        self.assertIn('ENVIRONMENT_UNAVAILABLE', output.getvalue())
+
+    def test_explicit_operator_grant_persists_and_reopens(self):
+        harness = self.run_harness(issue=False)
+        config = self.config(harness)
+        config_path = self.write_config(config)
+        plan_path = harness.plan_path / (harness.plan_id + '.json')
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = operator_module.main([
+                'grant', '--config', str(config_path), '--plan', str(plan_path),
+                '--actions', 'build,test', '--expires-in-seconds', '120'])
+        envelope = json.loads(output.getvalue())
+        self.assertEqual(code, 0)
+        self.assertIs(envelope['success'], True)
+        grant_id = envelope['data']['grant_id']
+        reopened = ApprovalAuthority(
+            store_dir=str(Path(config['state_dir']) / 'approvals'),
+            workspace_root=str(harness.workspace))
+        grant = reopened.get_grant(grant_id)
+        self.assertEqual(grant['principal'], job_fixtures.PRINCIPAL)
+        self.assertEqual(grant['actions'], ['build', 'test'])
+        self.assertIs(grant['revoked'], False)
+        self.assertNotIn('scope', envelope['data'])
+
+    def test_socket_request_cannot_issue_or_widen_grant(self):
+        harness = self.run_harness(issue=False)
+        backend = LocalExecutionBackend(
+            jobs=harness.jobs(), principal=job_fixtures.PRINCIPAL,
+            run_id=harness.run_id, clock=harness.clock)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            workspace = root / 'workspace'
+            workspace.mkdir()
+            server = server_module.LocalControllerServer(
+                socket_path=root / 'controller.sock',
+                workspace_root=workspace, backend=backend)
+            server.bind()
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                raw = _raw_request({
+                    'schema_version': 2, 'operation': 'execute',
+                    'request_id': 'req-' + 'd' * 32,
+                    'plan_id': harness.plan_id,
+                    'finding_id': 'FIND-001',
+                    'grant': 'attacker-supplied'})
+                self.assertEqual(_round_trip(root / 'controller.sock', raw), b'')
+            finally:
+                server.close()
+                thread.join(2)
+        # No grant exists: a valid execute still fails before any executor.
+        response = backend.execute({
+            'plan_id': harness.plan_id, 'finding_id': 'FIND-001',
+            'finding_ids': ['FIND-001'], 'run_id': harness.run_id})
+        self.assertEqual(response['status'], 'NEED_AUTHORIZATION')
+        self.assertEqual(harness.build_fake.probe_count, 0)
 
 
 if __name__ == '__main__':

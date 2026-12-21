@@ -156,8 +156,8 @@ and a record without the field is still valid.
 If you include it, use literal source lines from the sanitizer log:
 
 - `sanitizer`: exact allowlisted family name (`AddressSanitizer`,
-  `DataFlowSanitizer`, `HWAddressSanitizer`, `LeakSanitizer`,
-  `MemorySanitizer`, `ThreadSanitizer`, or `UndefinedBehaviorSanitizer`).
+  `DataFlowSanitizer`, `HWAddressSanitizer`, `MemorySanitizer`, or
+  `ThreadSanitizer`).
 - `error_text` and `summary_text`: the exact single diagnostic `ERROR:` (or
   `WARNING:`) and matching `SUMMARY: <family>:` lines, not paraphrases.
 - `head_frames`: first frames `#0` onward, 1–20; `tail_frames`: last frames,

@@ -784,6 +784,15 @@ class DiagnosticTextTests(CrashStackContractCase):
         self.assertIsNone(validate_record_crash_stack(
             {'dynamic': dynamic}, artifacts))
 
+    def test_unadvertised_secondary_families_are_rejected(self):
+        for sanitizer in ('LeakSanitizer', 'UndefinedBehaviorSanitizer'):
+            with self.subTest(sanitizer=sanitizer):
+                _, dynamic, artifacts = diagnostic_case(
+                    sanitizer,
+                    'ERROR: %s: synthetic diagnostic' % sanitizer,
+                    'SUMMARY: %s: synthetic diagnostic' % sanitizer)
+                self.assertRejected(dynamic, artifacts)
+
     def test_sanitizer_name_must_be_nonempty_and_match_both_lines(self):
         for sanitizer in ('', '   ', 'MemorySanitizer'):
             with self.subTest(sanitizer=sanitizer):
@@ -955,8 +964,45 @@ class NestedObservationTests(CrashStackContractCase):
                 if not keep_primary:
                     del dynamic['crash_stack']
                 self.assertRejected(dynamic, artifacts)
-                with self.assertRaises(ValidationError):
-                    validate_document('evidence', evidence_record(dynamic))
+                # Deep nested observations are arbitrary extension data to
+                # the schema.  The verified archive path still rejects the
+                # field through the Python validator.
+                self.assertIsNone(validate_document(
+                    'evidence', evidence_record(dynamic)))
+
+    def test_unrelated_metadata_crash_stack_keys_are_not_reserved(self):
+        _, dynamic, artifacts = valid_case(40)
+        del dynamic['crash_stack']
+        dynamic['configuration'] = {
+            'crash_stack': 'unrelated configuration value'}
+        dynamic['extensions'] = {
+            'crash_stack': {'note': 'unrelated extension metadata'}}
+        self.assertIsNone(
+            validate_record_crash_stack({'dynamic': dynamic}, artifacts))
+        self.assertIsNone(
+            validate_document('evidence', evidence_record(dynamic)))
+
+        child = nested_observation()
+        child['configuration'] = {'crash_stack': 'control configuration'}
+        child['extensions'] = {'crash_stack': ['control metadata']}
+        dynamic['observations'] = [child]
+        self.assertIsNone(
+            validate_record_crash_stack({'dynamic': dynamic}, artifacts))
+        self.assertIsNone(
+            validate_document('evidence', evidence_record(dynamic)))
+
+    def test_legacy_nested_observations_extra_data_remains_schema_valid(self):
+        for value in ({'note': 'legacy metadata'}, 'legacy value', None):
+            with self.subTest(value=value):
+                _, dynamic, artifacts = valid_case(40)
+                del dynamic['crash_stack']
+                child = nested_observation()
+                child['observations'] = value
+                dynamic['observations'] = [child]
+                self.assertIsNone(validate_record_crash_stack(
+                    {'dynamic': dynamic}, artifacts))
+                self.assertIsNone(validate_document(
+                    'evidence', evidence_record(dynamic)))
 
 
 class ArchiveGateTests(unittest.TestCase):

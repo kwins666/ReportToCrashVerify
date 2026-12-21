@@ -231,16 +231,7 @@
           ]
         },
         "evidence_conflict": {"type": "boolean"},
-        "coverage": {"$ref": "#/$defs/coverage"},
-        "observations": {
-          "type": "array",
-          "items": {
-            "allOf": [
-              {"$ref": "#/$defs/observation"},
-              {"not": {"required": ["crash_stack"]}}
-            ]
-          }
-        }
+        "coverage": {"$ref": "#/$defs/coverage"}
       },
       "allOf": [
         {

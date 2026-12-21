@@ -224,8 +224,7 @@ literal strings, never reworded or truncated frames:
 
 - `sanitizer` must be an exact allowlisted standard family
   (`AddressSanitizer`, `DataFlowSanitizer`, `HWAddressSanitizer`,
-  `LeakSanitizer`, `MemorySanitizer`, `ThreadSanitizer`, or
-  `UndefinedBehaviorSanitizer`).
+  `MemorySanitizer`, or `ThreadSanitizer`).
 - `error_text` is the exact `ERROR:` (or `WARNING:`) diagnostic line for that
   family (an optional sanitizer PID prefix is allowed); `summary_text` is the
   exact matching `SUMMARY: <family>:` line.

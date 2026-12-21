@@ -19,10 +19,8 @@ _SANITIZER_FAMILIES = frozenset((
     'AddressSanitizer',
     'DataFlowSanitizer',
     'HWAddressSanitizer',
-    'LeakSanitizer',
     'MemorySanitizer',
     'ThreadSanitizer',
-    'UndefinedBehaviorSanitizer',
 ))
 _SANITIZER_ERROR_PATTERNS = {
     name: re.compile(
@@ -58,23 +56,25 @@ def _location(path):
 
 
 def _reject_nested_crash_stacks(dynamic):
-    """Reject crash_stack below the primary observation at any depth."""
+    """Reject crash_stack only on nested control-observation entries."""
     pending = [((), dynamic)]
     seen = set()
     while pending:
-        path, value = pending.pop()
-        if id(value) in seen:
+        path, observation = pending.pop()
+        if id(observation) in seen or not isinstance(observation, Mapping):
             continue
-        seen.add(id(value))
-        if isinstance(value, Mapping):
-            for key, child in value.items():
-                if key == 'crash_stack' and path:
-                    raise _error(
-                        _location(path) + ' must not carry crash_stack')
-                pending.append(((*path, key), child))
-        elif isinstance(value, (list, tuple)):
-            for index, child in enumerate(value):
-                pending.append(((*path, index), child))
+        seen.add(id(observation))
+        children = observation.get('observations')
+        if not isinstance(children, (list, tuple)):
+            continue
+        for index, child in enumerate(children):
+            child_path = (*path, 'observations', index)
+            if not isinstance(child, Mapping):
+                continue
+            if 'crash_stack' in child:
+                raise _error(
+                    _location(child_path) + ' must not carry crash_stack')
+            pending.append((child_path, child))
 
 
 def frame_layout(total_frames):

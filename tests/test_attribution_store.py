@@ -263,6 +263,36 @@ class AttributionStoreTest(unittest.TestCase):
         return (Path(run_dir) / 'attribution' / finding_id
                 / (record_id + '.json'))
 
+    def index_path(self, run_dir, finding_id=FINDING_ID):
+        return (Path(run_dir) / 'attribution' / finding_id / 'index.json')
+
+    def index_entries(self, run_dir, finding_id=FINDING_ID):
+        document = read_json(self.index_path(run_dir, finding_id))
+        return {entry['id']: entry for entry in document['records']}
+
+    def write_index_entries(self, run_dir, entries, finding_id=FINDING_ID):
+        if isinstance(entries, dict):
+            entries = list(entries.values())
+        records = sorted((copy.deepcopy(entry) for entry in entries),
+                         key=lambda entry: entry['id'])
+        write_json(self.index_path(run_dir, finding_id), {
+            'version': 1,
+            'records': records,
+        })
+
+    def rebuild_index(self, run_dir, finding_id=FINDING_ID):
+        finding_dir = Path(run_dir) / 'attribution' / finding_id
+        entries = []
+        for path in sorted(finding_dir.glob('*.json')):
+            if path.name == 'index.json':
+                continue
+            entries.append({
+                'id': path.stem,
+                'kind': read_json(path)['kind'],
+                'sha256': sha256(path.read_bytes()),
+            })
+        self.write_index_entries(run_dir, entries, finding_id)
+
     def material_map(self, run_dir, finding_id=FINDING_ID):
         return {item['id']: item['sha256']
                 for item in attribution_store.current_materials(
@@ -437,8 +467,10 @@ class AttributionStoreTest(unittest.TestCase):
                 'version': 4, 'run_id': RUN_ID, 'private_note':
                     marker + SENTINEL,
             })
-            write_json(run_dir / 'attribution' / FINDING_ID / 'ATT-UNRELATED'
-                       '.json', {'body': marker + SENTINEL})
+            self.record_opinion(
+                run_dir, 'EXECUTOR', 'ATT-UNRELATED',
+                owner=('HARNESS' if marker == 'A' else 'TARGET'),
+                private_reason=marker + SENTINEL + ' unrelated reasoning')
             self.record_opinion(
                 run_dir, 'EXECUTOR', 'ATT-EXECUTOR',
                 owner=('TARGET' if marker == 'A' else 'HARNESS'),
@@ -807,7 +839,8 @@ class AttributionStoreTest(unittest.TestCase):
                 attribution_store.record_opinion(run_dir, payload)
         target = self.record_path(run_dir, 'ATT-SECOND')
         self.assertTrue(target.is_file())
-        self.assertEqual(sorted([first['id'] + '.json', target.name]),
+        self.assertEqual(sorted([first['id'] + '.json', target.name,
+                                 attribution_store.INDEX_FILENAME]),
                          sorted(path.name for path in target.parent.iterdir()
                                 if path.name.startswith('.') is False))
         stored = attribution_store.record_opinion(run_dir, payload)
@@ -856,8 +889,9 @@ class AttributionStoreTest(unittest.TestCase):
         self.assertEqual(['ok', 'ok'], [item[0] for item in results])
         self.assertEqual(results[0][1], results[1][1])
         self.assertEqual(
-            1, len(list(self.record_path(
-                run_dir, 'ATT-EXECUTOR').parent.iterdir())))
+            {'ATT-EXECUTOR.json', attribution_store.INDEX_FILENAME},
+            {path.name for path in self.record_path(
+                run_dir, 'ATT-EXECUTOR').parent.iterdir()})
 
     def test_concurrent_conflicting_saves_have_exactly_one_winner(self):
         run_dir = self.new_run('parallel-conflict')
@@ -877,8 +911,9 @@ class AttributionStoreTest(unittest.TestCase):
         self.assertEqual(canonical(stored),
                          self.record_path(run_dir, 'ATT-SAME').read_bytes())
         self.assertEqual(
-            1, len(list(self.record_path(
-                run_dir, 'ATT-SAME').parent.iterdir())))
+            {'ATT-SAME.json', attribution_store.INDEX_FILENAME},
+            {path.name for path in self.record_path(
+                run_dir, 'ATT-SAME').parent.iterdir()})
 
     # -- comparisons ----------------------------------------------------------
 
@@ -1549,6 +1584,20 @@ class AttributionStoreTest(unittest.TestCase):
             run_dir, FINDING_ID, comparison, record_id, actor, created_at,
             decision, rationale, evidence_refs, supersedes, **kwargs)
 
+    def _chain_adjudications(self, run_dir, comparison, decisions):
+        records = []
+        previous = None
+        for index, decision in enumerate(decisions, 1):
+            record = self._adjudicate(
+                run_dir, comparison['id'],
+                record_id='ATT-ADJ-{}'.format(index),
+                decision=decision,
+                rationale='Human decision {}.'.format(index),
+                supersedes=previous)
+            records.append(record)
+            previous = self._record_ref(run_dir, record['id'])
+        return records
+
     def test_status_without_records_is_pending_and_does_not_write(self):
         run_dir = self.new_run('no-records')
         before = sorted(
@@ -2037,9 +2086,9 @@ class AttributionStoreTest(unittest.TestCase):
                         run_dir, FINDING_ID, 'ATT-ADJ-2')['kind'])
 
     def test_removed_or_replaced_bound_records_make_adjudication_stale(self):
-        for label in ('delete-review', 'replace-review', 'delete-comparison',
-                      'replace-comparison', 'delete-predecessor',
-                      'replace-predecessor'):
+        delete_cases = ('delete-review', 'delete-comparison',
+                        'delete-predecessor')
+        for label in delete_cases:
             with self.subTest(change=label):
                 run_dir, _, _, comparison = self._conflict_run(
                     'bound-' + label)
@@ -2052,31 +2101,10 @@ class AttributionStoreTest(unittest.TestCase):
                     supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
                 if label == 'delete-review':
                     self.record_path(run_dir, 'ATT-BLIND').unlink()
-                    expected = 'REVIEW_REF_MISSING'
-                elif label == 'replace-review':
-                    path = self.record_path(run_dir, 'ATT-BLIND')
-                    changed = read_json(path)
-                    changed['public_basis'] = 'Replaced public basis.'
-                    path.write_bytes(canonical(changed))
-                    expected = 'REVIEW_REF_DIGEST_MISMATCH'
                 elif label == 'delete-comparison':
                     self.record_path(run_dir, 'ATT-COMPARE').unlink()
-                    expected = 'COMPARISON_MISSING'
-                elif label == 'replace-comparison':
-                    path = self.record_path(run_dir, 'ATT-COMPARE')
-                    changed = read_json(path)
-                    changed['public_difference'] = 'Replaced difference.'
-                    path.write_bytes(canonical(changed))
-                    expected = 'COMPARISON_DIGEST_MISMATCH'
-                elif label == 'delete-predecessor':
-                    self.record_path(run_dir, 'ATT-ADJ-1').unlink()
-                    expected = 'SUPERSEDES_MISSING'
                 else:
-                    path = self.record_path(run_dir, 'ATT-ADJ-1')
-                    changed = read_json(path)
-                    changed['rationale'] = 'Replaced predecessor rationale.'
-                    path.write_bytes(canonical(changed))
-                    expected = 'SUPERSEDES_DIGEST_MISMATCH'
+                    self.record_path(run_dir, 'ATT-ADJ-1').unlink()
                 status = attribution_store.attribution_status(
                     run_dir, FINDING_ID)
                 self.assertEqual('STALE', status['review_state'])
@@ -2084,9 +2112,40 @@ class AttributionStoreTest(unittest.TestCase):
                 self.assertIsNone(status['confidence'])
                 self.assertIsNone(status['public_basis'])
                 self.assertTrue(status['needs_review'])
-                self.assertIn(expected, status['stale_reason_codes'])
+                self.assertIn('INDEXED_RECORD_MISSING',
+                              status['stale_reason_codes'])
                 for code in status['stale_reason_codes']:
                     self.assertRegex(code, r'^[A-Z_]+$')
+
+        replace_cases = (
+            ('replace-review', 'ATT-BLIND', 'public_basis',
+             'Replaced public basis.'),
+            ('replace-comparison', 'ATT-COMPARE', 'public_difference',
+             'Replaced difference.'),
+            ('replace-predecessor', 'ATT-ADJ-1', 'rationale',
+             'Replaced predecessor rationale.'),
+        )
+        for label, record_id, field, value in replace_cases:
+            with self.subTest(change=label):
+                run_dir, _, _, comparison = self._conflict_run(
+                    'bound-' + label)
+                self._adjudicate(
+                    run_dir, comparison['id'], record_id='ATT-ADJ-1',
+                    decision='TARGET', rationale='First decision.')
+                self._adjudicate(
+                    run_dir, comparison['id'], record_id='ATT-ADJ-2',
+                    decision='HARNESS', rationale='Second decision.',
+                    supersedes=self._record_ref(run_dir, 'ATT-ADJ-1'))
+                path = self.record_path(run_dir, record_id)
+                changed = read_json(path)
+                changed[field] = value
+                path.write_bytes(canonical(changed))
+                self.assertError(
+                    'STATE_CONFLICT', attribution_store.attribution_status,
+                    run_dir, FINDING_ID)
+                self.assertError(
+                    'STATE_CONFLICT', attribution_store.load_record,
+                    run_dir, FINDING_ID, record_id)
 
     def test_unrelated_changes_do_not_affect_the_adjudicated_status(self):
         run_dir, _, _, comparison = self._conflict_run('unrelated-decision')
@@ -2294,6 +2353,7 @@ class AttributionStoreTest(unittest.TestCase):
         changed['dependencies'].append(
             {'id': 'ATT-ADJ-2', 'sha256': 'a' * 64})
         path.write_bytes(canonical(changed))
+        self.rebuild_index(run_dir)
         self.assertError(
             'STATE_CONFLICT', attribution_store.load_record,
             run_dir, FINDING_ID, 'ATT-ADJ-2')
@@ -2301,6 +2361,7 @@ class AttributionStoreTest(unittest.TestCase):
             'STATE_CONFLICT', attribution_store.attribution_status,
             run_dir, FINDING_ID)
         path.write_bytes(saved_second)
+        self.rebuild_index(run_dir)
         # Rewriting the older record so the two records supersede each other
         # creates a cycle that status must report rather than pick a winner.
         path_one = self.record_path(run_dir, 'ATT-ADJ-1')
@@ -2311,16 +2372,19 @@ class AttributionStoreTest(unittest.TestCase):
             self._record_ref(run_dir, 'ATT-ADJ-2'))
         changed['dependencies'].sort(key=lambda item: item['id'])
         path_one.write_bytes(canonical(changed))
+        self.rebuild_index(run_dir)
         self.assertError(
             'STATE_CONFLICT', attribution_store.attribution_status,
             run_dir, FINDING_ID)
         path_one.write_bytes(saved_first)
+        self.rebuild_index(run_dir)
         # A second unsuperseded record is ambiguous, never chosen by time.
         fork = read_json(path)
         fork['id'] = 'ATT-ADJ-3'
         fork['supersedes'] = self._record_ref(run_dir, 'ATT-ADJ-1')
         fork['rationale'] = 'Forked decision.'
         self.record_path(run_dir, 'ATT-ADJ-3').write_bytes(canonical(fork))
+        self.rebuild_index(run_dir)
         self.assertError(
             'STATE_CONFLICT', attribution_store.attribution_status,
             run_dir, FINDING_ID)
@@ -2417,6 +2481,246 @@ class AttributionStoreTest(unittest.TestCase):
         self.assertFalse(status['needs_review'])
         self.assertFalse(status['unresolved'])
         self.assertEqual([], status['stale_reason_codes'])
+
+    # -- durable attribution index --------------------------------------------
+
+    def test_index_manifest_lists_sorted_records_with_exact_digests(self):
+        run_dir = self.new_run('index-manifest')
+        attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-Z'))
+        attribution_store.record_opinion(
+            run_dir, self.opinion('BLIND', 'ATT-A', owner='HARNESS'))
+        path = self.index_path(run_dir)
+        self.assertTrue(path.is_file())
+        document = read_json(path)
+        self.assertEqual({'version', 'records'}, set(document))
+        self.assertEqual(1, document['version'])
+        self.assertEqual(['ATT-A', 'ATT-Z'],
+                         [entry['id'] for entry in document['records']])
+        for entry in document['records']:
+            record_path = self.record_path(run_dir, entry['id'])
+            record = read_json(record_path)
+            self.assertEqual({'id', 'kind', 'sha256'}, set(entry))
+            self.assertEqual(record['kind'], entry['kind'])
+            self.assertEqual(sha256(record_path.read_bytes()),
+                             entry['sha256'])
+        self.assertEqual(canonical(document), path.read_bytes())
+
+    def test_index_publish_failure_is_repaired_by_identical_retry(self):
+        run_dir = self.new_run('index-retry')
+        attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-FIRST'))
+        payload = self.opinion('EXECUTOR', 'ATT-SECOND')
+        with mock.patch.object(attribution_store, '_write_index',
+                               side_effect=OSError('synthetic index failure')):
+            with self.assertRaises(OSError):
+                attribution_store.record_opinion(run_dir, payload)
+        target = self.record_path(run_dir, 'ATT-SECOND')
+        self.assertTrue(target.is_file())
+        self.assertEqual({'ATT-FIRST'}, set(self.index_entries(run_dir)))
+        stored = attribution_store.record_opinion(run_dir, payload)
+        self.assertEqual('ATT-SECOND', stored['id'])
+        entries = self.index_entries(run_dir)
+        self.assertEqual({'ATT-FIRST', 'ATT-SECOND'}, set(entries))
+        self.assertEqual(sha256(target.read_bytes()),
+                         entries['ATT-SECOND']['sha256'])
+        self.assertEqual(canonical(read_json(self.index_path(run_dir))),
+                         self.index_path(run_dir).read_bytes())
+
+    def test_missing_index_with_existing_records_fails_closed_and_retry_repairs(
+            self):
+        run_dir = self.new_run('missing-index')
+        payload = self.opinion('EXECUTOR', 'ATT-ONLY')
+        attribution_store.record_opinion(run_dir, payload)
+        self.index_path(run_dir).unlink()
+        self.assertError('STATE_CONFLICT', attribution_store.attribution_status,
+                         run_dir, FINDING_ID)
+        self.assertError('STATE_CONFLICT', attribution_store.load_record,
+                         run_dir, FINDING_ID, 'ATT-ONLY')
+        stored = attribution_store.record_opinion(run_dir, payload)
+        self.assertEqual('ATT-ONLY', stored['id'])
+        self.assertEqual({'ATT-ONLY'}, set(self.index_entries(run_dir)))
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('PENDING', status['review_state'])
+
+    def test_deleted_sole_adjudication_is_stale_without_opinion_fallback(self):
+        run_dir = self.new_run('deleted-sole-adjudication')
+        executor = attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-EXECUTOR',
+                                  owner='TARGET', confidence='HIGH',
+                                  public_basis='executor basis'))
+        blind = attribution_store.record_opinion(
+            run_dir, self.opinion('BLIND', 'ATT-BLIND',
+                                  owner='TARGET', confidence='HIGH',
+                                  public_basis='blind basis'))
+        comparison = attribution_store.create_comparison(
+            run_dir, FINDING_ID, executor['id'], blind['id'],
+            record_id='ATT-COMPARE', actor='host', created_at=CREATED)
+        self._adjudicate(
+            run_dir, comparison['id'], record_id='ATT-ADJ',
+            decision='HARNESS', rationale='The human overrode agreement.')
+        self.assertEqual(
+            'ADJUDICATED',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        self.record_path(run_dir, 'ATT-ADJ').unlink()
+        self.assertIn('ATT-ADJ', self.index_entries(run_dir))
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('STALE', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertIsNone(status['public_basis'])
+        self.assertFalse(status['human_pending'])
+        self.assertTrue(status['needs_review'])
+        self.assertFalse(status['unresolved'])
+        self.assertIn('INDEXED_RECORD_MISSING',
+                      status['stale_reason_codes'])
+        self.assertError(
+            'MISSING_MATERIAL', attribution_store.load_record,
+            run_dir, FINDING_ID, 'ATT-ADJ')
+
+    def test_deleted_adjudication_head_does_not_fall_back_to_predecessor(self):
+        run_dir, _, _, comparison = self._conflict_run('deleted-head')
+        self._chain_adjudications(
+            run_dir, comparison, ['TARGET', 'HARNESS'])
+        self.assertEqual(
+            'HARNESS',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['current_owner'])
+        self.record_path(run_dir, 'ATT-ADJ-2').unlink()
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('STALE', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertIsNone(status['public_basis'])
+        self.assertTrue(status['needs_review'])
+        self.assertIn('INDEXED_RECORD_MISSING',
+                      status['stale_reason_codes'])
+        self.assertTrue(
+            self.record_path(run_dir, 'ATT-ADJ-1').is_file())
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.load_record,
+            run_dir, FINDING_ID, 'ATT-ADJ-1')
+
+    def test_deleted_older_chain_member_with_coherent_index_is_stale(self):
+        run_dir, _, _, comparison = self._conflict_run('deleted-intermediate')
+        self._chain_adjudications(
+            run_dir, comparison,
+            ['TARGET', 'HARNESS', 'TARGET', 'HARNESS'])
+        self.assertEqual(
+            'ADJUDICATED',
+            attribution_store.attribution_status(
+                run_dir, FINDING_ID)['review_state'])
+        entries = self.index_entries(run_dir)
+        self.record_path(run_dir, 'ATT-ADJ-2').unlink()
+        del entries['ATT-ADJ-2']
+        self.write_index_entries(run_dir, entries)
+        # The current head still directly references its intact predecessor;
+        # only recursion through that predecessor finds the missing link.
+        self.assertTrue(
+            self.record_path(run_dir, 'ATT-ADJ-3').is_file())
+        self.assertTrue(
+            self.record_path(run_dir, 'ATT-ADJ-4').is_file())
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('STALE', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertIsNone(status['public_basis'])
+        self.assertTrue(status['needs_review'])
+        self.assertIn('SUPERSEDES_MISSING', status['stale_reason_codes'])
+
+    def test_replaced_older_chain_member_with_coherent_index_is_stale(self):
+        run_dir, _, _, comparison = self._conflict_run('replaced-intermediate')
+        self._chain_adjudications(
+            run_dir, comparison,
+            ['TARGET', 'HARNESS', 'TARGET', 'HARNESS'])
+        path = self.record_path(run_dir, 'ATT-ADJ-2')
+        changed = read_json(path)
+        changed['rationale'] = 'Replaced intermediate rationale.'
+        path.write_bytes(canonical(changed))
+        entries = self.index_entries(run_dir)
+        entries['ATT-ADJ-2']['sha256'] = sha256(path.read_bytes())
+        self.write_index_entries(run_dir, entries)
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('STALE', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertIsNone(status['public_basis'])
+        self.assertIn('SUPERSEDES_DIGEST_MISMATCH',
+                      status['stale_reason_codes'])
+
+    def test_non_adjudication_predecessor_with_coherent_index_is_stale(self):
+        run_dir, _, _, comparison = self._conflict_run('wrong-predecessor-kind')
+        self._chain_adjudications(run_dir, comparison, ['TARGET', 'HARNESS'])
+        attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-EXTRA'))
+        path = self.record_path(run_dir, 'ATT-ADJ-2')
+        changed = read_json(path)
+        changed['supersedes'] = self._record_ref(run_dir, 'ATT-EXTRA')
+        changed['dependencies'] = [
+            item for item in changed['dependencies']
+            if item['id'] != 'ATT-ADJ-1']
+        changed['dependencies'].append(
+            self._record_ref(run_dir, 'ATT-EXTRA'))
+        changed['dependencies'].sort(key=lambda item: item['id'])
+        path.write_bytes(canonical(changed))
+        self.rebuild_index(run_dir)
+        status = attribution_store.attribution_status(run_dir, FINDING_ID)
+        self.assertEqual('STALE', status['review_state'])
+        self.assertIsNone(status['current_owner'])
+        self.assertIsNone(status['confidence'])
+        self.assertIsNone(status['public_basis'])
+        self.assertIn('SUPERSEDES_KIND', status['stale_reason_codes'])
+
+    def test_index_digest_kind_and_corruption_fail_closed(self):
+        cases = ('record-digest', 'index-digest', 'index-kind',
+                 'corrupt-index', 'index-version', 'index-unsorted')
+        for label in cases:
+            with self.subTest(case=label):
+                run_dir = self.new_run('index-corrupt-' + label)
+                attribution_store.record_opinion(
+                    run_dir, self.opinion('EXECUTOR', 'ATT-Z'))
+                attribution_store.record_opinion(
+                    run_dir, self.opinion('BLIND', 'ATT-A', owner='HARNESS'))
+                if label == 'record-digest':
+                    path = self.record_path(run_dir, 'ATT-Z')
+                    changed = read_json(path)
+                    changed['public_basis'] = 'Replaced record bytes.'
+                    path.write_bytes(canonical(changed))
+                else:
+                    path = self.index_path(run_dir)
+                    document = read_json(path)
+                    if label == 'index-digest':
+                        document['records'][0]['sha256'] = 'f' * 64
+                    elif label == 'index-kind':
+                        document['records'][0]['kind'] = (
+                            'EXECUTOR'
+                            if document['records'][0]['kind'] == 'BLIND'
+                            else 'BLIND')
+                    elif label == 'index-version':
+                        document['version'] = 2
+                    elif label == 'index-unsorted':
+                        document['records'].reverse()
+                    if label == 'corrupt-index':
+                        path.write_text('{broken', encoding='utf-8')
+                    else:
+                        write_json(path, document)
+                self.assertError(
+                    'STATE_CONFLICT', attribution_store.attribution_status,
+                    run_dir, FINDING_ID)
+
+    def test_corrupt_index_blocks_new_publish_without_leaving_a_record(self):
+        run_dir = self.new_run('index-blocks-publish')
+        attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-ONE'))
+        document = read_json(self.index_path(run_dir))
+        document['records'][0]['sha256'] = 'f' * 64
+        write_json(self.index_path(run_dir), document)
+        self.assertError(
+            'STATE_CONFLICT', attribution_store.record_opinion,
+            run_dir, self.opinion('EXECUTOR', 'ATT-TWO'))
+        self.assertFalse(self.record_path(run_dir, 'ATT-TWO').exists())
+        self.assertNotIn('ATT-TWO', self.index_entries(run_dir))
 
 
 if __name__ == '__main__':

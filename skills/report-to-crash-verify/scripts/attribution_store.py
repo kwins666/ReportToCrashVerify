@@ -122,7 +122,8 @@ review_refs=None, dependencies=None)`` /
     ``COMPARISON_DIGEST_MISMATCH``, ``COMPARISON_KIND``,
     ``COMPARISON_OPINIONS_MISMATCH``, ``COMPARISON_STALE``,
     ``SUPERSEDES_MISSING``, ``SUPERSEDES_DIGEST_MISMATCH``,
-    ``SUPERSEDES_KIND`` and ``DEPENDENCIES_CHANGED``.
+    ``SUPERSEDES_KIND``, ``DEPENDENCIES_CHANGED`` and
+    ``INDEXED_RECORD_MISSING``.
 
     For ``AGREED`` and the two-opinion ``UNDETERMINED`` state the public
     summary is deterministic: confidence is the lower opinion confidence
@@ -141,6 +142,30 @@ review_refs=None, dependencies=None)`` /
     stored record may be stale with respect to the current material snapshot;
     loading never re-anchors it.
 
+Durable index
+-------------
+Every finding with attribution records also has an ``index.json`` in its
+attribution directory, containing only ``version: 1`` and a sorted
+``records`` list of exact ``{id, kind, sha256}`` entries.  The index is
+authoritative for which records exist: after each successful record publish
+(and on an identical retry) it is atomically replaced under the same
+workspace lock using a flushed, fsynced temporary file and a directory
+fsync.  A successful publish or identical retry also repairs a missing or
+incomplete index from the valid record files.  Missing indexed records make
+``attribution_status`` return ``STALE`` with no fallback, including a
+deleted adjudication head or sole adjudication.  Indexed raw digest/kind
+mismatches and corrupt, non-canonical or invalid index documents fail
+closed with ``CommandError``.  A workspace with neither an index nor any
+records is the legacy empty state and remains ``PENDING``.  ``load_record``
+verifies the requested record's index entry, digest and kind.
+
+Every ``supersedes`` link in the stored adjudication history is validated,
+not only the head's direct predecessor: deletion, replacement, digest/kind
+mismatch or a missing predecessor at any older chain member makes a
+coherent status ``STALE``.  Cycles, forks and multiple structural heads
+remain hard ``STATE_CONFLICT`` failures, and head selection never uses
+timestamps.
+
 Locking and durability
 ----------------------
 Only the public write operations ``record_opinion``,
@@ -156,8 +181,9 @@ are fsynced, and a retry removes leftover temporary files before publishing.
 An identical retry re-fsyncs the record and attribution directories before
 returning the stored record; the same id with different bytes is a
 ``STATE_CONFLICT``.  A failure before publication leaves no temporary file.
-A failure after ``os.link`` (for example the directory fsync) leaves the
-complete published record in place, so an identical retry recovers it.
+A failure after ``os.link`` (for example the directory fsync or index
+replacement) leaves the complete published record in place, so an identical
+retry recovers it and repairs the index.
 """
 
 from __future__ import annotations
@@ -201,14 +227,19 @@ RECORD_FILENAME = 'record.json'
 MANIFEST_FILENAME = 'manifest.json'
 FINDING_FILENAME = 'finding.json'
 VERDICT_FILENAME = 'verdict.json'
+INDEX_FILENAME = 'index.json'
 
 VERSION = 1
+INDEX_VERSION = 1
 ANONYMOUS_FINDING_ID = 'anonymous-finding-0001'
 CONFIDENCE_VALUES = frozenset(('LOW', 'MEDIUM', 'HIGH'))
 OPINION_KINDS = frozenset(('EXECUTOR', 'BLIND'))
 RECORD_KINDS = frozenset(
     ('EXECUTOR', 'BLIND', 'COMPARISON', 'ADJUDICATION'))
 REVIEW_STATES = attribution.REVIEW_STATES
+INDEX_FIELDS = frozenset(('version', 'records'))
+INDEX_ENTRY_FIELDS = frozenset(('id', 'kind', 'sha256'))
+RESERVED_RECORD_IDS = frozenset(('index',))
 
 _common_fields = (
     'version', 'id', 'run_id', 'finding_id', 'kind', 'created_at',
@@ -321,7 +352,8 @@ def _check_finding_record_id(finding_id):
 
 def _check_record_id(record_id):
     if (not isinstance(record_id, str)
-            or RECORD_ID_RE.fullmatch(record_id) is None):
+            or RECORD_ID_RE.fullmatch(record_id) is None
+            or record_id in RESERVED_RECORD_IDS):
         _bad('attribution record id is invalid')
 
 
@@ -1262,9 +1294,209 @@ def _load_record_bytes(run_dir, finding_id, record_id):
     return record, raw
 
 
+# -- durable per-finding index ------------------------------------------------
+
+def _index_path(finding_dir):
+    return Path(finding_dir) / INDEX_FILENAME
+
+
+def _validate_index_document(document):
+    """Return the ID -> entry map for a well-formed index document."""
+    if (not isinstance(document, Mapping)
+            or set(document) != set(INDEX_FIELDS)):
+        _conflict('attribution index has an invalid shape')
+    if (type(document.get('version')) is not int
+            or document['version'] != INDEX_VERSION):
+        _conflict('attribution index has an unsupported version')
+    records = document.get('records')
+    if not isinstance(records, list):
+        _conflict('attribution index records are not a list')
+    entries = {}
+    last_id = None
+    for entry in records:
+        if (not isinstance(entry, Mapping)
+                or set(entry) != set(INDEX_ENTRY_FIELDS)):
+            _conflict('attribution index contains a malformed record entry')
+        record_id = entry.get('id')
+        kind = entry.get('kind')
+        digest = entry.get('sha256')
+        if (not isinstance(record_id, str)
+                or RECORD_ID_RE.fullmatch(record_id) is None
+                or record_id in RESERVED_RECORD_IDS):
+            _conflict('attribution index contains an invalid record id')
+        if last_id is not None and record_id <= last_id:
+            _conflict('attribution index records are not sorted unique ids')
+        last_id = record_id
+        if not isinstance(kind, str) or kind not in RECORD_KINDS:
+            _conflict('attribution index contains an unknown record kind')
+        if not isinstance(digest, str) or HEX64_RE.fullmatch(digest) is None:
+            _conflict('attribution index contains an invalid record digest')
+        entries[record_id] = {
+            'id': record_id,
+            'kind': kind,
+            'sha256': digest,
+        }
+    return entries
+
+
+def _read_index(finding_dir):
+    """Return indexed entries, None when absent, or fail closed when corrupt."""
+    raw = _optional_regular_file(_index_path(finding_dir))
+    if raw is None:
+        return None
+    try:
+        document = _parse_json(raw)
+        canonical = state._serialize(document)
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        _conflict('attribution index is not canonical JSON')
+    if canonical != raw:
+        _conflict('attribution index bytes are not canonical')
+    return _validate_index_document(document)
+
+
+def _record_file_ids(finding_dir):
+    """Return stored record ids, excluding the index and hidden temp files."""
+    record_ids = []
+    for entry in _scandir_sorted(
+            finding_dir, 'attribution storage directory is unreadable'):
+        if entry.name == INDEX_FILENAME:
+            continue
+        if entry.name.startswith('.') and entry.name.endswith('.tmp'):
+            continue
+        if entry.name.startswith('.') or not entry.name.endswith('.json'):
+            _conflict('attribution storage contains an unexpected file')
+        record_id = entry.name[:-len('.json')]
+        if (RECORD_ID_RE.fullmatch(record_id) is None
+                or record_id in RESERVED_RECORD_IDS):
+            _conflict('attribution storage contains an invalid record file')
+        record_ids.append(record_id)
+    return record_ids
+
+
+def _write_index(finding_dir, entries):
+    """Atomically replace one finding's canonical durable index."""
+    document = {
+        'version': INDEX_VERSION,
+        'records': [entries[key] for key in sorted(entries)],
+    }
+    raw = state._serialize(document)
+    path = _index_path(finding_dir)
+    info = _lstat_or_none(path)
+    if info is not None and (
+            stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)):
+        _conflict('attribution index path is not a regular file')
+    descriptor, temp_name = tempfile.mkstemp(
+        prefix='.index.', suffix='.tmp', dir=str(finding_dir))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temp_path), str(path))
+        _fsync_directory(finding_dir)
+    finally:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _index_entries_for_records(records):
+    entries = {}
+    for record_id in sorted(records):
+        record, raw = records[record_id]
+        entries[record_id] = {
+            'id': record_id,
+            'kind': record['kind'],
+            'sha256': hashlib.sha256(raw).hexdigest(),
+        }
+    return entries
+
+
+def _check_existing_index(existing, entries):
+    if existing is not None:
+        for record_id, entry in existing.items():
+            actual = entries.get(record_id)
+            if actual is None:
+                _conflict('an indexed attribution record is missing')
+            if (actual['sha256'] != entry['sha256']
+                    or actual['kind'] != entry['kind']):
+                _conflict('an indexed attribution record does not match '
+                          'the durable index')
+
+
+def _update_index_after_publish(run_dir, finding_id, finding_dir):
+    """Rewrite the index after a successful publish, repairing partial state."""
+    records = _load_attribution_records(run_dir, finding_id)
+    entries = _index_entries_for_records(records)
+    existing = _read_index(finding_dir)
+    _check_existing_index(existing, entries)
+    _write_index(finding_dir, entries)
+
+
+def _load_indexed_records(run_dir, finding_id):
+    """Return ``(records, missing_ids)`` from the authoritative durable index."""
+    run_dir = Path(run_dir)
+    _check_finding_id(finding_id)
+    attribution_root = run_dir / ATTRIBUTION_DIRNAME
+    if not _dir_is_safe(attribution_root):
+        return {}, []
+    finding_dir = attribution_root / finding_id
+    if not _dir_is_safe(finding_dir):
+        return {}, []
+    _reject_unsafe_entries(finding_dir)
+    file_ids = set(_record_file_ids(finding_dir))
+    entries = _read_index(finding_dir)
+    if entries is None:
+        if not file_ids:
+            # Old workspace with no attribution records and no index.
+            return {}, []
+        _conflict('attribution index is missing for existing records')
+    missing = [record_id for record_id in sorted(entries)
+               if record_id not in file_ids]
+    records = {}
+    for record_id in sorted(entries):
+        if record_id not in file_ids:
+            continue
+        entry = entries[record_id]
+        path = Path(finding_dir) / (record_id + '.json')
+        raw = _read_regular_file(path, 'attribution record is missing')
+        if hashlib.sha256(raw).hexdigest() != entry['sha256']:
+            _conflict('an indexed attribution record digest does not match '
+                      'the durable index')
+        record, checked_raw = _load_record_bytes(
+            run_dir, finding_id, record_id)
+        if hashlib.sha256(checked_raw).hexdigest() != entry['sha256']:
+            _conflict('an indexed attribution record digest does not match '
+                      'the durable index')
+        if record.get('kind') != entry['kind']:
+            _conflict('an indexed attribution record kind does not match '
+                      'the durable index')
+        records[record_id] = (record, checked_raw)
+    extras = file_ids - set(entries)
+    if extras:
+        _conflict('attribution index is missing a stored record')
+    return records, missing
+
+
 def load_record(run_dir, finding_id, record_id):
     """Load and re-validate one immutable attribution record."""
-    record, _ = _load_record_bytes(run_dir, finding_id, record_id)
+    record, raw = _load_record_bytes(run_dir, finding_id, record_id)
+    finding_dir = _attribution_finding_dir(
+        Path(run_dir), finding_id, create=False)
+    entries = _read_index(finding_dir)
+    if entries is None:
+        _conflict('attribution index is missing for existing records')
+    entry = entries.get(record_id)
+    if entry is None:
+        _conflict('attribution record is not listed in the durable index')
+    if (entry['sha256'] != hashlib.sha256(raw).hexdigest()
+            or entry['kind'] != record.get('kind')):
+        _conflict('attribution record does not match its durable index entry')
+    _, missing = _load_indexed_records(Path(run_dir), finding_id)
+    if missing:
+        _conflict('an indexed attribution record is missing')
     return record
 
 
@@ -1282,31 +1514,44 @@ def _load_attribution_records(run_dir, finding_id):
         return {}
     _reject_unsafe_entries(finding_dir)
     records = {}
-    for entry in _scandir_sorted(
-            finding_dir, 'attribution storage directory is unreadable'):
-        if entry.name.startswith('.') and entry.name.endswith('.tmp'):
-            # A read-only status call never edits the workspace.  Leftover
-            # temporary files only denote an interrupted publisher and are
-            # not attribution records.
-            continue
-        if entry.name.startswith('.') or not entry.name.endswith('.json'):
-            _conflict('attribution storage contains an unexpected file')
-        record_id = entry.name[:-len('.json')]
-        if RECORD_ID_RE.fullmatch(record_id) is None:
-            _conflict('attribution storage contains an invalid record file')
+    for record_id in _record_file_ids(finding_dir):
         records[record_id] = _load_record_bytes(
             run_dir, finding_id, record_id)
     return records
 
 
-def _adjudication_head(records):
+def _adjudication_chain_link_reasons(records):
+    """Validate every ``supersedes`` link, not only the head's direct link."""
+    reasons = set()
+    for record_id in sorted(records):
+        record, _ = records[record_id]
+        if record.get('kind') != 'ADJUDICATION':
+            continue
+        supersedes = record.get('supersedes')
+        if supersedes is None:
+            continue
+        entry = records.get(supersedes.get('id'))
+        if entry is None:
+            reasons.add('SUPERSEDES_MISSING')
+            continue
+        predecessor, predecessor_raw = entry
+        if (hashlib.sha256(predecessor_raw).hexdigest()
+                != supersedes.get('sha256')):
+            reasons.add('SUPERSEDES_DIGEST_MISMATCH')
+        if predecessor.get('kind') != 'ADJUDICATION':
+            reasons.add('SUPERSEDES_KIND')
+    return reasons
+
+
+def _adjudication_head(records, *, allow_broken=False):
     """Return the unique structural chain head as ``(id, record, raw)``.
 
     A supersedes link names its predecessor.  Missing predecessors are left
     for freshness validation to classify as STALE (deletion or cross-finding
-    is never treated as valid history); cycles, forks and multiple
-    unsuperseded heads are structural corruption and fail closed.  File
-    timestamps never participate in head selection.
+    is never treated as valid history); cycles and forks are structural
+    corruption and fail closed.  With ``allow_broken`` a split chain arising
+    from a missing/digest/kind-broken link returns ``None`` for the caller to
+    report ``STALE``.  File timestamps never participate in head selection.
     """
     adjudications = {
         record_id: value for record_id, value in records.items()
@@ -1324,8 +1569,6 @@ def _adjudication_head(records):
         predecessor = supersedes.get('id')
         if predecessor == record_id:
             _conflict('an adjudication supersedes itself')
-        if predecessor in records and predecessor not in adjudications:
-            _conflict('an adjudication supersedes a non-adjudication record')
         if predecessor in adjudications:
             parents[record_id] = predecessor
             children[predecessor].append(record_id)
@@ -1350,6 +1593,11 @@ def _adjudication_head(records):
     }
     heads = [record_id for record_id in adjudications
              if record_id not in superseded]
+    if (len(heads) > 1 and allow_broken
+            and _adjudication_chain_link_reasons(records)):
+        # A broken earlier link can split one historical chain into several
+        # apparent roots.  That is STALE history, not a fork to pick from.
+        return None
     if len(heads) != 1:
         _conflict('attribution has more than one adjudication chain head')
     head_id = heads[0]
@@ -1400,6 +1648,9 @@ def _comparison_opinions_if_current(comparison, records, materials_map):
 def _adjudication_stale_reasons(head, records, materials_map):
     """Return safe reason codes when a head no longer binds current context."""
     reasons = set()
+    # Walk every historical link as well as the head's direct predecessor.
+    # A deleted/replaced older member must never leave the head looking fresh.
+    reasons.update(_adjudication_chain_link_reasons(records))
     bound = _dependency_map(head.get('dependencies', []))
     bound_material_ids = {
         key for key in bound if '/' in key
@@ -1455,16 +1706,9 @@ def _adjudication_stale_reasons(head, records, materials_map):
     supersedes = head.get('supersedes')
     if supersedes is not None:
         entry = records.get(supersedes['id'])
-        if entry is None:
-            reasons.add('SUPERSEDES_MISSING')
-        else:
-            predecessor, predecessor_raw = entry
-            actual_digest = hashlib.sha256(predecessor_raw).hexdigest()
-            expected[supersedes['id']] = actual_digest
-            if actual_digest != supersedes['sha256']:
-                reasons.add('SUPERSEDES_DIGEST_MISMATCH')
-            if predecessor.get('kind') != 'ADJUDICATION':
-                reasons.add('SUPERSEDES_KIND')
+        if entry is not None:
+            expected[supersedes['id']] = hashlib.sha256(
+                entry[1]).hexdigest()
     if not attribution.is_current(bound, expected):
         reasons.add('DEPENDENCIES_CHANGED')
     return sorted(reasons)
@@ -1499,19 +1743,51 @@ def _status_result(finding_id, review_state, **fields):
 def attribution_status(run_dir, finding_id):
     """Return the derived, read-only attribution status for one finding.
 
-    No lock is acquired and no file is written.  Every stored attribution
-    record is re-validated through the immutable-record loader, so a corrupt
-    record or material snapshot raises ``CommandError`` instead of being
-    skipped.  A stale adjudication yields ``STALE`` with no owner or public
-    basis and never falls back to a predecessor or the original opinions.
+    No lock is acquired and no file is written.  The durable index is
+    authoritative: a missing indexed record yields ``STALE`` with no owner or
+    public basis and never falls back; index-digest/kind mismatches, corrupt
+    records or material snapshots raise ``CommandError``.  Every stored
+    record and every historical supersedes link is re-validated, and a stale
+    adjudication never falls back to a predecessor or the original opinions.
     """
     run_dir = Path(run_dir)
     _check_finding_id(finding_id)
     _validate_material_documents(run_dir, finding_id)
     materials = current_materials(run_dir, finding_id)
     materials_map = _dependency_map(materials)
-    records = _load_attribution_records(run_dir, finding_id)
-    head = _adjudication_head(records)
+    records, missing = _load_indexed_records(run_dir, finding_id)
+    if missing:
+        return _status_result(
+            finding_id, 'STALE',
+            current_owner=None,
+            confidence=None,
+            public_basis=None,
+            comparison_ref=None,
+            adjudication_ref=None,
+            public_difference=None,
+            disagreement_fields=[],
+            human_pending=False,
+            needs_review=True,
+            unresolved=False,
+            stale_reason_codes=['INDEXED_RECORD_MISSING'],
+        )
+    link_reasons = _adjudication_chain_link_reasons(records)
+    head = _adjudication_head(records, allow_broken=True)
+    if head is None and link_reasons:
+        return _status_result(
+            finding_id, 'STALE',
+            current_owner=None,
+            confidence=None,
+            public_basis=None,
+            comparison_ref=None,
+            adjudication_ref=None,
+            public_difference=None,
+            disagreement_fields=[],
+            human_pending=False,
+            needs_review=True,
+            unresolved=False,
+            stale_reason_codes=sorted(link_reasons),
+        )
 
     if head is not None:
         head_id, head_record, head_raw = head
@@ -1652,9 +1928,16 @@ def _publish_record(run_dir, finding_id, record_id, candidate):
             # An identical retry must re-establish directory durability rather
             # than returning before any fsync.
             _sync_published_record(run_dir, finding_dir)
+            _update_index_after_publish(run_dir, finding_id, finding_dir)
             return candidate
         _conflict('an attribution record with this id already has different '
                   'content')
+
+    existing_index = _read_index(finding_dir)
+    if existing_index is not None:
+        existing_records = _load_attribution_records(run_dir, finding_id)
+        _check_existing_index(
+            existing_index, _index_entries_for_records(existing_records))
 
     descriptor, temp_name = tempfile.mkstemp(
         prefix='.{}.'.format(record_id), suffix='.tmp',
@@ -1675,9 +1958,11 @@ def _publish_record(run_dir, finding_id, record_id, candidate):
                           'has different content')
             temp_path.unlink(missing_ok=True)
             _sync_published_record(run_dir, finding_dir)
+            _update_index_after_publish(run_dir, finding_id, finding_dir)
             return candidate
         temp_path.unlink()
         _sync_published_record(run_dir, finding_dir)
+        _update_index_after_publish(run_dir, finding_id, finding_dir)
         return candidate
     finally:
         try:
@@ -1929,6 +2214,8 @@ def _adjudication_candidate(run_dir, finding_id, comparison, record_id,
                  'the current material')
 
     records = _load_attribution_records(run_dir, finding_id)
+    if _adjudication_chain_link_reasons(records):
+        _conflict('the adjudication chain is broken or no longer current')
     entry = records.get(comparison_id)
     if entry is None:
         _missing('attribution record is missing')
@@ -2064,6 +2351,8 @@ def create_adjudication(
 
 __all__ = [
     'ANONYMOUS_FINDING_ID',
+    'INDEX_FILENAME',
+    'INDEX_VERSION',
     'REVIEW_STATES',
     'attribution_status',
     'blind_bundle',

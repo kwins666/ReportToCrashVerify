@@ -6,6 +6,12 @@ approval for real execution.** This record closes the 13 findings from the
 not replace the real Docker, controller, installation, browser or
 fresh-session gates below.
 
+> **2026-12-21 scope update:** the offline 13-finding record below is retained
+> as the historical 2026-12-20 baseline. A separately authorized developer-side
+> [case-001 debug-ASan and attribution follow-up](acceptance-v0.3-case001.md)
+> is now recorded. It changes neither the no-release decision nor the remaining
+> NOT_RUN gates.
+
 ## Baseline and result
 
 - Reviewed baseline: `93d6cb5`; reviewed report: six P0 findings (01–06) and

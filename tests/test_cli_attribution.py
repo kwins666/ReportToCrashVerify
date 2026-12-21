@@ -527,6 +527,44 @@ class AttributionCliTest(unittest.TestCase):
             [item['finding_id'] for item in valid['data']['findings']],
             ['FIND-001'])
 
+    def test_permission_error_is_isolated_as_io_error_preserving_valid(self):
+        self.pair('FIND-001', 'TARGET', 'TARGET')
+        self.pair('FIND-002', 'TARGET', 'HARNESS')
+        denied = (self.run_dir / 'attribution' / 'FIND-002'
+                  / 'ATT-COMPARE-2.json')
+        denied.chmod(0)
+        self.addCleanup(denied.chmod, 0o600)
+        try:
+            denied.read_bytes()
+        except PermissionError:
+            pass
+        else:
+            self.skipTest('platform does not enforce chmod-000 read denial')
+
+        reply = self.attr('status', code=4)
+        self.assertFalse(reply['success'])
+        self.assertEqual(reply['errors'], [{
+            'code': 'IO_ERROR',
+            'message': 'attribution status could not be read',
+        }])
+        data = reply['data']
+        items = self.status_by_id(reply)
+        self.assertIn('FIND-001', items)
+        self.assertEqual(items['FIND-001']['review_state'], 'AGREED')
+        self.assertNotIn('FIND-002', items)
+        self.assertEqual(
+            [item['finding_id'] for item in data['findings']],
+            ['FIND-001', 'FIND-003', 'FIND-004', 'FIND-005'])
+        self.assertEqual(data['errors'], [{
+            'finding_id': 'FIND-002',
+            'code': 'IO_ERROR',
+            'message': 'attribution status could not be read',
+        }])
+        self.assertEqual(data['counts']['findings'], 4)
+        self.assertEqual(data['counts']['errors'], 1)
+        valid = self.attr('status', '--finding', 'FIND-001')
+        self.assertEqual(valid['errors'], [])
+
     def test_record_rejects_adjudication_and_malformed_or_unbounded_input(self):
         adjudication_like = self.opinion_document(
             'FIND-001', 'ADJUDICATION', 'TARGET', 'NOT-AN-ADJUDICATION')
@@ -540,6 +578,12 @@ class AttributionCliTest(unittest.TestCase):
         path.write_text('{"version": 1, "owner": NaN}', encoding='utf-8')
         rejected = self.attr(
             'record', '--finding', 'FIND-001', '--file', str(path), code=2)
+        self.assertEqual(
+            rejected['errors'][0]['code'], 'BAD_ARGUMENTS')
+
+        nul_path = str(self.root / 'nul\u0000name.json')
+        rejected = self.attr(
+            'record', '--finding', 'FIND-001', '--file', nul_path, code=2)
         self.assertEqual(
             rejected['errors'][0]['code'], 'BAD_ARGUMENTS')
 

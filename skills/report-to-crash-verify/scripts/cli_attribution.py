@@ -19,9 +19,9 @@ references and computes every status.  In particular:
 * ``attribution_overview`` is strictly read-only and acquires no lock.  It
   enumerates state findings in numeric order and returns each derived
   status plus the aggregate ``human_pending``, ``needs_review`` and
-  ``unresolved`` finding IDs and counts.  A corrupt finding is reported in
-  ``data.errors`` and the top-level envelope while valid findings remain in
-  the result.
+  ``unresolved`` finding IDs and counts.  A corrupt or unreadable finding is
+  reported in ``data.errors`` and the top-level envelope while valid findings
+  remain in the result.
 
 Business states such as ATTRIBUTION_CONFLICT, PENDING and UNDETERMINED are
 successful results (exit 0).  Only real command/validation/I-O failures make
@@ -146,6 +146,8 @@ def _read_bounded_input(path, cwd):
         info = os.lstat(input_path)
     except (FileNotFoundError, NotADirectoryError):
         _missing('attribution input file was not found')
+    except ValueError:
+        _bad('attribution input path is invalid')
     except OSError:
         raise
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
@@ -327,6 +329,14 @@ def attribution_overview(*, finding_id=None, project=None, output=None,
                 'finding_id': current_id,
                 'code': exc.code,
                 'message': exc.message,
+            })
+        except OSError:
+            # A per-finding unreadable record must not discard the statuses of
+            # unrelated findings.  Keep the message fixed and path-free.
+            errors.append({
+                'finding_id': current_id,
+                'code': 'IO_ERROR',
+                'message': 'attribution status could not be read',
             })
         except (ValueError, KeyError, TypeError):
             errors.append({

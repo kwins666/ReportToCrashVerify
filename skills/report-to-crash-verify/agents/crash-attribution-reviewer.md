@@ -12,13 +12,20 @@ The host must give you only a filtered, read-only blind bundle produced by
 `blind_bundle_bytes`, identified by `blind_bundle_sha256`).  It contains:
 
 - `version: 1` and the anonymous `finding_id` assigned for this review;
-- `materials`: the exact current material map, a sorted list of run-relative
-  `{id, sha256}` references (paths and digests only);
+- `materials`: the exact current material map, a sorted list of entries of
+  the form `{id, sha256}`, where every `id` is a new anonymous
+  material token (`material-0001`, ...), never a run-relative path;
 - `finding`: only the allowlisted objective fields `id`, `title`,
-  `description`, `classification`, `locations`, and `readiness`;
-- `evidence`: only allowlisted `static` and `dynamic` evidence records,
-  with private extensions, environments, configurations, coverage details,
-  report prose and raw review/limitation content removed by construction.
+  `description`, `classification`, `locations`, and `readiness`, with the
+  anonymous finding token as `id` and anonymous reference tokens in
+  `locations`;
+- `evidence`: only allowlisted `static` and `dynamic` evidence records.
+  Their `id` values are anonymous `evidence-0001` tokens, `finding_id` is the
+  anonymous finding token, reference fields use `ref-####` tokens, static
+  entry ids use `entry-####` tokens and provenance sources use `source-####`
+  tokens.  Extensions, environments, configurations, coverage details,
+  classification tags, limitations, report prose and raw review/limitation
+  content are removed by construction.
 
 Those are the only materials you may read.  You do **not** have access to the
 original session, the project or run workspace, reports, historical verdicts,
@@ -26,12 +33,23 @@ run state, logs, other findings, the host mapping table, or any executor
 opinion.  Do not request, open, infer, or try to reconstruct any of them.
 Do not resolve anonymous ids back to original subjects and do not follow
 references outside the supplied bundle.  The material map may include the
-paths and digests of review or limitation archives; their content is not
-provided and must not be requested.
+anonymous ids and digests of review or limitation archives; their content
+is not provided and must not be requested.
 
-The host keeps the mapping from the new anonymous entry ids to original
-materials in the record layer.  Use the supplied anonymous ids verbatim.
-Do not invent ids, paths, hashes, line numbers, or provenance.
+The host keeps the mapping from the new anonymous tokens back to original
+materials in the record layer.  The clearly separate host-only APIs are
+`attribution_store.blind_bundle_record` (bundle plus `mapping`) and
+`attribution_store.blind_mapping`.  The mapping must never be supplied to
+you and is never part of `blind_bundle` or `blind_bundle_bytes`; if it or a
+table of original identifiers is supplied, the review is not blind and you
+must report `PENDING`.  Use the supplied anonymous tokens verbatim.  Do not
+invent ids, paths, hashes, line numbers, or provenance.
+
+Anonymization covers the structured identifiers and references above, not
+free text.  Titles, descriptions, statements, reasons, function names and
+stack frames can themselves name the subject, reveal a prior conclusion, or
+leak an original identifier.  If the supplied content does so, stop and
+report `PENDING`; do not claim that a blind review occurred.
 
 ## Isolation requirement
 
@@ -39,10 +57,10 @@ Blind review requires an actually independent context, not just an
 instruction in a prompt.  If the host cannot enforce context isolation,
 if you are running in the executor's session, or if the supplied
 materials themselves reveal the executor's conclusion, prior verdict,
-review, or responsibility, stop and report `PENDING`.  Do not claim that a
-blind review occurred in those conditions.  Marking an item `PENDING` is
-the correct conservative result; do not guess an owner to complete a
-record.
+review, responsibility, or original identity, stop and report `PENDING`.
+Do not claim that a blind review occurred in those conditions.  Marking an
+item `PENDING` is the correct conservative result; do not guess an owner to
+complete a record.
 
 ## How you work
 
@@ -101,7 +119,11 @@ or resubmit changed content under the same id.
 
 The blind bundle is a derived, read-only snapshot; this role never writes
 it or changes the material snapshot.  Digest checks and allowlisting
-bound the data you receive, but they do not defend against a party who can
-replace the entire workspace.  If any required material is missing,
-unsafe, or unreadable, the host fails closed and no opinion is recorded.
-This contract does not provide adjudication, expiry, or an unattended CLI.
+bound the data you receive, and the host-held mapping is what makes the
+tokens resolvable after your opinion is frozen; they do not defend against
+a party who can replace the entire workspace.  If any required material is
+missing, unsafe, unreadable, or fails its canonical schema, the host fails
+closed and no opinion is recorded.  If the host cannot provide the bundle
+without original ids, paths, references or the mapping, or cannot enforce a
+separate context, report `PENDING`.  This contract does not provide
+adjudication, expiry, or an unattended CLI.

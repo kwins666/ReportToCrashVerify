@@ -14,20 +14,42 @@ Public API
     ``findings/<finding>/finding.json`` and the current ``verdict.json`` when
     it exists.  Digests are over the exact file bytes.  State, reports,
     historical verdicts, logs, attribution records and other findings are
-    excluded.  A missing referenced file raises ``MISSING_MATERIAL``; a
-    symlink, non-regular file, inconsistent archive or corrupt relevant JSON
-    raises ``STATE_CONFLICT``.
+    excluded.  Evidence archive directories with valid record ids must be
+    well formed; an empty directory, unreadable directory, corrupt record or
+    manifest, or inconsistent finding id raises ``STATE_CONFLICT``.  Only a
+    well-parsed archive naming another finding is skipped.  Current or
+    historical evidence record ids pinned by ``state.json`` for this finding
+    are authoritative: a missing pinned archive fails and a pinned archive
+    that names another finding conflicts.
 
 ``blind_bundle(run_dir, finding_id)`` / ``blind_bundle_bytes`` /
 ``blind_bundle_sha256``
-    Build the version-1 blind input package.  It contains the material map,
-    an allowlisted objective subset of the finding, and allowlisted static
-    and dynamic evidence records only.  Review/limitation archives remain in
-    the material map (path and digest only) but their content is never
-    included.  No reports, verdict history, state, logs, attribution
-    opinions, reviews, adjudications, run id or absolute workspace path is
-    read into the bundle.  The allowlist is constructed field by field; raw
-    objects are never deep-copied and then pruned by deletion.
+    Build the version-1 blind input package with new deterministic anonymous
+    identifiers: an anonymous finding token, ``material-####`` material ids,
+    ``evidence-####`` evidence ids, ``ref-####`` reference tokens,
+    ``entry-####`` static entry ids and ``source-####`` provenance source
+    tokens.  The material map contains anonymous material ids and digests
+    only, never run-relative material paths.  It contains an allowlisted
+    objective subset of the finding and allowlisted static/dynamic evidence
+    records only, validated against the canonical finding/evidence schemas
+    first.  Review/limitation archives remain in the material map (anonymous
+    id and digest only) but their content is never included.  No reports,
+    verdict history, state, logs, attribution opinions, reviews,
+    adjudications, run id, absolute workspace path, original finding/
+    evidence/material id or structured reference is included.  The
+    allowlist is constructed field by field; raw objects are never
+    deep-copied and then pruned by deletion.
+
+``blind_bundle_record(run_dir, finding_id)`` / ``blind_mapping(run_dir,
+finding_id)``
+    Host-only helpers returning the separate record-layer mapping from the
+    anonymous bundle tokens back to the original finding id, material ids,
+    evidence ids, references, static entry ids and provenance sources.  The
+    mapping is never part of the bundle and must never be given to the blind
+    reviewer.  Objective free text (titles, descriptions, statements,
+    reasons, function names, stack frames) is still passed through and may
+    itself reveal identity or a conclusion; the host must treat that as a
+    material that cannot be blind-reviewed.
 
 ``record_opinion(run_dir, payload)`` / ``record_opinion_locked``
     Validate and append an EXECUTOR or BLIND opinion at
@@ -48,7 +70,8 @@ Public API
 ``load_record(run_dir, finding_id, record_id)``
     Load and re-validate one stored record.  Identity fields must match the
     run directory and requested finding/record; the schema plus host rules
-    (unique dependency ids, unique comparison opinion ids) must hold.  A
+    (unique dependency ids, unique comparison opinion ids) must hold and the
+    raw bytes must equal the canonical serialization of the parsed record.  A
     stored record may be stale with respect to the current material snapshot;
     loading never re-anchors it.
 
@@ -60,11 +83,13 @@ Reads and the ``*_locked`` helpers never acquire the lock.  Inside the lock
 the host validates everything, writes deterministic canonical JSON to a
 unique temporary file in the destination directory, flushes and fsyncs it,
 publishes it with the no-clobber primitive ``os.link`` and removes the
-temporary entry.  An identical retry returns the stored record; the same id
-with different bytes is a ``STATE_CONFLICT``.  A failure before publication
-leaves no temporary file.  A failure after ``os.link`` (for example the
-directory fsync) leaves the complete published record in place, so an
-identical retry recovers it.
+temporary entry.  Newly created attribution directories and their parents
+are fsynced, and a retry removes leftover temporary files before publishing.
+An identical retry re-fsyncs the record and attribution directories before
+returning the stored record; the same id with different bytes is a
+``STATE_CONFLICT``.  A failure before publication leaves no temporary file.
+A failure after ``os.link`` (for example the directory fsync) leaves the
+complete published record in place, so an identical retry recovers it.
 """
 
 from __future__ import annotations
@@ -81,8 +106,10 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+from jsonschema.exceptions import ValidationError
 
 import attribution
+import intake
 import run_store
 import state
 from rtc import CommandError
@@ -104,6 +131,7 @@ FINDING_FILENAME = 'finding.json'
 VERDICT_FILENAME = 'verdict.json'
 
 VERSION = 1
+ANONYMOUS_FINDING_ID = 'anonymous-finding-0001'
 CONFIDENCE_VALUES = frozenset(('LOW', 'MEDIUM', 'HIGH'))
 OPINION_KINDS = frozenset(('EXECUTOR', 'BLIND'))
 RECORD_KINDS = frozenset(
@@ -127,7 +155,7 @@ _FINDING_FIELDS = (
 )
 _CLASSIFICATION_FIELDS = (
     'type', 'cwe', 'severity', 'rule_id', 'rule_index', 'message_id',
-    'level', 'help_uri', 'tags', 'run_index',
+    'level', 'help_uri', 'run_index',
 )
 _LOCATION_FIELDS = (
     'path', 'role', 'function', 'start_line', 'start_column', 'end_line',
@@ -142,18 +170,17 @@ _EVIDENCE_FIELDS = (
 _PROVENANCE_FIELDS = ('kind', 'source')
 _STATIC_FIELDS = (
     'verdict', 'confidence', 'reason', 'supporting', 'counter', 'unknown',
-    'levels', 'limitations',
+    'levels',
 )
 _STATIC_ENTRY_FIELDS = (
-    'id', 'kind', 'statement', 'refs', 'limitations',
+    'id', 'kind', 'statement', 'refs',
 )
 _OBSERVATION_FIELDS = (
     'collection_status', 'process_exit_code', 'target_status', 'covered',
     'related', 'dynamic_verdict', 'evidence_conflict', 'coverage',
 )
 _DYNAMIC_FIELDS = _OBSERVATION_FIELDS + (
-    'log_refs', 'duration_ms', 'stop_reason', 'crash_stack', 'limitations',
-    'observations',
+    'log_refs', 'duration_ms', 'stop_reason', 'crash_stack', 'observations',
 )
 _COVERAGE_FIELDS = ('level', 'refs')
 _CRASH_STACK_FIELDS = (
@@ -161,6 +188,7 @@ _CRASH_STACK_FIELDS = (
     'total_frames', 'omitted_frames', 'source_log_ref', 'source_spans',
 )
 _CRASH_SPAN_FIELDS = ('part', 'start_line', 'end_line')
+_REFERENCE_KEYS = frozenset(('path', 'refs', 'log_refs', 'source_log_ref'))
 
 _SCHEMA = None
 _VALIDATOR = None
@@ -300,18 +328,106 @@ def _optional_regular_file(path):
 
 # -- material snapshot -------------------------------------------------------
 
-def _parse_finding_id_metadata(raw):
-    """Return an archive's finding id when the bytes parse as a mapping."""
-    if raw is None:
-        return None, False
+def _scandir_sorted(path, message):
     try:
-        value = _parse_json(raw)
+        with os.scandir(path) as iterator:
+            return sorted(list(iterator), key=lambda item: item.name)
+    except OSError:
+        _conflict(message)
+
+
+def _read_archive_optional(path):
+    """Read an optional evidence archive member, fail closed on unreadable."""
+    try:
+        return _optional_regular_file(path)
+    except CommandError:
+        raise
+    except OSError:
+        _conflict('an evidence archive file is unreadable')
+
+
+def _state_archive_pins(run_dir, finding_id):
+    """Return state-pinned evidence record ids and optional digests.
+
+    ``state.json`` is the authority for archived evidence.  A minimal or
+    legacy state document without per-finding evidence pins simply yields an
+    empty mapping; a malformed state document or invalid pin fails closed.
+    The state bytes themselves never enter the material snapshot.
+    """
+    state_path = Path(run_dir) / 'state.json'
+    raw = _read_archive_optional(state_path)
+    if raw is None:
+        return {}
+    try:
+        document = _parse_json(raw)
     except ValueError:
-        return None, True
-    if not isinstance(value, Mapping):
-        return None, False
-    finding_id = value.get('finding_id')
-    return (finding_id if isinstance(finding_id, str) else None), False
+        _conflict('run state is malformed')
+    if not isinstance(document, Mapping):
+        _conflict('run state is malformed')
+    findings = document.get('findings')
+    if findings is None:
+        return {}
+    if not isinstance(findings, Mapping):
+        _conflict('run state is malformed')
+    entry = findings.get(finding_id)
+    if entry is None:
+        return {}
+    if not isinstance(entry, Mapping):
+        _conflict('run state is malformed')
+    stages = entry.get('stages')
+    if stages is None:
+        return {}
+    if not isinstance(stages, Mapping):
+        _conflict('run state is malformed')
+
+    pins = {}
+
+    def add_pin(record_id, evidence):
+        if (not isinstance(record_id, str)
+                or RECORD_ID_RE.fullmatch(record_id) is None):
+            _conflict('run state names an invalid evidence record id')
+        pin = pins.setdefault(record_id, {})
+        if not isinstance(evidence, Mapping):
+            return
+        for key in ('record_sha256', 'manifest_sha256'):
+            if key not in evidence or evidence[key] is None:
+                continue
+            value = evidence[key]
+            if (not isinstance(value, str)
+                    or HEX64_RE.fullmatch(value) is None):
+                _conflict('run state has an invalid evidence digest')
+            if key in pin and pin[key] != value:
+                _conflict('run state has conflicting evidence pins')
+            pin[key] = value
+
+    def add_evidence(evidence):
+        if evidence is None:
+            return
+        if not isinstance(evidence, Mapping):
+            _conflict('run state has an invalid evidence pin')
+        if 'record_id' in evidence and evidence['record_id'] is not None:
+            add_pin(evidence['record_id'], evidence)
+        for key in ('evidence_record_ids', 'review_record_ids'):
+            value = evidence.get(key)
+            if value is None:
+                continue
+            if not isinstance(value, list):
+                _conflict('run state has an invalid evidence pin')
+            for record_id in value:
+                add_pin(record_id, None)
+
+    for stage in stages.values():
+        if not isinstance(stage, Mapping):
+            _conflict('run state is malformed')
+        add_evidence(stage.get('evidence'))
+        history = stage.get('history')
+        if history is None:
+            continue
+        if not isinstance(history, list):
+            _conflict('run state is malformed')
+        for evidence in history:
+            add_evidence(evidence)
+    return pins
 
 
 def _snapshot_bytes(run_dir, finding_id):
@@ -335,10 +451,12 @@ def _snapshot_bytes(run_dir, finding_id):
     if verdict_raw is not None:
         files[verdict_name] = verdict_raw
 
+    pins = _state_archive_pins(run_dir, finding_id)
+    seen_archives = {}
     evidence_root = run_dir / EVIDENCE_DIRNAME
     if _dir_is_safe(evidence_root):
-        with os.scandir(evidence_root) as iterator:
-            entries = sorted(list(iterator), key=lambda item: item.name)
+        entries = _scandir_sorted(
+            evidence_root, 'the evidence archive directory is unreadable')
         for entry in entries:
             # Invalid, hidden and staging directory names are not evidence
             # archives.  A symlink at any name stays suspicious.
@@ -346,33 +464,62 @@ def _snapshot_bytes(run_dir, finding_id):
                 _conflict('evidence archive is a symlink')
             if RECORD_ID_RE.fullmatch(entry.name) is None:
                 continue
-            info = entry.stat(follow_symlinks=False)
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                _conflict('an evidence archive is unreadable')
             if not stat.S_ISDIR(info.st_mode):
                 _conflict('evidence archive must be a directory')
             archive = Path(entry.path)
             record_path = archive / RECORD_FILENAME
             manifest_path = archive / MANIFEST_FILENAME
-            record_raw = _optional_regular_file(record_path)
-            manifest_raw = _optional_regular_file(manifest_path)
-            record_finding, record_invalid = _parse_finding_id_metadata(
-                record_raw)
-            manifest_finding, manifest_invalid = _parse_finding_id_metadata(
-                manifest_raw)
-            relevant = finding_id in (record_finding, manifest_finding)
-            if not relevant:
-                continue
+            record_raw = _read_archive_optional(record_path)
+            manifest_raw = _read_archive_optional(manifest_path)
+            if record_raw is None and manifest_raw is None:
+                # A directory with a valid archive id but no archive members
+                # must never silently disappear from the snapshot.
+                _conflict('an evidence archive is empty or malformed')
             if record_raw is None or manifest_raw is None:
                 _missing(
                     'an evidence archive referenced by the snapshot is '
                     'incomplete')
-            if record_invalid or manifest_invalid:
+            try:
+                record_document = _parse_json(record_raw)
+                manifest_document = _parse_json(manifest_raw)
+            except ValueError:
                 _conflict('an evidence archive contains corrupt JSON')
-            if (record_finding != finding_id
-                    or manifest_finding != finding_id):
-                _conflict('an evidence archive names another finding')
+            if (not isinstance(record_document, Mapping)
+                    or not isinstance(manifest_document, Mapping)):
+                _conflict('an evidence archive is malformed')
+            record_finding = record_document.get('finding_id')
+            manifest_finding = manifest_document.get('finding_id')
+            if (not isinstance(record_finding, str)
+                    or not isinstance(manifest_finding, str)):
+                _conflict('an evidence archive is malformed')
+            if record_finding != manifest_finding:
+                _conflict('an evidence archive is inconsistent')
+            if record_finding != finding_id:
+                # Only a well-parsed archive for another finding may be
+                # skipped; unparseable or malformed archives already failed.
+                continue
             prefix = '{}/{}/'.format(EVIDENCE_DIRNAME, entry.name)
             files[prefix + RECORD_FILENAME] = record_raw
             files[prefix + MANIFEST_FILENAME] = manifest_raw
+            seen_archives[entry.name] = (record_raw, manifest_raw)
+
+    for record_id in sorted(pins):
+        if record_id not in seen_archives:
+            archive_path = evidence_root / record_id
+            if not os.path.lexists(archive_path):
+                _missing('a pinned evidence archive is missing')
+            _conflict('a pinned evidence archive does not match this finding')
+        record_raw, manifest_raw = seen_archives[record_id]
+        digest = pins[record_id].get('record_sha256')
+        if digest is not None and hashlib.sha256(record_raw).hexdigest() != digest:
+            _conflict('a pinned evidence record digest does not match')
+        digest = pins[record_id].get('manifest_sha256')
+        if digest is not None and hashlib.sha256(manifest_raw).hexdigest() != digest:
+            _conflict('a pinned evidence manifest digest does not match')
 
     return files
 
@@ -484,8 +631,124 @@ def _blind_dynamic(record):
     return result
 
 
-def blind_bundle(run_dir, finding_id):
-    """Build the allowlisted, objective-only blind input bundle."""
+def _validate_canonical(kind, document):
+    """Validate a finding or evidence document against its canonical schema."""
+    try:
+        intake.validate_document(kind, document)
+    except (ValidationError, ValueError, TypeError, KeyError):
+        _conflict('{} material does not satisfy its canonical schema'.format(
+            kind))
+
+
+def _token_map(values, prefix):
+    """Return deterministic sorted value -> token mappings."""
+    return {
+        value: '{}-{:04d}'.format(prefix, index + 1)
+        for index, value in enumerate(sorted(values))
+    }
+
+
+def _collect_reference_strings(value, out):
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if key in _REFERENCE_KEYS:
+                if isinstance(item, str):
+                    out.add(item)
+                elif isinstance(item, list):
+                    for reference in item:
+                        if not isinstance(reference, str):
+                            _conflict('a reference field has an unexpected '
+                                      'shape')
+                        out.add(reference)
+                else:
+                    _conflict('a reference field has an unexpected shape')
+            else:
+                _collect_reference_strings(item, out)
+    elif isinstance(value, list):
+        for item in value:
+            _collect_reference_strings(item, out)
+
+
+def _render_reference_value(value, tokens):
+    if isinstance(value, str):
+        try:
+            return tokens[value]
+        except KeyError:
+            _conflict('a reference is missing from the anonymous mapping')
+    if isinstance(value, list):
+        return [_render_reference_value(item, tokens) for item in value]
+    _conflict('a reference field has an unexpected shape')
+
+
+def _render_references(value, tokens):
+    if isinstance(value, Mapping):
+        result = {}
+        for key, item in value.items():
+            if key in _REFERENCE_KEYS:
+                result[key] = _render_reference_value(item, tokens)
+            else:
+                result[key] = _render_references(item, tokens)
+        return result
+    if isinstance(value, list):
+        return [_render_references(item, tokens) for item in value]
+    return value
+
+
+def _collect_entry_ids(projections):
+    ids = set()
+    for projection in projections:
+        static = projection.get('static')
+        if not isinstance(static, Mapping):
+            continue
+        for group in ('supporting', 'counter', 'unknown'):
+            entries = static.get(group)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if (isinstance(entry, Mapping)
+                        and isinstance(entry.get('id'), str)):
+                    ids.add(entry['id'])
+    return ids
+
+
+def _collect_sources(projections):
+    sources = set()
+    for projection in projections:
+        provenance = projection.get('provenance')
+        if (isinstance(provenance, Mapping)
+                and isinstance(provenance.get('source'), str)):
+            sources.add(provenance['source'])
+    return sources
+
+
+def _render_finding(projection, finding_token, reference_tokens):
+    rendered = _render_references(projection, reference_tokens)
+    rendered['id'] = finding_token
+    return rendered
+
+
+def _render_evidence(projection, evidence_token, finding_token,
+                     reference_tokens, entry_tokens, source_tokens):
+    rendered = _render_references(projection, reference_tokens)
+    rendered['id'] = evidence_token
+    rendered['finding_id'] = finding_token
+    provenance = rendered.get('provenance')
+    if isinstance(provenance, Mapping) and 'source' in provenance:
+        provenance['source'] = source_tokens[projection['provenance']['source']]
+    static = rendered.get('static')
+    if isinstance(static, Mapping):
+        for group in ('supporting', 'counter', 'unknown'):
+            entries = static.get(group)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, Mapping) and 'id' in entry:
+                    entry['id'] = entry_tokens[entry['id']]
+    return rendered
+
+
+def _blind_bundle_and_mapping(run_dir, finding_id):
+    """Build the anonymous bundle and its separate host-only mapping."""
     run_dir = Path(run_dir)
     files = _snapshot_bytes(run_dir, finding_id)
     finding_name = '{}/{}/{}'.format(
@@ -497,8 +760,10 @@ def blind_bundle(run_dir, finding_id):
     if (not isinstance(finding, Mapping)
             or finding.get('id') != finding_id):
         _conflict('the finding material does not match the requested finding')
+    _validate_canonical('finding', finding)
+    finding_projection = _blind_finding(finding)
 
-    evidence = []
+    projected = []
     for name in sorted(files):
         if not name.startswith(EVIDENCE_DIRNAME + '/'):
             continue
@@ -512,26 +777,113 @@ def blind_bundle(run_dir, finding_id):
             _conflict('an evidence record is not an object')
         if record.get('finding_id') != finding_id:
             _conflict('an evidence record names another finding')
+        _validate_canonical('evidence', record)
         kind = record.get('kind')
-        if kind == 'static':
-            evidence.append(_blind_static(record))
-        elif kind == 'dynamic':
-            evidence.append(_blind_dynamic(record))
+        if kind in ('static', 'dynamic'):
+            record_id = record.get('id')
+            if (not isinstance(record_id, str)
+                    or RECORD_ID_RE.fullmatch(record_id) is None):
+                _conflict('an evidence record id is invalid')
+            projection = (
+                _blind_static(record) if kind == 'static'
+                else _blind_dynamic(record))
+            projected.append((record_id, name, projection))
         # independent_review, limitation and unknown kinds stay excluded:
-        # their paths/digests remain in the material map only.
-    evidence.sort(key=lambda item: item.get('id', ''))
+        # their anonymous material ids/digests remain in the material map only.
+    projected.sort(key=lambda item: item[0])
+    if len({item[0] for item in projected}) != len(projected):
+        _conflict('two evidence records share a record id')
+
+    reference_strings = set()
+    _collect_reference_strings(finding_projection, reference_strings)
+    for _, _, projection in projected:
+        _collect_reference_strings(projection, reference_strings)
+    reference_tokens = _token_map(reference_strings, 'ref')
+    entry_tokens = _token_map(
+        _collect_entry_ids([item[2] for item in projected]), 'entry')
+    source_tokens = _token_map(
+        _collect_sources([item[2] for item in projected]), 'source')
+    material_tokens = _token_map(files, 'material')
+    evidence_tokens = _token_map(
+        [item[0] for item in projected], 'evidence')
 
     materials = [
-        {'id': name, 'sha256': hashlib.sha256(files[name]).hexdigest()}
-        for name in sorted(files)
+        {'id': material_tokens[name],
+         'sha256': hashlib.sha256(files[name]).hexdigest()}
+        for name in sorted(files, key=lambda name: material_tokens[name])
     ]
-    return {
+    evidence = [
+        _render_evidence(
+            projection, evidence_tokens[record_id],
+            ANONYMOUS_FINDING_ID, reference_tokens, entry_tokens,
+            source_tokens)
+        for record_id, _, projection in projected
+    ]
+    evidence.sort(key=lambda item: item['id'])
+    bundle = {
         'version': VERSION,
-        'finding_id': finding_id,
+        'finding_id': ANONYMOUS_FINDING_ID,
         'materials': materials,
-        'finding': _blind_finding(finding),
+        'finding': _render_finding(
+            finding_projection, ANONYMOUS_FINDING_ID, reference_tokens),
         'evidence': evidence,
     }
+    mapping = {
+        'version': VERSION,
+        'finding': {
+            'anonymous_id': ANONYMOUS_FINDING_ID,
+            'original_id': finding_id,
+        },
+        'materials': {
+            material_tokens[name]: {
+                'original_id': name,
+                'sha256': hashlib.sha256(files[name]).hexdigest(),
+            }
+            for name in sorted(files,
+                               key=lambda name: material_tokens[name])
+        },
+        'evidence': {
+            evidence_tokens[record_id]: {
+                'original_id': record_id,
+                'material_id': material_tokens[record_name],
+                'record_sha256': hashlib.sha256(
+                    files[record_name]).hexdigest(),
+            }
+            for record_id, record_name, _ in projected
+        },
+        'references': {
+            token: original
+            for original, token in sorted(
+                reference_tokens.items(), key=lambda item: item[1])
+        },
+        'entries': {
+            token: original
+            for original, token in sorted(
+                entry_tokens.items(), key=lambda item: item[1])
+        },
+        'sources': {
+            token: original
+            for original, token in sorted(
+                source_tokens.items(), key=lambda item: item[1])
+        },
+    }
+    return bundle, mapping
+
+
+def blind_bundle(run_dir, finding_id):
+    """Build the anonymous, allowlisted, objective-only blind bundle."""
+    return _blind_bundle_and_mapping(run_dir, finding_id)[0]
+
+
+def blind_bundle_record(run_dir, finding_id):
+    """Return the bundle and the separate host-only record-layer mapping."""
+    bundle, mapping = _blind_bundle_and_mapping(run_dir, finding_id)
+    return {'bundle': bundle, 'mapping': mapping}
+
+
+def blind_mapping(run_dir, finding_id):
+    """Return only the host-only anonymous-to-original mapping."""
+    return _blind_bundle_and_mapping(run_dir, finding_id)[1]
 
 
 def blind_bundle_bytes(run_dir, finding_id):
@@ -590,21 +942,8 @@ def _attribution_finding_dir(run_dir, finding_id, *, create):
     attribution_root = Path(run_dir) / ATTRIBUTION_DIRNAME
     finding_dir = attribution_root / finding_id
     if create:
-        for directory in (attribution_root, finding_dir):
-            try:
-                os.mkdir(directory)
-            except FileExistsError:
-                pass
-            except FileNotFoundError:
-                _missing('run directory is missing')
-            except NotADirectoryError:
-                _conflict('attribution storage path is unsafe')
-            info = _lstat_or_none(directory)
-            if info is None:
-                _missing('attribution directory could not be created')
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                _conflict('attribution storage path is a symlink or not a '
-                          'directory')
+        _ensure_attribution_directory(attribution_root, Path(run_dir))
+        _ensure_attribution_directory(finding_dir, attribution_root)
     else:
         if not _dir_is_safe(attribution_root):
             _missing('attribution directory is missing')
@@ -614,19 +953,58 @@ def _attribution_finding_dir(run_dir, finding_id, *, create):
     return finding_dir
 
 
+def _ensure_attribution_directory(directory, parent):
+    """Create one attribution directory and fsync its parent when new."""
+    created = False
+    try:
+        os.mkdir(directory)
+        created = True
+    except FileExistsError:
+        pass
+    except FileNotFoundError:
+        _missing('run directory is missing')
+    except NotADirectoryError:
+        _conflict('attribution storage path is unsafe')
+    except OSError:
+        _conflict('attribution storage directory could not be created')
+    info = _lstat_or_none(directory)
+    if info is None:
+        _missing('attribution directory could not be created')
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        _conflict('attribution storage path is a symlink or not a directory')
+    if created:
+        _fsync_directory(parent)
+
+
 def _reject_unsafe_entries(directory):
     """Reject symlinks and unexpected non-file entries in one storage dir."""
-    with os.scandir(directory) as iterator:
-        entries = sorted(list(iterator), key=lambda item: item.name)
-    for entry in entries:
+    for entry in _scandir_sorted(
+            directory, 'attribution storage directory is unreadable'):
         if entry.is_symlink():
             _conflict('attribution storage contains a symlink')
         try:
             info = entry.stat(follow_symlinks=False)
         except FileNotFoundError:
             continue
+        except OSError:
+            _conflict('attribution storage entry is unreadable')
         if not stat.S_ISREG(info.st_mode):
             _conflict('attribution storage contains an unsafe entry')
+
+
+def _cleanup_stale_temps(finding_dir):
+    """Remove leftover temporary record files from interrupted publishers."""
+    for entry in _scandir_sorted(
+            finding_dir, 'attribution storage directory is unreadable'):
+        if not (entry.name.startswith('.')
+                and entry.name.endswith('.tmp')):
+            continue
+        if entry.is_symlink():
+            _conflict('attribution storage contains a symlink')
+        try:
+            os.unlink(entry.path)
+        except FileNotFoundError:
+            pass
 
 
 def _record_path(finding_dir, record_id):
@@ -650,6 +1028,12 @@ def _load_record_bytes(run_dir, finding_id, record_id):
         record = _parse_json(raw)
     except ValueError:
         _conflict('stored attribution record is not valid JSON')
+    try:
+        canonical = state._serialize(record)
+    except (TypeError, ValueError, UnicodeError, RecursionError):
+        _conflict('stored attribution record is not canonical JSON')
+    if canonical != raw:
+        _conflict('stored attribution record bytes are not canonical')
     _validate_stored_record(record, run_dir=run_dir,
                             finding_id=finding_id, record_id=record_id)
     return record, raw
@@ -672,10 +1056,18 @@ def _fsync_directory(path):
         os.close(descriptor)
 
 
+def _sync_published_record(run_dir, finding_dir):
+    """Re-establish durability for a record and its attribution directories."""
+    _fsync_directory(finding_dir)
+    _fsync_directory(Path(finding_dir).parent)
+    _fsync_directory(Path(run_dir))
+
+
 def _publish_record(run_dir, finding_id, record_id, candidate):
     """Publish canonical record bytes without ever replacing an existing id."""
     raw = state._serialize(candidate)
     finding_dir = _attribution_finding_dir(run_dir, finding_id, create=True)
+    _cleanup_stale_temps(finding_dir)
     target = _record_path(finding_dir, record_id)
     info = _lstat_or_none(target)
     if info is not None:
@@ -683,6 +1075,9 @@ def _publish_record(run_dir, finding_id, record_id, candidate):
             _conflict('attribution record path is not a regular file')
         existing = _read_regular_file(target, 'attribution record is missing')
         if existing == raw:
+            # An identical retry must re-establish directory durability rather
+            # than returning before any fsync.
+            _sync_published_record(run_dir, finding_dir)
             return candidate
         _conflict('an attribution record with this id already has different '
                   'content')
@@ -704,9 +1099,11 @@ def _publish_record(run_dir, finding_id, record_id, candidate):
             if existing != raw:
                 _conflict('an attribution record with this id already '
                           'has different content')
+            temp_path.unlink(missing_ok=True)
+            _sync_published_record(run_dir, finding_dir)
             return candidate
         temp_path.unlink()
-        _fsync_directory(finding_dir)
+        _sync_published_record(run_dir, finding_dir)
         return candidate
     finally:
         try:
@@ -882,9 +1279,12 @@ def create_comparison(run_dir, finding_id, first_id, second_id,
 
 
 __all__ = [
+    'ANONYMOUS_FINDING_ID',
     'blind_bundle',
     'blind_bundle_bytes',
+    'blind_bundle_record',
     'blind_bundle_sha256',
+    'blind_mapping',
     'create_comparison',
     'create_comparison_locked',
     'current_materials',

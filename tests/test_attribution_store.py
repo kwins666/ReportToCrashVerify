@@ -464,18 +464,21 @@ class AttributionStoreTest(unittest.TestCase):
             {'version', 'finding_id', 'materials', 'finding', 'evidence'},
             set(first_bundle))
         self.assertEqual(1, first_bundle['version'])
-        self.assertEqual(FINDING_ID, first_bundle['finding_id'])
+        self.assertEqual(attribution_store.ANONYMOUS_FINDING_ID,
+                         first_bundle['finding_id'])
+        self.assertEqual(first_bundle['finding_id'],
+                         first_bundle['finding']['id'])
         self.assertEqual(
             sorted(item['id'] for item in first_bundle['materials']),
             [item['id'] for item in first_bundle['materials']])
         self.assertEqual(
-            {'evidence/EV-STATIC/manifest.json',
-             'evidence/EV-STATIC/record.json',
-             'evidence/EV-DYNAMIC/manifest.json',
-             'evidence/EV-DYNAMIC/record.json',
-             'findings/FIND-001/finding.json',
-             'findings/FIND-001/verdict.json'},
-            {item['id'] for item in first_bundle['materials']})
+            ['material-0001', 'material-0002', 'material-0003',
+             'material-0004', 'material-0005', 'material-0006'],
+            [item['id'] for item in first_bundle['materials']])
+        for forbidden in (FINDING_ID, 'EV-STATIC', 'EV-DYNAMIC',
+                          'evidence/', 'findings/', 'src/parser.c', RUN_ID):
+            self.assertNotIn(forbidden.encode('utf-8'), first_bytes)
+        self.assertNotIn(b'original_id', first_bytes)
         # No absolute workspace path appears in the bundle.
         self.assertNotIn(str(self.tmp).encode('utf-8'), first_bytes)
 
@@ -490,22 +493,28 @@ class AttributionStoreTest(unittest.TestCase):
             'private_note': SENTINEL}
         finding['classification']['result_properties'] = {
             'private_note': SENTINEL}
+        finding['classification']['tags'] = [SENTINEL]
         write_json(run_dir / 'findings' / FINDING_ID / 'finding.json',
                    finding)
 
         static = static_evidence()
         static['extensions'] = {'private_note': SENTINEL}
         static['provenance']['private_note'] = SENTINEL
+        static['provenance']['source'] = SENTINEL + ' static source'
         static['static']['extensions'] = {'private_note': SENTINEL}
+        static['static']['limitations'] = [SENTINEL]
+        static['static']['supporting'][0]['limitations'] = [SENTINEL]
         self.put_evidence(run_dir, static,
                           manifest_extra={'note': SENTINEL})
 
         dynamic = dynamic_evidence()
         dynamic['extensions'] = {'private_note': SENTINEL}
         dynamic['provenance']['private_note'] = SENTINEL
+        dynamic['provenance']['source'] = SENTINEL + ' dynamic source'
         dynamic['dynamic']['extensions'] = {'private_note': SENTINEL}
         dynamic['dynamic']['environment'] = {'private_note': SENTINEL}
         dynamic['dynamic']['configuration'] = {'private_note': SENTINEL}
+        dynamic['dynamic']['limitations'] = [SENTINEL]
         dynamic['dynamic']['coverage']['details'] = {
             'private_note': SENTINEL}
         dynamic['dynamic']['private_note'] = SENTINEL
@@ -531,6 +540,10 @@ class AttributionStoreTest(unittest.TestCase):
 
         bundle = attribution_store.blind_bundle(run_dir, FINDING_ID)
         raw = attribution_store.blind_bundle_bytes(run_dir, FINDING_ID)
+        bundle_record = attribution_store.blind_bundle_record(
+            run_dir, FINDING_ID)
+        self.assertEqual(bundle, bundle_record['bundle'])
+        mapping = bundle_record['mapping']
         self.assertNotIn(SENTINEL.encode('utf-8'), raw)
         self.assertEqual(
             {'id', 'title', 'description', 'classification', 'locations',
@@ -540,6 +553,7 @@ class AttributionStoreTest(unittest.TestCase):
                          bundle['finding']['classification'])
         self.assertNotIn('result_properties',
                          bundle['finding']['classification'])
+        self.assertNotIn('tags', bundle['finding']['classification'])
         evidence = {item['kind']: item for item in bundle['evidence']}
         self.assertEqual({'static', 'dynamic'}, set(evidence))
         self.assertEqual(
@@ -553,7 +567,9 @@ class AttributionStoreTest(unittest.TestCase):
         self.assertEqual({'kind', 'source'},
                          set(evidence['dynamic']['provenance']))
         self.assertNotIn('extensions', evidence['static']['static'])
+        self.assertNotIn('limitations', evidence['static']['static'])
         self.assertNotIn('extensions', evidence['dynamic']['dynamic'])
+        self.assertNotIn('limitations', evidence['dynamic']['dynamic'])
         self.assertNotIn('environment', evidence['dynamic']['dynamic'])
         self.assertNotIn('configuration', evidence['dynamic']['dynamic'])
         self.assertNotIn('details',
@@ -562,9 +578,21 @@ class AttributionStoreTest(unittest.TestCase):
         # Objective content remains present.
         self.assertEqual('Parser stack overflow',
                          bundle['finding']['title'])
+        path_token = bundle['finding']['locations'][0]['path']
+        self.assertTrue(path_token.startswith('ref-'))
         self.assertEqual('src/parser.c',
-                         bundle['finding']['locations'][0]['path'])
-        self.assertIn('src/parser.c', evidence['static']['refs'])
+                         mapping['references'][path_token])
+        static_ref = evidence['static']['refs'][0]
+        self.assertEqual('src/parser.c',
+                         mapping['references'][static_ref])
+        self.assertEqual(
+            'S1',
+            mapping['entries'][
+                evidence['static']['static']['supporting'][0]['id']])
+        self.assertEqual(
+            SENTINEL + ' static source',
+            mapping['sources'][
+                evidence['static']['provenance']['source']])
         self.assertEqual('REPRODUCED',
                          evidence['dynamic']['dynamic']['dynamic_verdict'])
 
@@ -572,7 +600,9 @@ class AttributionStoreTest(unittest.TestCase):
         run_dir = self.new_run('review-exclusion')
         self.put_evidence(run_dir, review_evidence())
         self.put_evidence(run_dir, limitation_evidence())
-        bundle = attribution_store.blind_bundle(run_dir, FINDING_ID)
+        record = attribution_store.blind_bundle_record(run_dir, FINDING_ID)
+        bundle = record['bundle']
+        mapping = record['mapping']
         self.assertEqual(['static'],
                          [item['kind'] for item in bundle['evidence']])
         self.assertNotIn('EV-REVIEW',
@@ -580,11 +610,15 @@ class AttributionStoreTest(unittest.TestCase):
         self.assertNotIn('EV-LIMIT',
                          [item['id'] for item in bundle['evidence']])
         # They remain material references without their content.
-        ids = {item['id'] for item in bundle['materials']}
-        self.assertIn('evidence/EV-REVIEW/record.json', ids)
-        self.assertIn('evidence/EV-LIMIT/record.json', ids)
+        original_materials = {
+            item['original_id'] for item in mapping['materials'].values()
+        }
+        self.assertIn('evidence/EV-REVIEW/record.json', original_materials)
+        self.assertIn('evidence/EV-LIMIT/record.json', original_materials)
         raw = attribution_store.blind_bundle_bytes(run_dir, FINDING_ID)
         self.assertNotIn(SENTINEL.encode('utf-8'), raw)
+        for forbidden in ('EV-REVIEW', 'EV-LIMIT', 'evidence/'):
+            self.assertNotIn(forbidden.encode('utf-8'), raw)
 
     def test_blind_bundle_fails_closed_on_corrupt_relevant_evidence(self):
         run_dir = self.new_run('bad-evidence')
@@ -1174,6 +1208,215 @@ class AttributionStoreTest(unittest.TestCase):
         raw = attribution_store.blind_bundle_bytes(run_dir, FINDING_ID)
         self.assertNotIn(RUN_ID.encode('utf-8'), raw)
         self.assertNotIn(str(self.tmp).encode('utf-8'), raw)
+
+    def test_blind_bundle_anonymizes_identifiers_and_exposes_host_mapping(self):
+        run_dir = self.new_run('anonymous-ids', with_dynamic=True)
+        record = attribution_store.blind_bundle_record(run_dir, FINDING_ID)
+        bundle = record['bundle']
+        mapping = record['mapping']
+        self.assertEqual(
+            bundle, attribution_store.blind_bundle(run_dir, FINDING_ID))
+        self.assertEqual(
+            mapping, attribution_store.blind_mapping(run_dir, FINDING_ID))
+        raw = attribution_store.blind_bundle_bytes(run_dir, FINDING_ID)
+        self.assertEqual(canonical(bundle), raw)
+        self.assertNotIn(b'"mapping"', raw)
+        for forbidden in (
+                FINDING_ID, 'EV-STATIC', 'EV-DYNAMIC', 'evidence/',
+                'findings/', 'src/parser.c', 'logs/run.log', RUN_ID,
+                str(self.tmp)):
+            self.assertNotIn(forbidden.encode('utf-8'), raw)
+        self.assertEqual(attribution_store.ANONYMOUS_FINDING_ID,
+                         bundle['finding_id'])
+        self.assertEqual(bundle['finding_id'], bundle['finding']['id'])
+        self.assertEqual(
+            ['material-{:04d}'.format(index) for index in range(1, 7)],
+            [item['id'] for item in bundle['materials']])
+        self.assertEqual(
+            sorted(item['id'] for item in bundle['materials']),
+            [item['id'] for item in bundle['materials']])
+        self.assertEqual(
+            {item['original_id'] for item in mapping['materials'].values()},
+            {item['id'] for item in attribution_store.current_materials(
+                run_dir, FINDING_ID)})
+        self.assertEqual(
+            {'EV-STATIC', 'EV-DYNAMIC'},
+            {item['original_id'] for item in mapping['evidence'].values()})
+        self.assertEqual(
+            ['evidence-0001', 'evidence-0002'],
+            [item['id'] for item in bundle['evidence']])
+        for item in bundle['evidence']:
+            self.assertEqual(bundle['finding_id'], item['finding_id'])
+            self.assertTrue(item['id'].startswith('evidence-'))
+        self.assertEqual(
+            'src/parser.c',
+            mapping['references'][
+                bundle['finding']['locations'][0]['path']])
+        static_item = next(
+            item for item in bundle['evidence'] if item['kind'] == 'static')
+        self.assertEqual(
+            'S1',
+            mapping['entries'][
+                static_item['static']['supporting'][0]['id']])
+        self.assertEqual(
+            'analyst', mapping['sources'][
+                static_item['provenance']['source']])
+        self.assertIn(FINDING_ID, canonical(mapping).decode('utf-8'))
+
+    def test_blind_bundle_validates_canonical_schemas_before_projection(self):
+        invalid_finding = valid_finding()
+        invalid_finding['readiness'] = 'NOT_A_READINESS'
+        for label in ('finding', 'evidence'):
+            with self.subTest(material=label):
+                run_dir = self.new_run('schema-' + label)
+                if label == 'finding':
+                    write_json(
+                        run_dir / 'findings' / FINDING_ID / 'finding.json',
+                        invalid_finding)
+                else:
+                    invalid = static_evidence()
+                    invalid['static']['verdict'] = 'NOT_A_VERDICT'
+                    self.put_evidence(run_dir, invalid)
+                self.assertError('STATE_CONFLICT',
+                                 attribution_store.blind_bundle,
+                                 run_dir, FINDING_ID)
+
+    def test_current_materials_rejects_empty_and_corrupt_archives(self):
+        for label in ('empty', 'corrupt-both', 'corrupt-unrelated'):
+            with self.subTest(case=label):
+                run_dir = self.new_run('archive-' + label)
+                directory = run_dir / 'evidence' / 'EV-STATIC'
+                if label == 'corrupt-unrelated':
+                    directory = run_dir / 'evidence' / 'EV-OTHER'
+                    directory.mkdir()
+                if label == 'empty':
+                    for path in directory.iterdir():
+                        path.unlink()
+                else:
+                    (directory / 'record.json').write_text(
+                        '{broken', encoding='utf-8')
+                    (directory / 'manifest.json').write_text(
+                        '{broken', encoding='utf-8')
+                self.assertError('STATE_CONFLICT',
+                                 attribution_store.current_materials,
+                                 run_dir, FINDING_ID)
+                self.assertError('STATE_CONFLICT',
+                                 attribution_store.blind_bundle,
+                                 run_dir, FINDING_ID)
+
+    def test_removed_state_pinned_archive_fails_after_prior_record(self):
+        run_dir = self.new_run('pinned-removed')
+        static_dir = run_dir / 'evidence' / 'EV-STATIC'
+        record_raw = (static_dir / 'record.json').read_bytes()
+        manifest_raw = (static_dir / 'manifest.json').read_bytes()
+        state_doc = read_json(run_dir / 'state.json')
+        state_doc['findings'] = {FINDING_ID: {'stages': {'static': {
+            'status': 'COMPLETED',
+            'evidence': {
+                'record_id': 'EV-STATIC',
+                'record_sha256': sha256(record_raw),
+                'manifest_sha256': sha256(manifest_raw),
+            },
+        }}}}
+        write_json(run_dir / 'state.json', state_doc)
+        stored = self.record_opinion(run_dir)
+        import shutil
+        shutil.rmtree(static_dir)
+        self.assertError('MISSING_MATERIAL',
+                         attribution_store.current_materials,
+                         run_dir, FINDING_ID)
+        self.assertError('MISSING_MATERIAL',
+                         attribution_store.blind_bundle,
+                         run_dir, FINDING_ID)
+        self.assertEqual(
+            stored,
+            attribution_store.load_record(run_dir, FINDING_ID, stored['id']))
+
+    def test_pinned_archive_digest_mismatch_is_a_state_conflict(self):
+        run_dir = self.new_run('pinned-mismatch')
+        static_dir = run_dir / 'evidence' / 'EV-STATIC'
+        record_raw = (static_dir / 'record.json').read_bytes()
+        manifest_raw = (static_dir / 'manifest.json').read_bytes()
+        state_doc = read_json(run_dir / 'state.json')
+        state_doc['findings'] = {FINDING_ID: {'stages': {'static': {
+            'evidence': {
+                'record_id': 'EV-STATIC',
+                'record_sha256': sha256(record_raw),
+                'manifest_sha256': sha256(manifest_raw),
+            },
+        }}}}
+        write_json(run_dir / 'state.json', state_doc)
+        (static_dir / 'manifest.json').write_bytes(manifest_raw + b'\n')
+        self.assertError('STATE_CONFLICT',
+                         attribution_store.current_materials,
+                         run_dir, FINDING_ID)
+
+    def test_publish_fsyncs_new_directories_and_identical_retry_fsyncs(self):
+        run_dir = self.new_run('fsync-dirs')
+        original_fsync = attribution_store._fsync_directory
+        calls = []
+
+        def tracking(path):
+            calls.append(Path(path))
+            return original_fsync(path)
+
+        with mock.patch.object(attribution_store, '_fsync_directory',
+                               side_effect=tracking):
+            attribution_store.record_opinion(
+                run_dir, self.opinion('EXECUTOR', 'ATT-FSYNC'))
+        finding_dir = self.record_path(run_dir, 'ATT-FSYNC').parent
+        self.assertIn(run_dir, calls)
+        self.assertIn(run_dir / 'attribution', calls)
+        self.assertIn(finding_dir, calls)
+        stale = finding_dir / '.ATT-FSYNC.leftover.tmp'
+        stale.write_bytes(b'partial')
+        calls.clear()
+        with mock.patch.object(attribution_store, '_fsync_directory',
+                               side_effect=tracking):
+            attribution_store.record_opinion(
+                run_dir, self.opinion('EXECUTOR', 'ATT-FSYNC'))
+        self.assertFalse(stale.exists())
+        self.assertIn(finding_dir, calls)
+        self.assertIn(run_dir, calls)
+        self.assertIn(run_dir / 'attribution', calls)
+
+    def test_failed_fsync_then_identical_retry_fsyncs_and_cleans_temp(self):
+        run_dir = self.new_run('fsync-retry')
+        attribution_store.record_opinion(
+            run_dir, self.opinion('EXECUTOR', 'ATT-FIRST'))
+        payload = self.opinion('EXECUTOR', 'ATT-RETRY')
+        with mock.patch.object(attribution_store, '_fsync_directory',
+                               side_effect=OSError('synthetic fsync failure')):
+            with self.assertRaises(OSError):
+                attribution_store.record_opinion(run_dir, payload)
+        target = self.record_path(run_dir, 'ATT-RETRY')
+        self.assertTrue(target.is_file())
+        stale = target.parent / '.ATT-RETRY.leftover.tmp'
+        stale.write_bytes(b'partial')
+        calls = []
+        original_fsync = attribution_store._fsync_directory
+
+        def tracking(path):
+            calls.append(Path(path))
+            return original_fsync(path)
+
+        with mock.patch.object(attribution_store, '_fsync_directory',
+                               side_effect=tracking):
+            stored = attribution_store.record_opinion(run_dir, payload)
+        self.assertEqual('ATT-RETRY', stored['id'])
+        self.assertFalse(stale.exists())
+        self.assertIn(target.parent, calls)
+
+    def test_load_record_rejects_noncanonical_record_bytes(self):
+        run_dir = self.new_run('noncanonical')
+        stored = self.record_opinion(run_dir)
+        path = self.record_path(run_dir, stored['id'])
+        path.write_text(
+            json.dumps(stored, sort_keys=True, separators=(',', ':')) + '\n',
+            encoding='utf-8')
+        self.assertNotEqual(canonical(stored), path.read_bytes())
+        self.assertError('STATE_CONFLICT', attribution_store.load_record,
+                         run_dir, FINDING_ID, stored['id'])
 
 
 if __name__ == '__main__':

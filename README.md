@@ -31,9 +31,10 @@ Implemented and offline-tested in this revision:
   under its run directory.
 - **Machine-readable commands**: `init`, `status`, `import`, `list`, `show`,
   `evidence`, `verdict`, `fingerprint [show|bind|refresh]`, `resume`,
-  `validate`, `report`. Every invocation emits exactly one JSON envelope; exit
-  codes are `0` success/business result, `1` fixed `INTERNAL_ERROR`, `2` bad
-  arguments, `3` state conflict or missing material, `4` I/O failure.
+  `validate`, `report`, `attribution [record|compare|adjudicate|status]`.
+  Every invocation emits exactly one JSON envelope; exit codes are `0`
+  success/business result, `1` fixed `INTERNAL_ERROR`, `2` bad arguments, `3`
+  state conflict or missing material, `4` I/O failure.
 - **Four report inputs**: SARIF directly; JSON by RFC 6901 pointer; Markdown
   and natural-language text by exact decoded Unicode code-point ranges
   (`[start, end)`), with role-supplied extraction/context and immutable input
@@ -83,6 +84,16 @@ Implemented and offline-tested in this revision:
   only when the caller explicitly opts in with `--include-description`
   (attesting it is already safe). Untrusted values are escaped as data in
   Markdown and written through text nodes in the single-file offline HTML.
+- **Attribution review records**: immutable per-finding opinions, comparisons
+  and explicit human adjudications are appended by `rtc attribution`, with a
+  durable sorted index and structural current-head validation (never
+  timestamp choice), and read-only derived `human_pending`, `needs_review` and
+  `unresolved` status. Blind bundles use anonymous tokens and a host-only
+  reverse mapping; exact material dependencies come from the finding, current
+  verdict and its evidence archives. Conflicts stay unattended pending, with
+  no extra signature or automatic adjudication. Reports publish only the
+  bounded `attribution` allowlist; runs with no records omit the field. See
+  [docs/usage.md](docs/usage.md).
 - **Installation adapter (verified host: DSH `0.3.0-rc.4`)**: POSIX wrappers
   `install.sh` / `uninstall.sh` plus `tools/install_skill.py` and
   `tools/platforms/dsh.py`, with manifest-owned dev symlink or formal atomic
@@ -341,19 +352,23 @@ Command details:
   raw report text, logs, evidence prose and imported snapshots. The sole
   exception is the optional structured `crash_stack` excerpt copied only for a
   current trusted final `CONFIRMED` row from its bound primary dynamic
-  archive: archive-validated exact sanitizer diagnostic lines and bounded
-  first/last frames (20 head, up to 10 tail; all frames through 30 total;
-  counts, spans, and 16 KiB cap). Report code never scans logs; omitting the
-  field is legal and not a negative verdict. Title, paths, locations,
-  reference strings, and reviewer-selected stack lines still come from input
-  and must be publication-safe before invocation; validation and escaping are
-  not redaction. `--include-description` is an explicit opt-in by a caller
-  attesting the description is already safe; it does not sanitize. The
-  renderer's `[redacted raw log]` key guard is only a narrow structural guard.
-  Never pass a filtered subset back to the renderer; report always renders
-  complete rows. A finding without a trusted final verdict is an incomplete
-  row, never a false `CONFIRMED`. Template changes can make old report
-  artifacts stale; `rtc report` regenerates them.
+  archive: archive-validated exact sanitizer diagnostic lines and the old
+  archived 20-head/10-tail layout (all frames through 30 total; counts, spans,
+  and 16 KiB cap), with raw archives never migrated or rewritten. Public JSON
+  uses a separate derived `layout: "head20-v1"` view: at most 20 head frames,
+  empty `tail_frames`, and `omitted_frames` including former tail frames;
+  re-running `rtc report` regenerates stale report artifacts. Report code
+  never scans logs; omitting the field is legal and not a negative verdict.
+  Title, paths, locations, reference strings, and reviewer-selected stack
+  lines still come from input and must be publication-safe before invocation;
+  validation and escaping are not redaction. `--include-description` is an
+  explicit opt-in by a caller attesting the description is already safe; it
+  does not sanitize. The renderer's `[redacted raw log]` key guard is only a
+  narrow structural guard. Never pass a filtered subset back to the renderer;
+  report always renders complete rows. A finding without a trusted final
+  verdict is an incomplete row, never a false `CONFIRMED`. No automatic
+  address symbolization, debug-info/source inference, or rebuild is
+  implemented, and no reviewed `source_annotations` producer exists yet.
 
 ## Synthetic pilot (automated, not blind/manual acceptance)
 

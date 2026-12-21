@@ -1229,6 +1229,426 @@ class ReportCrashStackHtmlTests(unittest.TestCase):
         self.assertIn('function crashStackText(stack)', js_script(document))
 
 
+def attribution_status(review_state, **overrides):
+    status = {
+        'review_state': review_state,
+        'current_owner': None,
+        'confidence': None,
+        'public_basis': None,
+        'public_difference': None,
+        'disagreement_fields': [],
+        'human_pending': False,
+        'needs_review': False,
+        'unresolved': False,
+        'stale_reason_codes': [],
+    }
+    status.update(overrides)
+    return status
+
+
+def attributed_row(record_id, review_state, *, title='Finding', **overrides):
+    return {
+        'id': record_id,
+        'title': title,
+        'final_verdict': 'CONFIRMED',
+        'confirmation_type': 'DYNAMIC_ONLY',
+        'attribution': attribution_status(review_state, **overrides),
+    }
+
+
+class ReportAttributionReviewTests(unittest.TestCase):
+    """Static bilingual attribution contract; no browser is started here."""
+
+    PUBLIC_ATTRIBUTION_FIELDS = {
+        'review_state', 'current_owner', 'confidence', 'public_basis',
+        'public_difference', 'disagreement_fields', 'human_pending',
+        'needs_review', 'unresolved', 'stale_reason_codes',
+    }
+
+    def six_state_rows(self):
+        return [
+            attributed_row(
+                'FIND-001', 'AGREED', current_owner='TARGET',
+                confidence='HIGH', public_basis='Approved public basis.'),
+            attributed_row(
+                'FIND-002', 'ATTRIBUTION_CONFLICT',
+                # These private/conflicting values must be stripped by the
+                # public projection; a conflict never displays an owner.
+                current_owner='SANITIZER', confidence='HIGH',
+                public_basis='Hidden conflict basis.',
+                public_difference='Approved public difference.',
+                disagreement_fields=['owner', 'confidence'],
+                human_pending=True),
+            attributed_row(
+                'FIND-003', 'ADJUDICATED', current_owner='HARNESS',
+                public_basis='Approved adjudication basis.',
+                public_difference='Approved public difference.',
+                disagreement_fields=['owner']),
+            attributed_row(
+                'FIND-004', 'UNDETERMINED',
+                current_owner='UNDETERMINED', confidence='LOW',
+                public_basis='Both reviews could not determine an owner.',
+                unresolved=True),
+            attributed_row(
+                'FIND-005', 'STALE',
+                # Stale statuses must not expose the pre-staleness values.
+                current_owner='TARGET', confidence='HIGH',
+                public_basis='Hidden stale basis.',
+                public_difference='Hidden stale difference.',
+                disagreement_fields=['owner'],
+                needs_review=True,
+                stale_reason_codes=[
+                    'MATERIALS_CHANGED', 'INDEXED_RECORD_MISSING'],
+            ),
+            attributed_row(
+                'FIND-006', 'PENDING',
+                # Pending statuses must not expose a proposed owner/basis.
+                current_owner='TARGET', confidence='MEDIUM',
+                public_basis='Hidden pending basis.',
+                public_difference='Hidden pending difference.',
+                disagreement_fields=['public_basis'],
+                needs_review=True),
+        ]
+
+    def test_rows_without_attribution_render_no_section_or_placeholder(self):
+        for value in (None, '', 'text', [], 7, {},
+                      {'review_state': 'NOT_A_STATE'}):
+            with self.subTest(attribution=value):
+                row = {'id': 'FIND-001', 'title': 'No attribution review',
+                       'attribution': value}
+                out = render([row])
+                finding = report_module.render_finding(row)
+                self.assertNotIn('Attribution review', out['md'])
+                self.assertNotIn('Attribution review', finding)
+                self.assertNotIn('attribution', json.loads(out['json'])['rows'][0])
+                document = out['html']
+                self.assertNotIn('attribution', embedded_payload(document)['rows'][0])
+                self.assertNotIn('<section class="attribution-review"', document)
+                script = js_script(document)
+                self.assertIn(
+                    'if (!isObject(row.attribution)) return;', script)
+
+    def test_six_review_states_render_in_markdown_summary_and_detail(self):
+        rows = self.six_state_rows()
+        out = render(rows)
+        markdown = out['md']
+        self.assertEqual(markdown.count('##### Attribution review'), 6)
+        expected = {
+            'FIND-001': ('Agreed (AGREED)', 'Target (TARGET)', 'High (HIGH)',
+                         'Approved public basis.'),
+            'FIND-002': ('Attribution conflict (ATTRIBUTION_CONFLICT)',
+                         'unavailable', 'unavailable'),
+            'FIND-003': ('Adjudicated (ADJUDICATED)', 'Harness (HARNESS)',
+                         'unavailable', 'Approved adjudication basis.'),
+            'FIND-004': ('Undetermined (UNDETERMINED)',
+                         'Undetermined (UNDETERMINED)', 'Low (LOW)'),
+            'FIND-005': ('Stale (STALE)', 'unavailable', 'unavailable'),
+            'FIND-006': ('Pending comparison (PENDING)', 'unavailable',
+                         'unavailable'),
+        }
+        for row_id, values in expected.items():
+            start = markdown.index(f'- ID: {row_id}')
+            end = markdown.find('\n#### Record ', start + 1)
+            section = markdown[start:end if end != -1 else None]
+            with self.subTest(row=row_id):
+                self.assertIn('##### Attribution review', section)
+                self.assertIn(f'- Review state: {values[0]}', section)
+                self.assertIn(f'- Current owner: {values[1]}', section)
+                self.assertIn(f'- Confidence: {values[2]}', section)
+                for value in values[3:]:
+                    self.assertIn(value, section)
+                for forbidden in ('undefined', 'None', 'PRIVATE_',
+                                  'Hidden '):
+                    self.assertNotIn(forbidden, section)
+
+        agreed = markdown.split('- ID: FIND-001', 1)[1].split(
+            '\n#### Record ', 1)[0]
+        self.assertIn('- Public difference: none', agreed)
+        self.assertIn('- Disagreement fields: none', agreed)
+        self.assertIn('- Human pending: No', agreed)
+        self.assertIn('- Needs review: No', agreed)
+        self.assertIn('- Unresolved: No', agreed)
+        self.assertIn('- Stale reason codes: none', agreed)
+
+        conflict = markdown.split('- ID: FIND-002', 1)[1].split(
+            '\n#### Record ', 1)[0]
+        for line in (
+                '- Public basis: unavailable',
+                '- Public difference: Approved public difference.',
+                '- Disagreement fields: Owner (owner), Confidence (confidence)',
+                '- Human pending: Yes',
+                '- Needs review: No',
+                '- Unresolved: No',
+                '- Stale reason codes: none'):
+            self.assertIn(line, conflict)
+        self.assertNotIn('SANITIZER', conflict)
+        self.assertNotIn('Hidden conflict basis', conflict)
+
+        adjudicated = markdown.split('- ID: FIND-003', 1)[1].split(
+            '\n#### Record ', 1)[0]
+        self.assertIn('- Public basis: Approved adjudication basis.',
+                      adjudicated)
+        self.assertIn('- Disagreement fields: Owner (owner)', adjudicated)
+        self.assertIn('- Human pending: No', adjudicated)
+
+        undetermined = markdown.split('- ID: FIND-004', 1)[1].split(
+            '\n#### Record ', 1)[0]
+        self.assertIn('- Unresolved: Yes', undetermined)
+        self.assertIn('- Public basis: Both reviews could not determine an owner.',
+                      undetermined)
+
+        stale = markdown.split('- ID: FIND-005', 1)[1].split(
+            '\n#### Record ', 1)[0]
+        self.assertIn('- Needs review: Yes', stale)
+        self.assertIn('- Public difference: none', stale)
+        self.assertIn('- Disagreement fields: none', stale)
+        self.assertIn('- Stale reason codes: Indexed record missing '
+                      '(INDEXED_RECORD_MISSING), Materials changed '
+                      '(MATERIALS_CHANGED)', stale)
+        for hidden in ('TARGET', 'HIGH', 'Hidden stale basis',
+                       'Hidden stale difference'):
+            self.assertNotIn(hidden, stale)
+
+        pending = markdown.split('- ID: FIND-006', 1)[1].split(
+            '\n#### Record ', 1)[0]
+        self.assertIn('- Needs review: Yes', pending)
+        self.assertIn('- Public basis: unavailable', pending)
+        for hidden in ('TARGET', 'MEDIUM', 'Hidden pending basis',
+                       'Hidden pending difference'):
+            self.assertNotIn(hidden, pending)
+
+        for row in rows:
+            with self.subTest(finding=row['id']):
+                finding = report_module.render_finding(row)
+                self.assertIn('## Attribution review', finding)
+                self.assertIn('Review state:', finding)
+        finding = report_module.render_finding(rows[1])
+        self.assertIn(
+            '- Current owner: unavailable', finding)
+        self.assertIn(
+            '- Disagreement fields: Owner (owner), Confidence (confidence)',
+            finding)
+        self.assertIn('- Public difference: Approved public difference.',
+                      finding)
+
+    def test_attribution_section_follows_crash_stack_in_both_markdown_views(self):
+        crash_stack, _, _ = crash_stack_valid_case(10)
+        row = attributed_row(
+            'FIND-001', 'AGREED', current_owner='TARGET',
+            confidence='HIGH', public_basis='Public basis only.')
+        row['crash_stack'] = deepcopy(crash_stack)
+        out = render([row])
+        for name, text in (
+                ('summary', out['md']),
+                ('finding', report_module.render_finding(row))):
+            with self.subTest(view=name):
+                self.assertGreater(text.index('Attribution review'),
+                                   text.index('Sanitizer crash stack'))
+                self.assertLess(text.index('Attribution review'),
+                                text.index('Public basis: Public basis only.'))
+        # A review summary remains visible even without any stack excerpt.
+        bare = attributed_row(
+            'FIND-002', 'AGREED', current_owner='TARGET',
+            confidence='HIGH', public_basis='No stack needed.')
+        self.assertIn('Attribution review', render([bare])['md'])
+        self.assertIn('Attribution review',
+                      report_module.render_finding(bare))
+        self.assertNotIn('Sanitizer crash stack', render([bare])['md'])
+
+    def test_interactive_html_appends_attribution_after_crash_stack_safely(self):
+        rows = self.six_state_rows()
+        out = render(rows)
+        document = out['html']
+        script = js_script(document)
+        for token in (
+                'function appendAttribution(panel, row)',
+                'appendAttribution(panel, row);',
+                'if (!isObject(row.attribution)) return;',
+                "section.appendChild(element('h4', null, 'Attribution review'));",
+                "add('Review state'",
+                "add('Current owner'",
+                "add('Confidence'",
+                "add('Public basis'",
+                "add('Public difference'",
+                "add('Disagreement fields'",
+                "add('Human pending'",
+                "add('Needs review'",
+                "add('Unresolved'",
+                "add('Stale reason codes'",
+                ):
+            with self.subTest(token=token):
+                self.assertIn(token, script)
+        open_detail = re.search(
+            r'function openDetail\(rowId, trigger\) \{(.*?)\n  \}',
+            script, re.DOTALL).group(1)
+        appended_crash = open_detail.index('appendCrashStack(panel, row);')
+        appended_attr = open_detail.index('appendAttribution(panel, row);')
+        fields = open_detail.index('var dataSection = ')
+        self.assertLess(appended_crash, appended_attr)
+        self.assertLess(appended_attr, fields)
+        body = re.search(
+            r'function appendAttribution\(panel, row\) \{(.*?)\n  \}',
+            script, re.DOTALL).group(1)
+        self.assertIn('element(', body)
+        for forbidden in ('innerHTML', 'outerHTML', 'insertAdjacentHTML',
+                          'document.write', '${'):
+            self.assertNotIn(forbidden, body)
+        payload = embedded_payload(document)
+        for row in payload['rows']:
+            self.assertEqual(set(row['attribution']),
+                             self.PUBLIC_ATTRIBUTION_FIELDS)
+
+    def test_hostile_attribution_text_is_escaped_on_all_outputs(self):
+        hostile = ('<script>alert("x")</script> & `tick`\n'
+                   "second 'single' line </script>")
+        rows = [
+            attributed_row(
+                'FIND-001', 'ATTRIBUTION_CONFLICT',
+                public_difference=hostile,
+                disagreement_fields=['public_basis'],
+                human_pending=True),
+            attributed_row(
+                'FIND-002', 'AGREED', current_owner='TARGET',
+                confidence='HIGH', public_basis=hostile),
+        ]
+        out = render(rows)
+        markdown = out['md']
+        finding = report_module.render_finding(rows[1])
+        for name, text in (('summary', markdown), ('finding', finding)):
+            with self.subTest(markdown=name):
+                self.assertNotIn('<script>', text)
+                self.assertNotIn('</script>', text)
+                self.assertNotIn('<', text)
+                self.assertIn('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;',
+                              text)
+                self.assertIn('&lt;/script&gt;', text)
+                self.assertIn('\\`tick\\`', text)
+                self.assertIn('&#x27;single&#x27;', text)
+                self.assertIn('second &#x27;single&#x27; line', text)
+        self.assertNotIn('`tick`', markdown)
+        finding_section = finding.split('## Attribution review\n\n', 1)[1].split(
+            '\n\n## Available row data', 1)[0]
+        self.assertNotIn('`tick`', finding_section)
+        self.assertIn('\\`tick\\`', finding_section)
+        document = out['html']
+        self.assertNotIn('<script>alert', document)
+        self.assertEqual(document.count('<script'), 2)
+        self.assertEqual(document.count('</script>'), 2)
+        start = document.index(SCRIPT_START) + len(SCRIPT_START)
+        end = document.index('</script>', start)
+        embedded = document[start:end]
+        self.assertNotIn('<', embedded)
+        self.assertNotIn('>', embedded)
+        self.assertNotIn('&', embedded)
+        payload = json.loads(embedded)
+        self.assertEqual(payload['rows'][0]['attribution']['public_difference'],
+                         hostile.replace('\n', ' '))
+        self.assertEqual(payload['rows'][1]['attribution']['public_basis'],
+                         hostile.replace('\n', ' '))
+        script = js_script(document)
+        self.assertNotIn('alert("x")', script)
+
+    def test_private_attribution_fields_are_not_rendered_or_embedded(self):
+        row = attributed_row(
+            'FIND-001', 'ADJUDICATED', current_owner='HARNESS',
+            public_basis='Approved public rationale.',
+            public_difference='Approved public difference.',
+            disagreement_fields=['owner'])
+        row['attribution'].update({
+            'private_reason': 'PRIVATE_SENTINEL private reasoning',
+            'actor': 'PRIVATE_SENTINEL actor',
+            'history': [{'rationale': 'PRIVATE_SENTINEL history'}],
+            'adjudication_ref': {'id': 'PRIVATE_SENTINEL record'},
+            'comparison_ref': {'id': 'PRIVATE_SENTINEL comparison'},
+            'dependencies': [{'id': 'PRIVATE_SENTINEL dependency'}],
+            'nested': {'private_reason': 'PRIVATE_SENTINEL nested'},
+            'raw_log': 'PRIVATE_SENTINEL full log',
+        })
+        out = render([row])
+        finding = report_module.render_finding(row)
+        payload = json.loads(out['json'])
+        self.assertEqual(set(payload['rows'][0]['attribution']),
+                         self.PUBLIC_ATTRIBUTION_FIELDS)
+        for name, text in (('json', out['json']), ('summary md', out['md']),
+                           ('summary html', out['html']),
+                           ('finding md', finding)):
+            with self.subTest(output=name):
+                self.assertNotIn('PRIVATE_SENTINEL', text)
+        self.assertEqual(
+            payload['rows'][0]['attribution']['public_basis'],
+            'Approved public rationale.')
+        self.assertNotIn('private_reason',
+                         payload['rows'][0]['attribution'])
+        self.assertIn('Attribution review', out['md'])
+        self.assertIn('Attribution review', finding)
+
+    def test_attribution_counts_cover_full_rows_independent_of_order(self):
+        rows = [
+            attributed_row('FIND-001', 'AGREED', current_owner='TARGET',
+                           confidence='HIGH'),
+            attributed_row('FIND-004', 'ATTRIBUTION_CONFLICT',
+                           human_pending=True),
+            attributed_row('FIND-002', 'ATTRIBUTION_CONFLICT',
+                           human_pending=True),
+            attributed_row('FIND-003', 'STALE', needs_review=True,
+                           stale_reason_codes=['MATERIALS_CHANGED']),
+            attributed_row('FIND-005', 'PENDING', needs_review=True),
+            attributed_row('FIND-006', 'ADJUDICATED',
+                           current_owner='TARGET',
+                           public_basis='Final public basis.'),
+            {'id': 'FIND-007', 'title': 'No review yet'},
+            {'id': 'FIND-008', 'title': 'Invalid review',
+             'attribution': {'review_state': 'BAD'}},
+        ]
+        for order, ordered in (('forward', rows), ('reverse', rows[::-1])):
+            with self.subTest(order=order):
+                out = render(ordered)
+                markdown = out['md']
+                for line in (
+                        '- Human pending attribution conflicts: 2',
+                        '- Pending conflict IDs: FIND-002, FIND-004',
+                        '- Other attribution needs review: 2'):
+                    self.assertIn(line, markdown)
+                document = out['html']
+                for label, value in (
+                        ('Human pending attribution conflicts', '2'),
+                        ('Pending conflict IDs', 'FIND-002, FIND-004'),
+                        ('Other attribution needs review', '2')):
+                    self.assertIn(
+                        f'<th scope="row">{label}</th><td>{value}</td>',
+                        document)
+                # Counts are rendered into the static summary rather than
+                # recalculated from the filtered table subset in JavaScript.
+                script = js_script(document)
+                apply_filters = re.search(
+                    r'function applyFilters\(\) \{(.*?)\n  \}',
+                    script, re.DOTALL).group(1)
+                self.assertNotIn('review_state', apply_filters)
+                self.assertNotIn('human_pending', apply_filters)
+                self.assertNotIn('needs_review', apply_filters)
+        # Rows without attribution add no placeholder section but do count
+        # in the totals only when their public flags say so.
+        no_attr = render([{'id': 'FIND-001', 'title': 'A'}])
+        self.assertIn('- Human pending attribution conflicts: 0',
+                      no_attr['md'])
+        self.assertIn('- Pending conflict IDs: none', no_attr['md'])
+        self.assertIn('- Other attribution needs review: 0', no_attr['md'])
+        self.assertNotIn('Attribution review', no_attr['md'])
+
+    def test_hostile_pending_id_is_escaped_in_summary_counts(self):
+        hostile_id = 'FIND-<script>alert("id")</script>`x`'
+        row = attributed_row(
+            hostile_id, 'ATTRIBUTION_CONFLICT', human_pending=True)
+        out = render([row])
+        self.assertNotIn('<script>alert("id")', out['html'])
+        self.assertNotIn('<script>alert("id")', out['md'])
+        self.assertIn('&lt;script&gt;alert(&quot;id&quot;)&lt;/script&gt;',
+                      out['html'])
+        self.assertIn(
+            '- Pending conflict IDs: FIND-&lt;script&gt;alert(&quot;id&quot;)'
+            '&lt;/script&gt;\\`x\\`', out['md'])
+
+
 class ReportTemplateSourceTests(unittest.TestCase):
     def test_templates_are_static_offline_and_html_has_one_data_slot(self):
         templates = (Path(report_module.__file__).resolve().parent.parent

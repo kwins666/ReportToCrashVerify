@@ -9,6 +9,7 @@ import html
 import json
 from collections.abc import Mapping
 
+import attribution as attribution_module
 from crash_stack import format_excerpt
 
 LABELS = {
@@ -24,6 +25,54 @@ LABELS = {
     'NOT_PROVIDED': '未提供', 'AVAILABLE': '可用', 'COVERED_CLAIM': '有覆盖声明',
 }
 
+_ATTRIBUTION_STATE_LABELS = {
+    'PENDING': '待对照',
+    'AGREED': '已一致',
+    'UNDETERMINED': '无法确定',
+    'ATTRIBUTION_CONFLICT': '存在归属争议',
+    'ADJUDICATED': '已人工裁定',
+    'STALE': '已过期',
+}
+_ATTRIBUTION_OWNER_LABELS = {
+    'TARGET': '目标程序',
+    'HARNESS': '测试框架',
+    'DEPENDENCY': '依赖项',
+    'SANITIZER': 'Sanitizer',
+    'ENVIRONMENT': '环境',
+    'MIXED': '混合责任',
+    'UNDETERMINED': '无法确定',
+}
+_ATTRIBUTION_CONFIDENCE_LABELS = {
+    'LOW': '低',
+    'MEDIUM': '中',
+    'HIGH': '高',
+}
+_ATTRIBUTION_DISAGREEMENT_LABELS = {
+    'owner': '责任归属',
+    'confidence': '置信度',
+    'public_basis': '公开依据',
+}
+_ATTRIBUTION_STALE_REASON_LABELS = {
+    'INDEXED_RECORD_MISSING': '索引记录缺失',
+    'SUPERSEDES_MISSING': '被取代的裁定缺失',
+    'SUPERSEDES_DIGEST_MISMATCH': '被取代的裁定摘要不匹配',
+    'SUPERSEDES_KIND': '被取代的记录类型无效',
+    'MATERIALS_CHANGED': '材料已变化',
+    'REVIEW_REF_MISSING': '审查引用缺失',
+    'REVIEW_REF_DIGEST_MISMATCH': '审查引用摘要不匹配',
+    'REVIEW_REF_KIND': '审查引用类型无效',
+    'REVIEW_ROLES_INVALID': '审查角色无效',
+    'COMPARISON_MISSING': '对照记录缺失',
+    'COMPARISON_DIGEST_MISMATCH': '对照记录摘要不匹配',
+    'COMPARISON_KIND': '对照记录类型无效',
+    'COMPARISON_OPINIONS_MISMATCH': '对照意见不匹配',
+    'COMPARISON_STALE': '对照已过期',
+    'DEPENDENCIES_CHANGED': '依赖材料已变化',
+}
+_ATTRIBUTION_NO_OWNER_STATES = frozenset((
+    'PENDING', 'ATTRIBUTION_CONFLICT', 'STALE',
+))
+
 
 def _esc(value):
     if value is None:
@@ -37,6 +86,115 @@ def _esc(value):
 
 def display(value):
     return LABELS.get(value, '—' if value is None else str(value))
+
+
+def _public_attribution(row):
+    if not isinstance(row, Mapping):
+        return None
+    value = row.get('attribution')
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        return attribution_module.public_status(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _attribution_label(labels, value):
+    if not isinstance(value, str) or not value:
+        return '不可用'
+    label = labels.get(value)
+    if label is None:
+        return value
+    return f'{label}（{value}）'
+
+
+def _attribution_counts(rows):
+    pending_ids = []
+    other_needs_review = 0
+    for row in rows:
+        public = _public_attribution(row)
+        if public is None:
+            continue
+        if public.get('human_pending') is True:
+            pending_ids.append(str(row.get('id', '')))
+        elif public.get('needs_review') is True:
+            other_needs_review += 1
+    return {
+        'human_pending': len(pending_ids),
+        'pending_ids': sorted(pending_ids),
+        'other_needs_review': other_needs_review,
+    }
+
+
+def _attribution_section(row):
+    """Render the independent attribution review section as escaped HTML."""
+    public = _public_attribution(row)
+    if public is None:
+        return ''
+    state = public['review_state']
+    no_owner = state in _ATTRIBUTION_NO_OWNER_STATES
+    state_text = _esc(_attribution_label(_ATTRIBUTION_STATE_LABELS, state))
+    owner = public.get('current_owner')
+    if no_owner or owner is None:
+        owner_text = '不可用'
+    else:
+        owner_text = _esc(
+            _attribution_label(_ATTRIBUTION_OWNER_LABELS, owner))
+    confidence = public.get('confidence')
+    if no_owner or confidence is None:
+        confidence_text = '不可用'
+    else:
+        confidence_text = _esc(
+            _attribution_label(_ATTRIBUTION_CONFIDENCE_LABELS, confidence))
+    basis = public.get('public_basis')
+    if isinstance(basis, str) and basis:
+        basis_text = _esc(basis)
+    elif no_owner:
+        basis_text = '不可用'
+    else:
+        basis_text = '未提供'
+    difference = public.get('public_difference')
+    if isinstance(difference, str) and difference:
+        difference_text = _esc(difference)
+    else:
+        difference_text = '无'
+    fields = public.get('disagreement_fields')
+    if isinstance(fields, (list, tuple)) and fields:
+        field_text = _esc('、'.join(
+            _attribution_label(_ATTRIBUTION_DISAGREEMENT_LABELS, field)
+            for field in fields if isinstance(field, str)))
+    else:
+        field_text = '无'
+    codes = public.get('stale_reason_codes')
+    if isinstance(codes, (list, tuple)) and codes:
+        code_text = _esc('、'.join(
+            _attribution_label(_ATTRIBUTION_STALE_REASON_LABELS, code)
+            for code in codes if isinstance(code, str)))
+    else:
+        code_text = '无'
+    rows = [
+        ('审查状态', state_text),
+        ('当前责任归属', owner_text),
+        ('置信度', confidence_text),
+        ('公开依据', basis_text),
+        ('公开分歧', difference_text),
+        ('分歧字段', field_text),
+        ('待人工裁定',
+         '是' if public.get('human_pending') is True else '否'),
+        ('需要复核',
+         '是' if public.get('needs_review') is True else '否'),
+        ('尚未解决', '是' if public.get('unresolved') is True else '否'),
+        ('过期原因码', code_text),
+    ]
+    table_rows = ''.join(
+        f'<tr><th scope="row">{label}</th><td>{value}</td></tr>'
+        for label, value in rows)
+    return (
+        '<section class="attribution-review-section">'
+        '<h4>崩溃归属审查</h4>'
+        f'<table class="attribution-review"><tbody>{table_rows}</tbody></table>'
+        '</section>')
 
 
 def _crash_stack_section(row):
@@ -78,6 +236,8 @@ def _crash_stack_section(row):
 def render_summary(rows, summary, *, metadata=None, dimensions=None):
     rows = list(rows)
     dimensions = dimensions or {}
+    attribution_counts = _attribution_counts(rows)
+    pending_ids = ', '.join(attribution_counts['pending_ids']) or '无'
     html_parts = [
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
@@ -92,7 +252,11 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
         f'<tr><th>记录总数</th><td>{summary.get("total_records", len(rows))}</td></tr>',
         f'<tr><th>独立问题</th><td>{summary.get("unique_primaries", 0)}</td></tr>',
         f'<tr><th>重复记录</th><td>{summary.get("duplicates", 0)}</td></tr>',
-        f'<tr><th>未完成</th><td>{summary.get("incomplete", 0)}</td></tr></tbody></table>',
+        f'<tr><th>未完成</th><td>{summary.get("incomplete", 0)}</td></tr>',
+        f'<tr><th>待裁定归属冲突</th><td>{attribution_counts["human_pending"]}</td></tr>',
+        f'<tr><th>待裁定问题编号</th><td>{_esc(pending_ids)}</td></tr>',
+        f'<tr><th>其他归属待复核</th><td>{attribution_counts["other_needs_review"]}</td></tr>',
+        '</tbody></table>',
         '<h2>最终裁决</h2><ul>',
     ]
     for key, count in (summary.get('verdict_distribution') or {}).items():
@@ -127,6 +291,7 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
             html_parts.append(f'<tr><th>{_esc(label)}</th><td>{_esc(value)}</td></tr>')
         html_parts.append('</tbody></table>')
         html_parts.append(_crash_stack_section(row))
+        html_parts.append(_attribution_section(row))
         html_parts.append('</section>')
     html_parts.append('<p>本报告由离线证据生成；未执行的验证不表示已通过。打印或另存为 PDF 是浏览器派生的副本。</p>')
     html_parts.append('</main></body></html>\n')
@@ -151,6 +316,7 @@ def render_finding(row, dimension):
         body.append(f'<li><code>{_esc(ref)}</code></li>')
     body.append('</ul>')
     body.append(_crash_stack_section(row))
+    body.append(_attribution_section(row))
     body.append('<p>未执行或证据不足均如实保留；证据完整性不代表漏洞不存在。</p></main></body></html>\n')
     return ''.join(body)
 

@@ -140,6 +140,294 @@ class LocalizedCrashStackReportTests(unittest.TestCase):
                     self.assertNotIn('Sanitizer 崩溃栈', page)
 
 
+def z_attribution_row(record_id, review_state, *, title='归属审查问题', **overrides):
+    status = {
+        'review_state': review_state,
+        'current_owner': None,
+        'confidence': None,
+        'public_basis': None,
+        'public_difference': None,
+        'disagreement_fields': [],
+        'human_pending': False,
+        'needs_review': False,
+        'unresolved': False,
+        'stale_reason_codes': [],
+    }
+    status.update(overrides)
+    return {
+        'id': record_id,
+        'title': title,
+        'final_verdict': 'CONFIRMED',
+        'confirmation_type': 'DYNAMIC_ONLY',
+        'attribution': status,
+    }
+
+
+class LocalizedAttributionReviewTests(unittest.TestCase):
+    """Static Chinese HTML checks for the independent attribution section."""
+
+    PUBLIC_FIELDS = {
+        'review_state', 'current_owner', 'confidence', 'public_basis',
+        'public_difference', 'disagreement_fields', 'human_pending',
+        'needs_review', 'unresolved', 'stale_reason_codes',
+    }
+
+    def pages(self, rows, summary=None):
+        rows = list(rows)
+        summary = summary if summary is not None else {'total_records': len(rows)}
+        return {
+            'summary': report_zh.render_summary(
+                rows, summary, metadata={'run_id': 'RUN-001'}),
+            'finding': report_zh.render_finding(rows[0], {'dimensions': {}}),
+        }
+
+    def six_state_rows(self):
+        return [
+            z_attribution_row(
+                'FIND-001', 'AGREED', current_owner='TARGET',
+                confidence='HIGH', public_basis='已批准的公开依据。'),
+            z_attribution_row(
+                'FIND-002', 'ATTRIBUTION_CONFLICT',
+                current_owner='SANITIZER', confidence='HIGH',
+                public_basis='隐藏的冲突依据。',
+                public_difference='已批准的公开分歧。',
+                disagreement_fields=['owner', 'confidence'],
+                human_pending=True),
+            z_attribution_row(
+                'FIND-003', 'ADJUDICATED', current_owner='HARNESS',
+                public_basis='已批准的人工裁定依据。',
+                public_difference='已批准的公开分歧。',
+                disagreement_fields=['owner']),
+            z_attribution_row(
+                'FIND-004', 'UNDETERMINED',
+                current_owner='UNDETERMINED', confidence='LOW',
+                public_basis='双方均无法确定责任归属。', unresolved=True),
+            z_attribution_row(
+                'FIND-005', 'STALE', current_owner='TARGET',
+                confidence='HIGH', public_basis='隐藏的过期依据。',
+                public_difference='隐藏的过旧分歧。',
+                disagreement_fields=['owner'], needs_review=True,
+                stale_reason_codes=[
+                    'MATERIALS_CHANGED', 'INDEXED_RECORD_MISSING']),
+            z_attribution_row(
+                'FIND-006', 'PENDING', current_owner='TARGET',
+                confidence='MEDIUM', public_basis='隐藏的待审依据。',
+                public_difference='隐藏的待审分歧。',
+                disagreement_fields=['public_basis'], needs_review=True),
+        ]
+
+    def test_rows_without_attribution_have_no_section_in_either_page(self):
+        for value in (None, '', 'text', [], 7, {},
+                      {'review_state': 'NOT_A_STATE'}):
+            with self.subTest(attribution=value):
+                row = {'id': 'FIND-001', 'title': '无归属审查'}
+                if value is not None:
+                    row['attribution'] = value
+                for name, page in self.pages([row]).items():
+                    with self.subTest(page=name):
+                        self.assertNotIn('崩溃归属审查', page)
+                        self.assertNotIn('attribution-review', page)
+
+    def test_six_review_states_render_escaped_in_summary_and_detail_pages(self):
+        rows = self.six_state_rows()
+        pages = self.pages(rows)
+        self.assertEqual(pages['summary'].count('<h4>崩溃归属审查</h4>'), 6)
+        expectations = {
+            'FIND-001': ('已一致（AGREED）', '目标程序（TARGET）',
+                         '高（HIGH）', '已批准的公开依据。'),
+            'FIND-002': ('存在归属争议（ATTRIBUTION_CONFLICT）', '不可用',
+                         '不可用', '已批准的公开分歧。'),
+            'FIND-003': ('已人工裁定（ADJUDICATED）', '测试框架（HARNESS）',
+                         '不可用', '已批准的人工裁定依据。'),
+            'FIND-004': ('无法确定（UNDETERMINED）',
+                         '无法确定（UNDETERMINED）', '低（LOW）',
+                         '双方均无法确定责任归属。'),
+            'FIND-005': ('已过期（STALE）', '不可用', '不可用'),
+            'FIND-006': ('待对照（PENDING）', '不可用', '不可用'),
+        }
+        for row_id, values in expectations.items():
+            for page_name, page in pages.items():
+                # The detail page only contains the first row; check each row
+                # on the summary and the matching standalone detail page.
+                if page_name == 'finding' and row_id != 'FIND-001':
+                    continue
+                with self.subTest(row=row_id, page=page_name):
+                    if page_name == 'summary':
+                        start = page.index(f'<section id="{row_id}">')
+                        end = page.find('<section id="', start + 1)
+                        section = page[start:end if end != -1 else None]
+                    else:
+                        section = page
+                    self.assertIn('崩溃归属审查', section)
+                    for value in values:
+                        self.assertIn(value, section)
+                    for forbidden in ('undefined', 'None', 'PRIVATE_', '隐藏的'):
+                        self.assertNotIn(forbidden, section)
+        # Each standalone detail page shows the same public section.
+        for row in rows:
+            detail = report_zh.render_finding(row, {'dimensions': {}})
+            self.assertIn('崩溃归属审查', detail)
+            self.assertEqual(detail.count('<h4>崩溃归属审查</h4>'), 1)
+        agreed = pages['summary'].split('<section id="FIND-001">', 1)[1].split(
+            '</section>', 1)[0]
+        self.assertIn('<th scope="row">公开分歧</th><td>无</td>', agreed)
+        self.assertIn('<th scope="row">分歧字段</th><td>无</td>', agreed)
+        self.assertIn('<th scope="row">待人工裁定</th><td>否</td>', agreed)
+        self.assertIn('<th scope="row">需要复核</th><td>否</td>', agreed)
+        self.assertIn('<th scope="row">尚未解决</th><td>否</td>', agreed)
+        self.assertIn('<th scope="row">过期原因码</th><td>无</td>', agreed)
+        adjudicated = pages['summary'].split(
+            '<section id="FIND-003">', 1)[1].split('</section>', 1)[0]
+        self.assertIn('已批准的人工裁定依据。', adjudicated)
+        self.assertIn('责任归属（owner）', adjudicated)
+        stale = pages['summary'].split('<section id="FIND-005">', 1)[1].split(
+            '</section>', 1)[0]
+        self.assertIn('<th scope="row">需要复核</th><td>是</td>', stale)
+        self.assertIn('索引记录缺失（INDEXED_RECORD_MISSING）', stale)
+        self.assertIn('材料已变化（MATERIALS_CHANGED）', stale)
+        self.assertNotIn('目标程序', stale)
+        self.assertNotIn('已过期依据', stale)
+        pending = pages['summary'].split('<section id="FIND-006">', 1)[1].split(
+            '</section>', 1)[0]
+        self.assertIn('<th scope="row">需要复核</th><td>是</td>', pending)
+        self.assertIn('<th scope="row">当前责任归属</th><td>不可用</td>', pending)
+        self.assertNotIn('隐藏的待审依据', pending)
+        conflict = pages['summary'].split(
+            '<section id="FIND-002">', 1)[1].split('</section>', 1)[0]
+        self.assertIn('已批准的公开分歧。', conflict)
+        self.assertIn('责任归属（owner）、置信度（confidence）', conflict)
+        self.assertIn('<th scope="row">待人工裁定</th><td>是</td>', conflict)
+        self.assertIn('<th scope="row">需要复核</th><td>否</td>', conflict)
+        self.assertNotIn('SANITIZER', conflict)
+        undetermined = pages['summary'].split(
+            '<section id="FIND-004">', 1)[1].split('</section>', 1)[0]
+        self.assertIn('<th scope="row">尚未解决</th><td>是</td>', undetermined)
+        self.assertIn('无法确定（UNDETERMINED）', undetermined)
+
+    def test_attribution_follows_crash_stack_and_works_without_excerpt(self):
+        crash_stack, _, _ = crash_stack_valid_case(10)
+        row = z_attribution_row(
+            'FIND-001', 'AGREED', current_owner='TARGET',
+            confidence='HIGH', public_basis='无摘录也显示公开依据。')
+        row['crash_stack'] = deepcopy(crash_stack)
+        pages = self.pages([row])
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                self.assertGreater(page.index('崩溃归属审查'),
+                                   page.index('Sanitizer 崩溃栈'))
+                self.assertIn('无摘录也显示公开依据。', page)
+        bare = z_attribution_row(
+            'FIND-002', 'AGREED', current_owner='TARGET',
+            confidence='HIGH', public_basis='没有摘录仍保留摘要。')
+        bare_pages = self.pages([bare])
+        for name, page in bare_pages.items():
+            with self.subTest(bare_page=name):
+                self.assertIn('崩溃归属审查', page)
+                self.assertIn('没有摘录仍保留摘要。', page)
+                self.assertNotIn('Sanitizer 崩溃栈', page)
+
+    def test_hostile_attribution_text_is_escaped_on_both_chinese_pages(self):
+        hostile = ('<script>alert("x")</script> & `tick`\n'
+                   "second 'single' line </script>")
+        agreed = z_attribution_row(
+            'FIND-001', 'AGREED', current_owner='TARGET',
+            confidence='HIGH', public_basis=hostile)
+        conflict = z_attribution_row(
+            'FIND-002', 'ATTRIBUTION_CONFLICT', public_difference=hostile,
+            disagreement_fields=['public_basis'], human_pending=True)
+        pages = {
+            'summary': report_zh.render_summary(
+                [agreed, conflict], {'total_records': 2}),
+            'agreed_finding': report_zh.render_finding(
+                agreed, {'dimensions': {}}),
+            'conflict_finding': report_zh.render_finding(
+                conflict, {'dimensions': {}}),
+        }
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                self.assertNotIn('<script>alert', page)
+                self.assertNotIn('</script>', page)
+                self.assertEqual(page.count('<script'), 0)
+                self.assertIn(
+                    '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;',
+                    page)
+                self.assertIn('&lt;/script&gt;', page)
+                self.assertIn('&amp; `tick`', page)
+                self.assertIn('&#x27;single&#x27;', page)
+                self.assertIn('second &#x27;single&#x27; line', page)
+
+    def test_private_attribution_fields_are_never_rendered_in_chinese_pages(self):
+        row = z_attribution_row(
+            'FIND-001', 'ADJUDICATED', current_owner='HARNESS',
+            public_basis='已批准的人工裁定依据。',
+            public_difference='已批准的公开分歧。',
+            disagreement_fields=['owner'])
+        row['attribution'].update({
+            'private_reason': 'PRIVATE_SENTINEL 私有理由',
+            'actor': 'PRIVATE_SENTINEL actor',
+            'history': [{'rationale': 'PRIVATE_SENTINEL history'}],
+            'adjudication_ref': {'id': 'PRIVATE_SENTINEL record'},
+            'comparison_ref': {'id': 'PRIVATE_SENTINEL comparison'},
+            'dependencies': [{'id': 'PRIVATE_SENTINEL dependency'}],
+            'nested': {'private_reason': 'PRIVATE_SENTINEL nested'},
+            'raw_log': 'PRIVATE_SENTINEL full log',
+        })
+        row['private_reason'] = 'PRIVATE_SENTINEL top-level'
+        for name, page in self.pages([row]).items():
+            with self.subTest(page=name):
+                self.assertNotIn('PRIVATE_SENTINEL', page)
+                self.assertNotIn('private_reason', page)
+                self.assertIn('已批准的人工裁定依据。', page)
+
+    def test_chinese_summary_counts_use_all_rows_and_ignore_order(self):
+        rows = [
+            z_attribution_row('FIND-001', 'AGREED', current_owner='TARGET',
+                              confidence='HIGH'),
+            z_attribution_row('FIND-004', 'ATTRIBUTION_CONFLICT',
+                              human_pending=True),
+            z_attribution_row('FIND-002', 'ATTRIBUTION_CONFLICT',
+                              human_pending=True),
+            z_attribution_row('FIND-003', 'STALE', needs_review=True,
+                              stale_reason_codes=['MATERIALS_CHANGED']),
+            z_attribution_row('FIND-005', 'PENDING', needs_review=True),
+            z_attribution_row('FIND-006', 'ADJUDICATED',
+                              current_owner='TARGET',
+                              public_basis='最终公开依据。'),
+            {'id': 'FIND-007', 'title': '无归属记录'},
+            {'id': 'FIND-008', 'title': '损坏归属记录',
+             'attribution': {'review_state': 'BAD'}},
+        ]
+        for order, ordered in (('forward', rows), ('reverse', rows[::-1])):
+            with self.subTest(order=order):
+                # Deliberately pass a misleading summary total: attribution
+                # counts come from the complete row array.
+                page = report_zh.render_summary(
+                    ordered, {'total_records': 0},
+                    metadata={'run_id': 'RUN-001'})
+                self.assertIn(
+                    '<tr><th>待裁定归属冲突</th><td>2</td></tr>', page)
+                self.assertIn(
+                    '<tr><th>待裁定问题编号</th>'
+                    '<td>FIND-002, FIND-004</td></tr>', page)
+                self.assertIn(
+                    '<tr><th>其他归属待复核</th><td>2</td></tr>', page)
+        empty = report_zh.render_summary([], {'total_records': 0})
+        self.assertIn('<tr><th>待裁定归属冲突</th><td>0</td></tr>', empty)
+        self.assertIn('<tr><th>待裁定问题编号</th><td>无</td></tr>', empty)
+        self.assertIn('<tr><th>其他归属待复核</th><td>0</td></tr>', empty)
+
+    def test_hostile_pending_id_is_escaped_in_chinese_summary_header(self):
+        hostile_id = 'FIND-<script>alert("id")</script>`x`'
+        row = z_attribution_row(
+            hostile_id, 'ATTRIBUTION_CONFLICT', human_pending=True)
+        page = report_zh.render_summary([row], {'total_records': 1})
+        self.assertNotIn('<script>alert("id")', page)
+        self.assertNotIn('<script', page)
+        self.assertIn(
+            'FIND-&lt;script&gt;alert(&quot;id&quot;)&lt;/script&gt;`x`',
+            page)
+
+
 class LocalizedReportRollbackTests(ResumeCliTestCase):
     def _two_finding_report(self):
         run_dir = self.init_with_findings(2)

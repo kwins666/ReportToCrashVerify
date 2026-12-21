@@ -242,6 +242,26 @@ button:hover { background: var(--track); }
   var CONFIDENCE_RANK = { LOW: 1, MEDIUM: 2, HIGH: 3 };
   var OTHER = '__other__';
   var NESTED_KEYS = ['static', 'static_review', 'static_result', 'dynamic', 'dynamic_review', 'dynamic_result'];
+  var ATTRIBUTION_STATE_LABELS = {
+    PENDING: 'Pending comparison',
+    AGREED: 'Agreed',
+    UNDETERMINED: 'Undetermined',
+    ATTRIBUTION_CONFLICT: 'Attribution conflict',
+    ADJUDICATED: 'Adjudicated',
+    STALE: 'Stale'
+  };
+  var ATTRIBUTION_OWNER_LABELS = {
+    TARGET: 'Target',
+    HARNESS: 'Harness',
+    DEPENDENCY: 'Dependency',
+    SANITIZER: 'Sanitizer',
+    ENVIRONMENT: 'Environment',
+    MIXED: 'Mixed',
+    UNDETERMINED: 'Undetermined'
+  };
+  var ATTRIBUTION_CONFIDENCE_LABELS = { LOW: 'Low', MEDIUM: 'Medium', HIGH: 'High' };
+  var ATTRIBUTION_DISAGREEMENT_LABELS = { owner: 'Owner', confidence: 'Confidence', public_basis: 'Public basis' };
+  var ATTRIBUTION_NO_OWNER_STATES = { PENDING: true, ATTRIBUTION_CONFLICT: true, STALE: true };
 
   function element(tag, className, text) {
     var node = document.createElement(tag);
@@ -736,6 +756,77 @@ button:hover { background: var(--track); }
     panel.appendChild(section);
   }
 
+  function hasOwnKey(map, key) {
+    return typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key);
+  }
+
+  function appendAttribution(panel, row) {
+    if (!isObject(row.attribution)) return;
+    var attribution = row.attribution;
+    var state = attribution.review_state;
+    if (!hasOwnKey(ATTRIBUTION_STATE_LABELS, state)) return;
+    var noOwner = ATTRIBUTION_NO_OWNER_STATES[state] === true;
+    var section = element('section', 'detail-section attribution-review');
+    section.appendChild(element('h4', null, 'Attribution review'));
+    var list = element('dl', 'meta-grid');
+    function add(label, value) {
+      list.appendChild(element('dt', null, label));
+      list.appendChild(element('dd', null, value));
+    }
+    add('Review state', ATTRIBUTION_STATE_LABELS[state] + ' (' + state + ')');
+    var owner = attribution.current_owner;
+    if (noOwner || !hasOwnKey(ATTRIBUTION_OWNER_LABELS, owner)) {
+      add('Current owner', 'unavailable');
+    } else {
+      add('Current owner', ATTRIBUTION_OWNER_LABELS[owner] + ' (' + owner + ')');
+    }
+    var confidence = attribution.confidence;
+    if (noOwner || !hasOwnKey(ATTRIBUTION_CONFIDENCE_LABELS, confidence)) {
+      add('Confidence', 'unavailable');
+    } else {
+      add('Confidence', ATTRIBUTION_CONFIDENCE_LABELS[confidence] + ' (' + confidence + ')');
+    }
+    var basis = attribution.public_basis;
+    if (noOwner) {
+      add('Public basis', 'unavailable');
+    } else if (typeof basis === 'string' && basis !== '') {
+      add('Public basis', basis);
+    } else {
+      add('Public basis', 'not provided');
+    }
+    var difference = attribution.public_difference;
+    if (typeof difference === 'string' && difference !== '') {
+      add('Public difference', difference);
+    } else {
+      add('Public difference', 'none');
+    }
+    var fieldLabels = [];
+    var fields = attribution.disagreement_fields;
+    var i;
+    if (Array.isArray(fields)) {
+      for (i = 0; i < fields.length; i += 1) {
+        if (typeof fields[i] !== 'string') continue;
+        fieldLabels.push(hasOwnKey(ATTRIBUTION_DISAGREEMENT_LABELS, fields[i])
+          ? ATTRIBUTION_DISAGREEMENT_LABELS[fields[i]] + ' (' + fields[i] + ')'
+          : fields[i]);
+      }
+    }
+    add('Disagreement fields', fieldLabels.length ? fieldLabels.join(', ') : 'none');
+    add('Human pending', attribution.human_pending === true ? 'Yes' : 'No');
+    add('Needs review', attribution.needs_review === true ? 'Yes' : 'No');
+    add('Unresolved', attribution.unresolved === true ? 'Yes' : 'No');
+    var codeLabels = [];
+    var codes = attribution.stale_reason_codes;
+    if (Array.isArray(codes)) {
+      for (i = 0; i < codes.length; i += 1) {
+        if (typeof codes[i] === 'string') codeLabels.push(codes[i]);
+      }
+    }
+    add('Stale reason codes', codeLabels.length ? codeLabels.join(', ') : 'none');
+    section.appendChild(list);
+    panel.appendChild(section);
+  }
+
   function verdictCard(title, verdict, status, reason) {
     var card = element('section', 'verdict-card');
     card.appendChild(element('h4', null, title));
@@ -827,6 +918,7 @@ button:hover { background: var(--track); }
     addTextList(panel, 'Unknowns and limitations', collectFields(row, ['unknowns', 'unknown', 'limitations', 'limitation', 'missing_info', 'static_limitation', 'dynamic_limitation', 'review_reasons']));
     addTextList(panel, 'Evidence and log references', collectReferences(row));
     appendCrashStack(panel, row);
+    appendAttribution(panel, row);
 
     var dataSection = element('section', 'detail-section');
     dataSection.appendChild(element('h4', null, 'Available row fields'));

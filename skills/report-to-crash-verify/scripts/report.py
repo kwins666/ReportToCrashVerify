@@ -161,6 +161,7 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 
+import attribution as attribution_module
 import crash_stack
 
 
@@ -177,6 +178,54 @@ CONFIRMATION_TYPES = ('STATIC_ONLY', 'DYNAMIC_ONLY', 'BOTH', 'NONE')
 SCRIPT_START = '<script type="application/json" data-rows>'
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / 'templates'
+
+_ATTRIBUTION_STATE_LABELS = {
+    'PENDING': 'Pending comparison',
+    'AGREED': 'Agreed',
+    'UNDETERMINED': 'Undetermined',
+    'ATTRIBUTION_CONFLICT': 'Attribution conflict',
+    'ADJUDICATED': 'Adjudicated',
+    'STALE': 'Stale',
+}
+_ATTRIBUTION_OWNER_LABELS = {
+    'TARGET': 'Target',
+    'HARNESS': 'Harness',
+    'DEPENDENCY': 'Dependency',
+    'SANITIZER': 'Sanitizer',
+    'ENVIRONMENT': 'Environment',
+    'MIXED': 'Mixed',
+    'UNDETERMINED': 'Undetermined',
+}
+_ATTRIBUTION_CONFIDENCE_LABELS = {
+    'LOW': 'Low',
+    'MEDIUM': 'Medium',
+    'HIGH': 'High',
+}
+_ATTRIBUTION_DISAGREEMENT_LABELS = {
+    'owner': 'Owner',
+    'confidence': 'Confidence',
+    'public_basis': 'Public basis',
+}
+_ATTRIBUTION_STALE_REASON_LABELS = {
+    'INDEXED_RECORD_MISSING': 'Indexed record missing',
+    'SUPERSEDES_MISSING': 'Superseded record missing',
+    'SUPERSEDES_DIGEST_MISMATCH': 'Superseded digest mismatch',
+    'SUPERSEDES_KIND': 'Superseded record kind invalid',
+    'MATERIALS_CHANGED': 'Materials changed',
+    'REVIEW_REF_MISSING': 'Review reference missing',
+    'REVIEW_REF_DIGEST_MISMATCH': 'Review reference digest mismatch',
+    'REVIEW_REF_KIND': 'Review reference kind invalid',
+    'REVIEW_ROLES_INVALID': 'Review roles invalid',
+    'COMPARISON_MISSING': 'Comparison missing',
+    'COMPARISON_DIGEST_MISMATCH': 'Comparison digest mismatch',
+    'COMPARISON_KIND': 'Comparison kind invalid',
+    'COMPARISON_OPINIONS_MISMATCH': 'Comparison opinions mismatch',
+    'COMPARISON_STALE': 'Comparison stale',
+    'DEPENDENCIES_CHANGED': 'Dependencies changed',
+}
+_ATTRIBUTION_NO_OWNER_STATES = frozenset((
+    'PENDING', 'ATTRIBUTION_CONFLICT', 'STALE',
+))
 
 _PLACEHOLDER_RE = re.compile(r'\{\{([A-Z][A-Z0-9_]*)\}\}')
 
@@ -310,6 +359,53 @@ def _redact_raw_logs(value):
     return value
 
 
+def _public_attribution(row):
+    """Return only the allowlisted public attribution projection, or None.
+
+    Missing or malformed attribution data is treated as absent: no section is
+    emitted and no raw field from the row is consulted as a fallback.
+    """
+    if not isinstance(row, Mapping):
+        return None
+    value = row.get('attribution')
+    if not isinstance(value, Mapping):
+        return None
+    try:
+        return attribution_module.public_status(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _sanitize_attribution(row):
+    """Replace row attribution with its public allowlist or remove it."""
+    if 'attribution' not in row:
+        return row
+    public = _public_attribution(row)
+    if public is None:
+        row.pop('attribution', None)
+    else:
+        row['attribution'] = public
+    return row
+
+
+def _attribution_counts(rows):
+    pending_ids = []
+    other_needs_review = 0
+    for row in rows:
+        public = _public_attribution(row)
+        if public is None:
+            continue
+        if public['human_pending'] is True:
+            pending_ids.append(row['id'])
+        elif public['needs_review'] is True:
+            other_needs_review += 1
+    return {
+        'human_pending': len(pending_ids),
+        'pending_ids': sorted(pending_ids),
+        'other_needs_review': other_needs_review,
+    }
+
+
 def _validated_rows(rows):
     if not isinstance(rows, list):
         raise ValueError('rows must be a list of mappings')
@@ -339,7 +435,7 @@ def _validated_rows(rows):
                 f'{path} duplicate_of must be null or a non-empty string')
         if duplicate_of == record_id:
             raise ValueError(f'{path} duplicate_of must not reference itself')
-        canonical.append(_redact_raw_logs(copied))
+        canonical.append(_sanitize_attribution(_redact_raw_logs(copied)))
 
     by_id = {row['id']: index for index, row in enumerate(canonical)}
     for index, row in enumerate(canonical):
@@ -689,13 +785,22 @@ def _chart_html(summary):
     return '\n'.join(parts)
 
 
-def _summary_html(summary):
+def _summary_html(summary, rows):
+    attribution_counts = _attribution_counts(rows)
+    pending_ids = ', '.join(attribution_counts['pending_ids']) or 'none'
     parts = ['<table class="summary-table">', '<tbody>']
     for label, key in (('Total records', 'total_records'),
                        ('Unique primaries', 'unique_primaries'),
                        ('Duplicates', 'duplicates'),
                        ('Incomplete', 'incomplete')):
         parts.append(_table_row(label, summary[key]))
+    parts.extend([
+        _table_row('Human pending attribution conflicts',
+                   attribution_counts['human_pending']),
+        _table_row('Pending conflict IDs', pending_ids),
+        _table_row('Other attribution needs review',
+                   attribution_counts['other_needs_review']),
+    ])
     parts.extend([
         '</tbody>', '</table>',
         '<h3>Final verdict distribution</h3>',
@@ -881,14 +986,96 @@ def _row_markdown_crash_stack(row, heading_level):
         return ''
 
 
+def _label_with_code(labels, value, unavailable='unavailable'):
+    if not isinstance(value, str) or not value:
+        return unavailable
+    label = labels.get(value)
+    if label is None:
+        return value
+    return f'{label} ({value})'
+
+
+def _markdown_attribution(row, heading_level):
+    """Render the independent attribution review section as safe Markdown."""
+    public = _public_attribution(row)
+    if public is None:
+        return ''
+    state = public['review_state']
+    no_owner = state in _ATTRIBUTION_NO_OWNER_STATES
+    state_text = _label_with_code(_ATTRIBUTION_STATE_LABELS, state)
+    owner = public.get('current_owner')
+    if no_owner or owner is None:
+        owner_text = 'unavailable'
+    else:
+        owner_text = _label_with_code(_ATTRIBUTION_OWNER_LABELS, owner)
+    confidence = public.get('confidence')
+    if no_owner or confidence is None:
+        confidence_text = 'unavailable'
+    else:
+        confidence_text = _label_with_code(
+            _ATTRIBUTION_CONFIDENCE_LABELS, confidence)
+    basis = public.get('public_basis')
+    if isinstance(basis, str) and basis:
+        basis_text = _md_text(basis)
+    elif no_owner:
+        basis_text = 'unavailable'
+    else:
+        basis_text = 'not provided'
+    difference = public.get('public_difference')
+    if isinstance(difference, str) and difference:
+        difference_text = _md_text(difference)
+    else:
+        difference_text = 'none'
+    fields = public.get('disagreement_fields')
+    if isinstance(fields, (list, tuple)) and fields:
+        fields_text = ', '.join(
+            _label_with_code(_ATTRIBUTION_DISAGREEMENT_LABELS, field)
+            for field in fields)
+    else:
+        fields_text = 'none'
+    codes = public.get('stale_reason_codes')
+    if isinstance(codes, (list, tuple)) and codes:
+        codes_text = ', '.join(
+            _label_with_code(_ATTRIBUTION_STALE_REASON_LABELS, code)
+            for code in codes)
+    else:
+        codes_text = 'none'
+    lines = [
+        '#' * heading_level + ' Attribution review',
+        '',
+        f'- Review state: {state_text}',
+        f'- Current owner: {owner_text}',
+        f'- Confidence: {confidence_text}',
+        f'- Public basis: {basis_text}',
+        f'- Public difference: {difference_text}',
+        f'- Disagreement fields: {fields_text}',
+        '- Human pending: '
+        + ('Yes' if public.get('human_pending') is True else 'No'),
+        '- Needs review: '
+        + ('Yes' if public.get('needs_review') is True else 'No'),
+        '- Unresolved: '
+        + ('Yes' if public.get('unresolved') is True else 'No'),
+        f'- Stale reason codes: {codes_text}',
+    ]
+    return '\n'.join(lines)
+
+
 def _markdown(payload):
     summary = payload['summary']
     rows = payload['rows']
+    attribution_counts = _attribution_counts(rows)
+    pending_ids = (_md_text(', '.join(attribution_counts['pending_ids']))
+                   if attribution_counts['pending_ids'] else 'none')
     summary_bullets = '\n'.join([
         f'- Total records: {summary["total_records"]}',
         f'- Unique primaries: {summary["unique_primaries"]}',
         f'- Duplicates: {summary["duplicates"]}',
         f'- Incomplete: {summary["incomplete"]}',
+        f'- Human pending attribution conflicts: '
+        f'{attribution_counts["human_pending"]}',
+        f'- Pending conflict IDs: {pending_ids}',
+        f'- Other attribution needs review: '
+        f'{attribution_counts["other_needs_review"]}',
     ])
     verdict_bullets = '\n'.join(
         f'- {name}: {count}'
@@ -938,6 +1125,9 @@ def _markdown(payload):
             crash_stack_section = _row_markdown_crash_stack(row, 5)
             if crash_stack_section:
                 lines.extend([crash_stack_section, ''])
+            attribution_section = _markdown_attribution(row, 5)
+            if attribution_section:
+                lines.extend([attribution_section, ''])
         records = '\n'.join(lines).rstrip()
     values = {
         'SUMMARY_BULLETS': summary_bullets,
@@ -994,7 +1184,7 @@ def _html(payload, raw):
         raise ValueError(
             'summary.html must contain exactly one <!--DATA--> slot')
     values = {
-        'SUMMARY_HTML': _summary_html(summary),
+        'SUMMARY_HTML': _summary_html(summary, rows),
         'CHART_HTML': _chart_html(summary),
         'METADATA_HTML': _metadata_html(payload.get('metadata')),
         'RECORD_ROWS_HTML': _html_record_rows(rows),
@@ -1029,7 +1219,7 @@ def _validated_single_row(row):
             'row 0 duplicate_of must be null or a non-empty string')
     if duplicate_of == record_id:
         raise ValueError('row 0 duplicate_of must not reference itself')
-    return _redact_raw_logs(copied)
+    return _sanitize_attribution(_redact_raw_logs(copied))
 
 
 def _md_fenced_json(row):
@@ -1076,6 +1266,7 @@ def render_finding(row):
               'missing_info', 'static_limitation', 'dynamic_limitation',
               'review_reasons'))
     crash_stack_markdown = _row_markdown_crash_stack(row, 2)
+    attribution_markdown = _markdown_attribution(row, 2)
     values = {
         'ID': _md_text(row['id']),
         'TITLE': _md_text(row['title']),
@@ -1097,6 +1288,9 @@ def render_finding(row):
         'CRASH_STACK': (
             '\n' + crash_stack_markdown + '\n'
             if crash_stack_markdown else ''),
+        'ATTRIBUTION_REVIEW': (
+            '\n' + attribution_markdown + '\n'
+            if attribution_markdown else ''),
         'ROW_JSON': _md_fenced_json(row),
     }
     template = _load_template('finding.md')

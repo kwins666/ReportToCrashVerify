@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import controller_client as client
@@ -553,6 +554,119 @@ class RealSocketJobLifecycleTests(job_fixtures.JobsTestBase):
         self.assertEqual(second['status'], 'COMPLETED')
         self.assertEqual(harness.build_fake.run_count, 1)
         self.assertEqual(harness.test_fake.run_count, 1)
+
+
+class _RecoveryJobs:
+    def __init__(self, result=None, error=None):
+        self.calls = []
+        self.result = result
+        self.error = error
+
+    def recover_and_finalize(self, *, job_id, now):
+        self.calls.append((job_id, now))
+        if self.error is not None:
+            raise self.error
+        return dict(self.result or {
+            'job_id': job_id, 'status': 'CANCELLED',
+            'code': 'CONTROLLER_INTERRUPTED', 'cleanup': 'CLEAN',
+            'reconciled': True, 'settled': True})
+
+    def submit(self, *args, **kwargs):
+        raise AssertionError('recovery must not submit a job')
+
+    def cancel(self, *args, **kwargs):
+        raise AssertionError('recovery must not cancel a job')
+
+    def recover(self, *args, **kwargs):
+        raise AssertionError('startup must use recover_and_finalize')
+
+
+class StartupRecoveryTests(job_fixtures.JobsTestBase):
+    JOB_ID = 'job-' + 'e' * 32
+
+    def config(self, h):
+        return {
+            'schema_version': 1, 'development_only': True,
+            'run_id': h.run_id, 'run_dir': str(h.run_dir),
+            'workspace_root': str(h.workspace),
+            'socket_path': str(self.root / 'controller.sock'),
+            'state_dir': str(self.root / 'controller-state'),
+            'principal': job_fixtures.PRINCIPAL, 'expires_in_seconds': 600,
+            'admin_max': job_fixtures.admin_policy(),
+            'host_capacity': job_fixtures.host_capacity(),
+            'image_catalog_path': str(job_fixtures.ROOT / 'tools/images/catalog.json'),
+            'workspace_capacity_bytes': 1024 * 1024,
+            'docker_executable': '/usr/bin/docker',
+            'docker_host': 'unix:///tmp/example.sock',
+        }
+
+    def write_config(self, config):
+        path = self.root / 'local-controller.json'
+        path.write_text(json.dumps(config), encoding='utf-8')
+        return path
+
+    def test_recovery_uses_finalizer_for_every_pending_journal(self):
+        from tools.controller import local_runtime
+        jobs = _RecoveryJobs()
+        with mock.patch('execution_journal.pending_recovery',
+                        return_value=[{'job_id': self.JOB_ID}]):
+            result = local_runtime.recover_pending_jobs(jobs, '/unused', now=123)
+        self.assertEqual(jobs.calls, [(self.JOB_ID, 123)])
+        self.assertEqual(result, [{
+            'job_id': self.JOB_ID, 'status': 'CANCELLED',
+            'code': 'CONTROLLER_INTERRUPTED', 'cleanup': 'CLEAN',
+            'reconciled': True, 'settled': True}])
+
+    def test_blocked_finalization_keeps_controller_unbound(self):
+        harness = self.run_harness(issue=False)
+        config = self.config(harness)
+        path = self.write_config(config)
+        jobs = _RecoveryJobs(result={
+            'job_id': self.JOB_ID, 'status': 'BLOCKED',
+            'cleanup': 'CLEANUP_PENDING', 'reconciled': False,
+            'settled': False})
+
+        class _ReadyExecutor:
+            def probe(self):
+                return {'ok': True, 'status': 'READY'}
+
+        builder = lambda _config: (jobs, _ReadyExecutor(), object())
+        builder.load_config = lambda _path: config
+        output = io.StringIO()
+        with mock.patch('execution_journal.pending_recovery',
+                        return_value=[{'job_id': self.JOB_ID}]), \
+                contextlib.redirect_stdout(output):
+            code = server_module.main(
+                ['serve', '--config', str(path), '--development-only'],
+                runtime_builder=builder)
+        self.assertEqual(code, 3)
+        self.assertFalse(Path(config['socket_path']).exists())
+        self.assertIn('RECOVERY_PENDING', output.getvalue())
+        self.assertEqual(len(jobs.calls), 1)
+
+    def test_recovery_exception_keeps_controller_unbound(self):
+        harness = self.run_harness(issue=False)
+        config = self.config(harness)
+        path = self.write_config(config)
+        jobs = _RecoveryJobs(error=RuntimeError('secret-path'))
+
+        class _ReadyExecutor:
+            def probe(self):
+                return {'ok': True, 'status': 'READY'}
+
+        builder = lambda _config: (jobs, _ReadyExecutor(), object())
+        builder.load_config = lambda _path: config
+        output = io.StringIO()
+        with mock.patch('execution_journal.pending_recovery',
+                        return_value=[{'job_id': self.JOB_ID}]), \
+                contextlib.redirect_stdout(output):
+            code = server_module.main(
+                ['serve', '--config', str(path), '--development-only'],
+                runtime_builder=builder)
+        self.assertEqual(code, 3)
+        self.assertFalse(Path(config['socket_path']).exists())
+        self.assertIn('RECOVERY_BLOCKED', output.getvalue())
+        self.assertNotIn('secret-path', output.getvalue())
 
 
 if __name__ == '__main__':

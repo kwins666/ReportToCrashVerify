@@ -409,8 +409,8 @@ def main(argv=None, *, runtime_builder=None):
         try:
             from .local_runtime import recover_pending_jobs
             recovered = recover_pending_jobs(jobs, config['run_dir'])
-            if any(item.get('cleanup') not in ('CLEAN', 'NOT_APPLICABLE')
-                   or item.get('status') in ('BLOCKED', 'CLEANUP_PENDING')
+            if any(item.get('cleanup') != 'CLEAN'
+                   or item.get('settled') is not True
                    for item in recovered):
                 print(json.dumps(_envelope(False, {
                     'status': 'RECOVERY_PENDING', 'executed': False},

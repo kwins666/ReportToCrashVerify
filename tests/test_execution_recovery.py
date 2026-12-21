@@ -5,6 +5,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -847,6 +848,969 @@ class AttemptOwnershipContractTests(unittest.TestCase):
         stored = self.authority.record_attempt(
             self.job_id, second, owner_token=self.owner, lease_id='lease-once')
         self.assertEqual(stored['attempt_id'], second['attempt_id'])
+
+
+class RecoverAndFinalizeTests(unittest.TestCase):
+    """Controller recovery preserves the journal until every settlement step."""
+
+    def setUp(self):
+        from test_execution_jobs import FakeDockerCliRunner, ReviewRegressionTests
+        from tools.controller import approval
+        self.ApprovalAuthority = approval.ApprovalAuthority
+        self.case = ReviewRegressionTests(
+            'test_real_docker_executor_recipe_path_runs_isolated_configure_build_and_ctest')
+        self.case.setUp()
+        self.addCleanup(self.case.doCleanups)
+        self.run = self.case.run_harness()
+        self.store = self.case.root / 'controller-state'
+        self.authority = self.ApprovalAuthority(
+            store_dir=self.store, workspace_root=self.run.workspace)
+        self.run.authority = self.authority
+        self.run.issue()
+        self.runner = FakeDockerCliRunner()
+        self.manager = self.run.jobs(
+            build_executor=None, test_executor=None, runner=self.runner)
+
+    def _fresh_manager(self):
+        authority = self.ApprovalAuthority(
+            store_dir=self.store, workspace_root=self.run.workspace)
+        return self.run.jobs(
+            authority=authority, build_executor=None, test_executor=None,
+            runner=self.runner)
+
+    def _close_workspace_locks(self, manager):
+        for record in manager._jobs.values():
+            handle = getattr(record, 'workspace', None)
+            if (handle is not None
+                    and getattr(handle, '_lock_fd', None) is not None):
+                os.close(handle._lock_fd)
+                handle._lock_fd = None
+
+    def _interrupt(self):
+        class Interrupt(BaseException):
+            pass
+        original = self.runner.handle
+        created = []
+
+        def handle(argv):
+            result = original(argv)
+            if argv[1] == 'create':
+                created.append(result.stdout.strip())
+                raise Interrupt()
+            return result
+
+        self.runner.handle = handle
+        with self.assertRaises(Interrupt):
+            self.run.submit(self.manager)
+        for record in self.manager._jobs.values():
+            handle = getattr(record, 'workspace', None)
+            if (handle is not None
+                    and getattr(handle, '_lock_fd', None) is not None):
+                os.close(handle._lock_fd)
+                handle._lock_fd = None
+        journals = list(
+            (self.run.run_dir / 'execution' / 'jobs').glob('*.runtime.json'))
+        self.assertEqual(len(journals), 1)
+        job_id = journals[0].name[:-len('.runtime.json')]
+        return job_id, created[0], journals[0]
+
+    def _ledger_snapshot(self):
+        return eb.BudgetLedger.load(
+            self.run.run_dir, workspace_root=self.run.workspace).snapshot()
+
+    def _no_create_or_start_since(self, call_index):
+        for argv, _timeout in self.runner.calls[call_index:]:
+            self.assertNotIn(argv[1], ('create', 'start'))
+
+    def _assert_success_result(self, result, job_id):
+        self.assertEqual(result['job_id'], job_id)
+        self.assertEqual(result['status'], 'CANCELLED')
+        self.assertEqual(result['code'], 'CONTROLLER_INTERRUPTED')
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertTrue(result['reconciled'])
+        self.assertTrue(result['settled'])
+        self.assertTrue(result['terminal'])
+        self.assertEqual(result['workspace_cleanup'], 'CLEAN')
+
+    def _assert_blocked_result(self, result):
+        self.assertEqual(result['status'], 'BLOCKED')
+        self.assertFalse(result['settled'])
+        self.assertFalse(result['terminal'])
+        self.assertNotEqual(result['cleanup'], 'CLEAN')
+
+    def _assert_settled_state(self, manager, job_id, phase, lease_id,
+                              attempts_before, retries_before,
+                              finding_ids=(),
+                              expected_outcome=eb.OUTCOME_ABNORMAL,
+                              expected_ledger_status=eb.LEDGER_CANCELED,
+                              expected_lease_status='CANCELED'):
+        job = manager.get(job_id)
+        self.assertIsNotNone(job)
+        self.assertEqual(job.status, 'CANCELLED')
+        self.assertEqual(job.code, 'CONTROLLER_INTERRUPTED')
+        self.assertFalse(job.ok)
+        self.assertEqual(job.workspace_cleanup, 'CLEAN')
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertIsNone(job.attempts)
+        self.assertIsNone(job.budget)
+        self.assertEqual(tuple(job.finding_ids), tuple(finding_ids))
+        self.assertFalse(job.executed_real)
+        self.assertTrue(job.simulated)
+        self.assertFalse(job.synthetic)
+        self.assertEqual(job.backend, 'docker')
+        job_path = (self.run.run_dir / 'execution' / 'jobs'
+                    / (job_id + '.json'))
+        doc = json.loads(job_path.read_text(encoding='utf-8'))
+        self.assertEqual(doc['job']['status'], 'CANCELLED')
+        self.assertEqual(doc['job']['code'], 'CONTROLLER_INTERRUPTED')
+        self.assertEqual(doc['finding_ids'], list(finding_ids))
+        self.assertIsNone(doc['job']['build'])
+        self.assertIsNone(doc['job']['test'])
+        self.assertNotIn('exit_code', doc['job'])
+        attempt = manager._authority.get_attempt(job_id)
+        self.assertEqual(attempt['state'], 'RECONCILED')
+        self.assertTrue(attempt['reconciled'])
+        self.assertEqual(attempt['cleanup'], 'CLEAN')
+        self.assertEqual(attempt['remaining'], [])
+        ledger = self._ledger_snapshot()
+        self.assertEqual(ledger['status'], expected_ledger_status)
+        self.assertIsNone(ledger['active_attempt'])
+        self.assertEqual(ledger['last_outcomes'][phase],
+                         expected_outcome)
+        self.assertEqual(ledger['attempts'], attempts_before)
+        self.assertEqual(ledger['retries'], retries_before)
+        lease = manager._authority.get_lease(lease_id)
+        self.assertEqual(lease['status'], expected_lease_status)
+        slot = manager._authority.get_project_slot(self.run.project_id)
+        self.assertEqual(slot['state'], 'RELEASED')
+        self.assertFalse(
+            journal.journal_path(self.run.run_dir, job_id).exists())
+
+    def test_recover_and_finalize_is_durable_and_idempotent(self):
+        job_id, container_id, journal_path = self._interrupt()
+        attempt = self.authority.get_attempt(job_id)
+        phase = attempt['phase']
+        lease_id = attempt['lease_id']
+        before_ledger = self._ledger_snapshot()
+        attempts_before = before_ledger['attempts']
+        retries_before = before_ledger['retries']
+        usage_before = before_ledger['usage']
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        create_count = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self._assert_settled_state(
+            fresh, job_id, phase, lease_id, attempts_before, retries_before)
+        self.assertEqual(len(self.runner.create_commands), create_count)
+        self._no_create_or_start_since(call_index)
+        self.assertNotIn(container_id, self.runner.containers)
+        self.assertFalse(journal_path.exists())
+        after_ledger = self._ledger_snapshot()
+        self.assertEqual(after_ledger['usage']['cpu_seconds'],
+                         usage_before['cpu_seconds'])
+        self.assertEqual(after_ledger['usage']['memory_byte_seconds'],
+                         usage_before['memory_byte_seconds'])
+        # A second call on a fresh manager performs no Docker or ledger write.
+        another = self._fresh_manager()
+        state_path = self.store / 'state.json'
+        state_bytes = state_path.read_bytes()
+        ledger_bytes = self.run.ledger_path.read_bytes()
+        calls_before = len(self.runner.calls)
+        again = another.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+        self.assertEqual(len(self.runner.calls), calls_before)
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        self.assertEqual(self.run.ledger_path.read_bytes(), ledger_bytes)
+
+    def test_same_process_recovery_reuses_known_finding_association(self):
+        job_id, _container_id, _journal_path = self._interrupt()
+        attempt = self.authority.get_attempt(job_id)
+        before = self._ledger_snapshot()
+        result = self.manager.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self._assert_settled_state(
+            self.manager, job_id, attempt['phase'], attempt['lease_id'],
+            before['attempts'], before['retries'],
+            finding_ids=('FIND-001',))
+
+    def test_existing_completed_job_record_is_not_rewritten_as_cancelled(self):
+        job = self.run.submit(self.manager)
+        self.assertEqual(job.status, 'COMPLETED')
+        attempt = self.authority.get_attempt(job.job_id)
+        journal.write_journal(
+            self.run.run_dir, job.job_id, state='TESTING',
+            plan_id=self.run.plan_id, lease_id=attempt['lease_id'],
+            phase=attempt['phase'], attempt_id=attempt['attempt_id'],
+            attempt_number=attempt['attempt_number'])
+        fresh = self._fresh_manager()
+        job_path = (self.run.run_dir / 'execution' / 'jobs'
+                    / (job.job_id + '.json'))
+        state_path = self.store / 'state.json'
+        job_bytes = job_path.read_bytes()
+        ledger_bytes = self.run.ledger_path.read_bytes()
+        state_bytes = state_path.read_bytes()
+        calls_before = len(self.runner.calls)
+        result = fresh.recover_and_finalize(
+            job.job_id, now=self.run.clock())
+        self.assertEqual(result['status'], 'COMPLETED')
+        self.assertIsNone(result['code'])
+        self.assertEqual(result['cleanup'], 'CLEAN')
+        self.assertTrue(result['reconciled'])
+        self.assertTrue(result['settled'])
+        self.assertFalse(
+            journal.journal_path(self.run.run_dir, job.job_id).exists())
+        self.assertEqual(job_path.read_bytes(), job_bytes)
+        self.assertEqual(self.run.ledger_path.read_bytes(), ledger_bytes)
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        self.assertEqual(len(self.runner.calls), calls_before)
+        self.assertEqual(fresh.get(job.job_id).status, 'COMPLETED')
+
+    def test_journal_ownership_mismatch_blocks_before_any_write(self):
+        job_id, _container_id, journal_path = self._interrupt()
+        attempt = self.authority.get_attempt(job_id)
+        doc = json.loads(journal_path.read_text(encoding='utf-8'))
+        doc['lease_id'] = 'lease-' + 'f' * 32
+        journal_path.write_text(json.dumps(doc), encoding='utf-8')
+        fresh = self._fresh_manager()
+        state_path = self.store / 'state.json'
+        state_bytes = state_path.read_bytes()
+        ledger_bytes = self.run.ledger_path.read_bytes()
+        calls_before = len(self.runner.calls)
+        result = fresh.recover_and_finalize(job_id)
+        self._assert_blocked_result(result)
+        self.assertEqual(result['code'], 'OWNERSHIP_UNVERIFIED')
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        self.assertEqual(self.run.ledger_path.read_bytes(), ledger_bytes)
+        self.assertEqual(len(self.runner.calls), calls_before)
+        self.assertEqual(
+            list((self.run.run_dir / 'execution' / 'jobs')
+                 .glob('job-????????????????????????????????.json')), [])
+        self.assertEqual(
+            fresh._authority.get_project_slot(self.run.project_id)['state'],
+            'ACTIVE')
+        self.assertEqual(
+            fresh._authority.get_lease(attempt['lease_id'])['status'],
+            'ACTIVE')
+
+    def test_unverifiable_attempt_ownership_blocks_accounting_mutation(self):
+        job_id, _container_id, journal_path = self._interrupt()
+        attempt = self.authority.get_attempt(job_id)
+
+        def tamper(state):
+            state['attempts'][job_id]['owner_token'] = 'owner-' + 'b' * 32
+            return None, state
+
+        self.authority._backend.transact(tamper)
+        fresh = self._fresh_manager()
+        state_path = self.store / 'state.json'
+        state_bytes = state_path.read_bytes()
+        ledger_bytes = self.run.ledger_path.read_bytes()
+        calls_before = len(self.runner.calls)
+        result = fresh.recover_and_finalize(job_id)
+        self._assert_blocked_result(result)
+        self.assertEqual(result['code'], 'OWNERSHIP_UNVERIFIED')
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        self.assertEqual(self.run.ledger_path.read_bytes(), ledger_bytes)
+        self.assertEqual(len(self.runner.calls), calls_before)
+        self.assertEqual(
+            list((self.run.run_dir / 'execution' / 'jobs')
+                 .glob('job-????????????????????????????????.json')), [])
+        self.assertEqual(
+            fresh._authority.get_project_slot(self.run.project_id)['state'],
+            'ACTIVE')
+        self.assertEqual(
+            fresh._authority.get_lease(attempt['lease_id'])['status'],
+            'ACTIVE')
+
+    def test_cleanup_proof_failure_cannot_settle_or_clear_journal(self):
+        job_id, container_id, journal_path = self._interrupt()
+        attempt = self.authority.get_attempt(job_id)
+        fresh = self._fresh_manager()
+        ledger_bytes = self.run.ledger_path.read_bytes()
+        calls_before = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        with mock.patch.object(
+                fresh._build_executor, 'reconcile_recorded_container',
+                return_value={'cleanup': 'CLEANUP_PENDING',
+                              'code': 'CLEANUP_FAILED'}):
+            result = fresh.recover_and_finalize(job_id)
+        self._assert_blocked_result(result)
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(self.run.ledger_path.read_bytes(), ledger_bytes)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._no_create_or_start_since(calls_before)
+        self.assertIn(container_id, self.runner.containers)
+        self.assertEqual(
+            fresh._authority.get_project_slot(self.run.project_id)['state'],
+            'ACTIVE')
+        self.assertEqual(
+            fresh._authority.get_lease(attempt['lease_id'])['status'],
+            'ACTIVE')
+        self.assertEqual(
+            list((self.run.run_dir / 'execution' / 'jobs')
+                 .glob('job-????????????????????????????????.json')), [])
+        self.assertNotEqual(
+            fresh._authority.get_attempt(job_id)['state'], 'RECONCILED')
+
+    def test_fault_after_container_proof_skips_docker_on_resume(self):
+        job_id, container_id, journal_path = self._interrupt()
+        attempt = self.authority.get_attempt(job_id)
+        phase = attempt['phase']
+        lease_id = attempt['lease_id']
+        before = self._ledger_snapshot()
+        fresh = self._fresh_manager()
+        original = fresh._authority.record_attempt
+        fired = [False]
+
+        def record_then_fail(job, record, **kwargs):
+            result = original(job, record, **kwargs)
+            if (not fired[0] and record.get('cleanup') == 'CLEAN'
+                    and record.get('remaining') == []
+                    and isinstance(record.get('resource_id'), str)):
+                fired[0] = True
+                raise RuntimeError('injected after container proof')
+            return result
+
+        with mock.patch.object(
+                fresh._authority, 'record_attempt', new=record_then_fail):
+            first = fresh.recover_and_finalize(job_id, now=self.run.clock())
+        self.assertTrue(fired[0])
+        self._assert_blocked_result(first)
+        self.assertTrue(journal_path.exists())
+        proven = fresh._authority.get_attempt(job_id)
+        self.assertEqual(proven['cleanup'], 'CLEAN')
+        self.assertEqual(proven['remaining'], [])
+        self.assertNotEqual(proven['state'], 'RECONCILED')
+        self.assertNotIn(container_id, self.runner.containers)
+        self.assertFalse(
+            (self.run.run_dir / 'execution' / 'jobs'
+             / (job_id + '.json')).exists())
+        resumed = self._fresh_manager()
+        calls_before = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        second = resumed.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(second, job_id)
+        self._assert_settled_state(
+            resumed, job_id, phase, lease_id, before['attempts'],
+            before['retries'])
+        self.assertEqual(len(self.runner.calls), calls_before)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self.assertFalse(journal_path.exists())
+
+    def test_crash_after_finished_build_before_testing_journal_recovers(self):
+        class Interrupt(BaseException):
+            pass
+
+        original = journal.write_journal
+
+        def crash_on_testing(run_dir, job_id, *, state, **kwargs):
+            if state == 'TESTING':
+                raise Interrupt('crash before TESTING journal')
+            return original(run_dir, job_id, state=state, **kwargs)
+
+        with mock.patch.object(
+                journal, 'write_journal', new=crash_on_testing):
+            with self.assertRaises(Interrupt):
+                self.run.submit(self.manager)
+        self._close_workspace_locks(self.manager)
+        journals = list(
+            (self.run.run_dir / 'execution' / 'jobs').glob('*.runtime.json'))
+        self.assertEqual(len(journals), 1)
+        journal_path = journals[0]
+        job_id = journal_path.name[:-len('.runtime.json')]
+        doc = journal.read_journal(self.run.run_dir, job_id)
+        self.assertEqual(doc['state'], 'BUILDING')
+        self.assertEqual(doc['phase'], 'build')
+        attempt = self.authority.get_attempt(job_id)
+        self.assertEqual(attempt['phase'], 'build')
+        self.assertEqual(attempt['cleanup'], 'CLEAN')
+        self.assertEqual(attempt['remaining'], [])
+        self.assertNotEqual(attempt['state'], 'RECONCILED')
+        before = self._ledger_snapshot()
+        self.assertEqual(before['status'], eb.LEDGER_ACTIVE)
+        self.assertIsNone(before['active_attempt'])
+        self.assertEqual(before['last_outcomes']['build'],
+                         eb.OUTCOME_COMPLETED)
+        self.assertIsNone(before['last_outcomes']['test'])
+        self.assertEqual(before['attempts'],
+                         {'total': 1, 'build': 1, 'test': 0})
+        self.assertFalse(
+            (self.run.run_dir / 'execution' / 'jobs'
+             / (job_id + '.json')).exists())
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self.assertEqual(len(self.runner.calls), call_index)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._assert_settled_state(
+            fresh, job_id, 'build', attempt['lease_id'],
+            before['attempts'], before['retries'],
+            expected_outcome=eb.OUTCOME_COMPLETED)
+        job = fresh.get(job_id)
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertFalse(job.ok)
+        after = self._ledger_snapshot()
+        self.assertEqual(after['last_outcomes']['build'],
+                         eb.OUTCOME_COMPLETED)
+        self.assertIsNone(after['last_outcomes']['test'])
+        self.assertFalse(journal_path.exists())
+        again = fresh.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+
+    def _crash_at_testing_boundary(self, *, reserve_before_crash):
+        class Interrupt(BaseException):
+            pass
+
+        original = eb.BudgetLedger.reserve_attempt
+
+        def reserve(ledger, kind, now):
+            if kind == 'test':
+                if reserve_before_crash:
+                    original(ledger, kind, now)
+                raise Interrupt('crash before recorded test attempt')
+            return original(ledger, kind, now)
+
+        with mock.patch.object(
+                eb.BudgetLedger, 'reserve_attempt', new=reserve):
+            with self.assertRaises(Interrupt):
+                self.run.submit(self.manager)
+        self._close_workspace_locks(self.manager)
+        journals = list(
+            (self.run.run_dir / 'execution' / 'jobs').glob('*.runtime.json'))
+        self.assertEqual(len(journals), 1)
+        journal_path = journals[0]
+        job_id = journal_path.name[:-len('.runtime.json')]
+        doc = journal.read_journal(self.run.run_dir, job_id)
+        self.assertEqual(doc['state'], 'TESTING')
+        self.assertEqual(doc['phase'], 'test')
+        self.assertIsNone(doc['attempt_id'])
+        self.assertIsNone(doc['attempt_number'])
+        attempt = self.authority.get_attempt(job_id)
+        self.assertEqual(attempt['phase'], 'build')
+        self.assertEqual(attempt['cleanup'], 'CLEAN')
+        self.assertEqual(attempt['remaining'], [])
+        self.assertNotEqual(attempt['state'], 'RECONCILED')
+        before = self._ledger_snapshot()
+        self.assertEqual(before['status'], eb.LEDGER_ACTIVE)
+        self.assertEqual(before['last_outcomes']['build'],
+                         eb.OUTCOME_COMPLETED)
+        self.assertEqual(before['attempts']['build'], 1)
+        if reserve_before_crash:
+            self.assertEqual(before['attempts']['test'], 1)
+            self.assertEqual(before['active_attempt']['kind'], 'test')
+            self.assertEqual(before['active_attempt']['number'], 1)
+            self.assertIsNone(before['last_outcomes']['test'])
+        else:
+            self.assertEqual(before['attempts']['test'], 0)
+            self.assertIsNone(before['active_attempt'])
+            self.assertIsNone(before['last_outcomes']['test'])
+        self.assertFalse(
+            (self.run.run_dir / 'execution' / 'jobs'
+             / (job_id + '.json')).exists())
+        return job_id, journal_path, attempt, before
+
+    def test_crash_after_testing_journal_before_test_reserve_recovers(self):
+        job_id, journal_path, attempt, before = self._crash_at_testing_boundary(
+            reserve_before_crash=False)
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self.assertEqual(len(self.runner.calls), call_index)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._assert_settled_state(
+            fresh, job_id, 'build', attempt['lease_id'],
+            before['attempts'], before['retries'],
+            expected_outcome=eb.OUTCOME_COMPLETED)
+        job = fresh.get(job_id)
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertFalse(job.ok)
+        after = self._ledger_snapshot()
+        self.assertEqual(after['last_outcomes']['build'],
+                         eb.OUTCOME_COMPLETED)
+        self.assertIsNone(after['last_outcomes']['test'])
+        self.assertFalse(journal_path.exists())
+        again = fresh.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+
+    def test_crash_after_test_reserve_before_record_attempt_recovers(self):
+        job_id, journal_path, attempt, before = self._crash_at_testing_boundary(
+            reserve_before_crash=True)
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self.assertEqual(len(self.runner.calls), call_index)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._assert_settled_state(
+            fresh, job_id, 'build', attempt['lease_id'],
+            before['attempts'], before['retries'],
+            expected_outcome=eb.OUTCOME_COMPLETED)
+        job = fresh.get(job_id)
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertFalse(job.ok)
+        after = self._ledger_snapshot()
+        self.assertEqual(after['last_outcomes']['build'],
+                         eb.OUTCOME_COMPLETED)
+        self.assertEqual(after['last_outcomes']['test'],
+                         eb.OUTCOME_ABNORMAL)
+        self.assertFalse(journal_path.exists())
+        again = fresh.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+
+    def test_crash_after_finished_test_before_terminal_persist_is_cancelled(self):
+        class Interrupt(BaseException):
+            pass
+
+        original = self.manager._finalize_record
+
+        def crash_completed(record, status, code, ok, ledger):
+            if status == 'COMPLETED':
+                raise Interrupt('crash before terminal persist')
+            return original(record, status, code, ok, ledger)
+
+        with mock.patch.object(
+                self.manager, '_finalize_record', new=crash_completed):
+            with self.assertRaises(Interrupt):
+                self.run.submit(self.manager)
+        self._close_workspace_locks(self.manager)
+        journals = list(
+            (self.run.run_dir / 'execution' / 'jobs').glob('*.runtime.json'))
+        self.assertEqual(len(journals), 1)
+        journal_path = journals[0]
+        job_id = journal_path.name[:-len('.runtime.json')]
+        doc = journal.read_journal(self.run.run_dir, job_id)
+        self.assertEqual(doc['state'], 'TESTING')
+        self.assertEqual(doc['phase'], 'test')
+        self.assertIsNotNone(doc['attempt_id'])
+        attempt = self.authority.get_attempt(job_id)
+        self.assertEqual(attempt['phase'], 'test')
+        self.assertEqual(attempt['cleanup'], 'CLEAN')
+        self.assertEqual(attempt['remaining'], [])
+        self.assertNotEqual(attempt['state'], 'RECONCILED')
+        before = self._ledger_snapshot()
+        self.assertEqual(before['status'], eb.LEDGER_FINISHED)
+        self.assertIsNone(before['active_attempt'])
+        self.assertEqual(before['last_outcomes']['build'],
+                         eb.OUTCOME_COMPLETED)
+        self.assertEqual(before['last_outcomes']['test'],
+                         eb.OUTCOME_COMPLETED)
+        lease = self.authority.get_lease(attempt['lease_id'])
+        self.assertEqual(lease['status'], 'FINISHED')
+        self.assertFalse(
+            (self.run.run_dir / 'execution' / 'jobs'
+             / (job_id + '.json')).exists())
+        ledger_bytes = self.run.ledger_path.read_bytes()
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self.assertEqual(len(self.runner.calls), call_index)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._assert_settled_state(
+            fresh, job_id, 'test', attempt['lease_id'],
+            before['attempts'], before['retries'],
+            expected_outcome=eb.OUTCOME_COMPLETED,
+            expected_ledger_status=eb.LEDGER_FINISHED,
+            expected_lease_status='FINISHED')
+        job = fresh.get(job_id)
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertFalse(job.ok)
+        self.assertEqual(self.run.ledger_path.read_bytes(), ledger_bytes)
+        after = self._ledger_snapshot()
+        self.assertEqual(after['last_outcomes']['test'],
+                         eb.OUTCOME_COMPLETED)
+        self.assertFalse(journal_path.exists())
+        again = fresh.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+
+    def test_real_runner_type_persists_started_before_wait_is_durable(self):
+        from tools.controller.docker_backend import SubprocessRunner
+        class Interrupt(BaseException):
+            pass
+
+        backend = self.runner
+        real_typed = SubprocessRunner()
+
+        def run(argv, *, timeout):
+            if len(argv) > 1 and argv[1] == 'wait':
+                raise Interrupt('crash while waiting for started container')
+            return backend.run(argv, timeout=timeout)
+
+        real_typed.run = run
+        manager = self.run.jobs(
+            build_executor=None, test_executor=None, runner=real_typed)
+        with self.assertRaises(Interrupt):
+            self.run.submit(manager)
+        self._close_workspace_locks(manager)
+        journals = list(
+            (self.run.run_dir / 'execution' / 'jobs').glob('*.runtime.json'))
+        self.assertEqual(len(journals), 1)
+        journal_path = journals[0]
+        job_id = journal_path.name[:-len('.runtime.json')]
+        attempt = self.authority.get_attempt(job_id)
+        self.assertEqual(attempt['phase'], 'build')
+        self.assertEqual(attempt['state'], 'RUNNING')
+        self.assertIs(attempt['started'], True)
+        self.assertIs(attempt['simulated'], False)
+        self.assertEqual(attempt['backend'], 'docker')
+        self.assertNotEqual(attempt['state'], 'RECONCILED')
+        container_id = attempt['resource_id']
+        self.assertIsInstance(container_id, str)
+        self.assertIn(container_id, backend.containers)
+        fresh_authority = self.ApprovalAuthority(
+            store_dir=self.store, workspace_root=self.run.workspace)
+        fresh = self.run.jobs(
+            authority=fresh_authority, build_executor=None,
+            test_executor=None, runner=real_typed)
+        call_index = len(backend.calls)
+        creates_before = len(backend.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self._no_create_or_start_since(call_index)
+        self.assertEqual(len(backend.create_commands), creates_before)
+        self.assertNotIn(container_id, backend.containers)
+        job = fresh.get(job_id)
+        self.assertEqual(job.status, 'CANCELLED')
+        self.assertEqual(job.code, 'CONTROLLER_INTERRUPTED')
+        self.assertFalse(job.ok)
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertTrue(job.executed_real)
+        self.assertFalse(job.simulated)
+        self.assertEqual(job.backend, 'docker')
+        self.assertFalse(journal_path.exists())
+        after = self._ledger_snapshot()
+        self.assertEqual(after['status'], eb.LEDGER_CANCELED)
+        self.assertEqual(after['active_attempt']['kind']
+                         if after['active_attempt'] else None, None)
+        self.assertEqual(after['last_outcomes']['build'],
+                         eb.OUTCOME_ABNORMAL)
+        self.assertEqual(
+            fresh._authority.get_lease(attempt['lease_id'])['status'],
+            'CANCELED')
+        self.assertEqual(
+            fresh._authority.get_project_slot(self.run.project_id)['state'],
+            'RELEASED')
+
+    def test_unrecorded_retry_reservation_after_recoverable_failure_recovers(self):
+        class Interrupt(BaseException):
+            pass
+
+        original_handle = self.runner.handle
+        failed = [False]
+
+        def fail_first_start(argv):
+            if argv[1] == 'start' and not failed[0]:
+                failed[0] = True
+                return db.CommandResult(
+                    returncode=1, stdout='', stderr='synthetic start failure')
+            return original_handle(argv)
+
+        self.runner.handle = fail_first_start
+        original_reserve = eb.BudgetLedger.reserve_attempt
+        reservations = []
+
+        def reserve_then_crash(ledger, kind, now):
+            result = original_reserve(ledger, kind, now)
+            if kind == 'build':
+                reservations.append(result.get('number'))
+                if result.get('number') == 2:
+                    raise Interrupt('crash after retry reservation')
+            return result
+
+        with mock.patch.object(
+                eb.BudgetLedger, 'reserve_attempt',
+                new=reserve_then_crash):
+            with self.assertRaises(Interrupt):
+                self.run.submit(self.manager)
+        self.assertTrue(failed[0])
+        self.assertEqual(reservations, [1, 2])
+        self._close_workspace_locks(self.manager)
+        journals = list(
+            (self.run.run_dir / 'execution' / 'jobs').glob('*.runtime.json'))
+        self.assertEqual(len(journals), 1)
+        journal_path = journals[0]
+        job_id = journal_path.name[:-len('.runtime.json')]
+        doc = journal.read_journal(self.run.run_dir, job_id)
+        self.assertEqual(doc['state'], 'BUILDING')
+        self.assertEqual(doc['phase'], 'build')
+        attempt = self.authority.get_attempt(job_id)
+        self.assertEqual(attempt['phase'], 'build')
+        self.assertEqual(attempt['attempt_number'], 1)
+        self.assertEqual(doc['attempt_id'], attempt['attempt_id'])
+        self.assertEqual(doc['attempt_number'], 1)
+        self.assertEqual(attempt['cleanup'], 'CLEAN')
+        self.assertEqual(attempt['remaining'], [])
+        self.assertNotEqual(attempt['state'], 'RECONCILED')
+        before = self._ledger_snapshot()
+        self.assertEqual(before['status'], eb.LEDGER_ACTIVE)
+        self.assertEqual(before['active_attempt']['kind'], 'build')
+        self.assertEqual(before['active_attempt']['number'], 2)
+        self.assertEqual(before['attempts'],
+                         {'total': 2, 'build': 2, 'test': 0})
+        self.assertEqual(before['retries'], {'build': 1, 'test': 0})
+        self.assertEqual(before['last_outcomes']['build'],
+                         eb.OUTCOME_INFRASTRUCTURE_ERROR)
+        self.assertIsNone(before['last_outcomes']['test'])
+        self.assertFalse(
+            (self.run.run_dir / 'execution' / 'jobs'
+             / (job_id + '.json')).exists())
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self.assertEqual(len(self.runner.calls), call_index)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._assert_settled_state(
+            fresh, job_id, 'build', attempt['lease_id'],
+            before['attempts'], before['retries'])
+        job = fresh.get(job_id)
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertFalse(job.ok)
+        after = self._ledger_snapshot()
+        self.assertEqual(after['attempts'], before['attempts'])
+        self.assertEqual(after['retries'], before['retries'])
+        self.assertEqual(after['last_outcomes']['build'],
+                         eb.OUTCOME_ABNORMAL)
+        self.assertFalse(journal_path.exists())
+        again = fresh.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+
+    def test_split_authority_journal_write_adopts_valid_signed_attempt(self):
+        class Interrupt(BaseException):
+            pass
+
+        def crash_before_bind(*args, **kwargs):
+            raise Interrupt('crash after authority write before journal bind')
+
+        with mock.patch.object(
+                journal, 'bind_attempt', new=crash_before_bind):
+            with self.assertRaises(Interrupt):
+                self.run.submit(self.manager)
+        self._close_workspace_locks(self.manager)
+        journals = list(
+            (self.run.run_dir / 'execution' / 'jobs').glob('*.runtime.json'))
+        self.assertEqual(len(journals), 1)
+        journal_path = journals[0]
+        job_id = journal_path.name[:-len('.runtime.json')]
+        doc = journal.read_journal(self.run.run_dir, job_id)
+        self.assertEqual(doc['state'], 'BUILDING')
+        self.assertEqual(doc['phase'], 'build')
+        self.assertIsNone(doc['attempt_id'])
+        self.assertIsNone(doc['attempt_number'])
+        attempt = self.authority.get_attempt(job_id)
+        self.assertEqual(attempt['phase'], 'build')
+        self.assertEqual(attempt['attempt_number'], 1)
+        self.assertEqual(attempt['state'], 'CREATING')
+        self.assertEqual(attempt['cleanup'], 'NOT_APPLICABLE')
+        self.assertIsNone(attempt['resource_id'])
+        self.assertEqual(attempt['owned_ids'], [])
+        self.assertEqual(attempt['remaining'], [])
+        self.assertNotEqual(attempt['state'], 'RECONCILED')
+        before = self._ledger_snapshot()
+        self.assertEqual(before['status'], eb.LEDGER_ACTIVE)
+        self.assertEqual(before['active_attempt']['kind'], 'build')
+        self.assertEqual(before['active_attempt']['number'], 1)
+        self.assertEqual(before['attempts'],
+                         {'total': 1, 'build': 1, 'test': 0})
+        self.assertEqual(before['retries'], {'build': 0, 'test': 0})
+        self.assertIsNone(before['last_outcomes']['build'])
+        self.assertEqual(self.runner.containers, {})
+        self.assertFalse(
+            (self.run.run_dir / 'execution' / 'jobs'
+             / (job_id + '.json')).exists())
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        result = fresh.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(result, job_id)
+        self.assertEqual(len(self.runner.calls), call_index)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._assert_settled_state(
+            fresh, job_id, 'build', attempt['lease_id'],
+            before['attempts'], before['retries'])
+        job = fresh.get(job_id)
+        self.assertIsNone(job.build)
+        self.assertIsNone(job.test)
+        self.assertFalse(job.ok)
+        self.assertFalse(journal_path.exists())
+        again = fresh.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+
+    @contextmanager
+    def _injected_fault(self, boundary, manager):
+        if boundary == 'attempt_reconciled':
+            original = manager._authority.reconcile_attempt
+
+            def fault(*args, **kwargs):
+                original(*args, **kwargs)
+                raise RuntimeError('injected after attempt reconcile')
+
+            with mock.patch.object(
+                    manager._authority, 'reconcile_attempt', new=fault):
+                yield
+        elif boundary == 'terminal_persisted':
+            original = manager._persist_record
+
+            def fault(record):
+                original(record)
+                raise RuntimeError('injected after terminal job persist')
+
+            with mock.patch.object(manager, '_persist_record', new=fault):
+                yield
+        elif boundary == 'attempt_closed':
+            original = eb.BudgetLedger.finish_attempt
+
+            def fault(ledger, kind, now, **kwargs):
+                original(ledger, kind, now, **kwargs)
+                raise RuntimeError('injected after active attempt close')
+
+            with mock.patch.object(
+                    eb.BudgetLedger, 'finish_attempt', new=fault):
+                yield
+        elif boundary == 'ledger_closed':
+            original = eb.BudgetLedger.cancel_lease
+
+            def fault(ledger, now):
+                original(ledger, now)
+                raise RuntimeError('injected after ledger close')
+
+            with mock.patch.object(
+                    eb.BudgetLedger, 'cancel_lease', new=fault):
+                yield
+        elif boundary == 'lease_closed':
+            original = manager._authority.cancel_lease
+
+            def fault(lease_id):
+                original(lease_id)
+                raise RuntimeError('injected after lease close')
+
+            with mock.patch.object(
+                    manager._authority, 'cancel_lease', new=fault):
+                yield
+        elif boundary == 'slot_released':
+            original = manager._authority.release_project_slot
+
+            def fault(project_id, *, holder_token, generation):
+                original(project_id, holder_token=holder_token,
+                         generation=generation)
+                raise RuntimeError('injected after project slot release')
+
+            with mock.patch.object(
+                    manager._authority, 'release_project_slot', new=fault):
+                yield
+        elif boundary == 'journal_unlink':
+            def fault(*args, **kwargs):
+                raise RuntimeError('injected before recovery journal unlink')
+
+            with mock.patch.object(journal, 'clear_journal', new=fault):
+                yield
+        else:
+            raise AssertionError('unknown fault boundary')
+
+    def _exercise_fault_boundary(self, boundary):
+        job_id, _container_id, journal_path = self._interrupt()
+        attempt = self.authority.get_attempt(job_id)
+        phase = attempt['phase']
+        lease_id = attempt['lease_id']
+        before = self._ledger_snapshot()
+        attempts_before = before['attempts']
+        retries_before = before['retries']
+        fresh = self._fresh_manager()
+        call_index = len(self.runner.calls)
+        creates_before = len(self.runner.create_commands)
+        self.run.clock.advance(10)
+        with self._injected_fault(boundary, fresh):
+            result = fresh.recover_and_finalize(
+                job_id, now=self.run.clock())
+        self._assert_blocked_result(result)
+        self.assertTrue(journal_path.exists())
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self._no_create_or_start_since(call_index)
+        if boundary == 'attempt_reconciled':
+            self.assertEqual(
+                fresh._authority.get_attempt(job_id)['state'], 'RECONCILED')
+            self.assertEqual(
+                list((self.run.run_dir / 'execution' / 'jobs')
+                     .glob('job-????????????????????????????????.json')), [])
+        if boundary == 'terminal_persisted':
+            self.assertEqual(fresh.get(job_id).status, 'CANCELLED')
+        resumed = self._fresh_manager()
+        resumed_call_index = len(self.runner.calls)
+        second = resumed.recover_and_finalize(
+            job_id, now=self.run.clock())
+        self._assert_success_result(second, job_id)
+        self._assert_settled_state(
+            resumed, job_id, phase, lease_id, attempts_before, retries_before)
+        self.assertEqual(len(self.runner.create_commands), creates_before)
+        self.assertEqual(len(self.runner.calls), resumed_call_index)
+        self._no_create_or_start_since(call_index)
+        self._no_create_or_start_since(resumed_call_index)
+        # A further call after convergence is read-only.
+        state_path = self.store / 'state.json'
+        state_bytes = state_path.read_bytes()
+        ledger_bytes = self.run.ledger_path.read_bytes()
+        calls_before = len(self.runner.calls)
+        again = resumed.recover_and_finalize(job_id)
+        self._assert_success_result(again, job_id)
+        self.assertEqual(len(self.runner.calls), calls_before)
+        self.assertEqual(state_path.read_bytes(), state_bytes)
+        self.assertEqual(self.run.ledger_path.read_bytes(), ledger_bytes)
+
+    def test_fault_after_attempt_reconcile_resumes_without_duplicate_create(self):
+        self._exercise_fault_boundary('attempt_reconciled')
+
+    def test_fault_after_terminal_job_persist_resumes(self):
+        self._exercise_fault_boundary('terminal_persisted')
+
+    def test_fault_after_active_attempt_closure_resumes(self):
+        self._exercise_fault_boundary('attempt_closed')
+
+    def test_fault_after_ledger_closure_resumes(self):
+        self._exercise_fault_boundary('ledger_closed')
+
+    def test_fault_after_lease_closure_resumes(self):
+        self._exercise_fault_boundary('lease_closed')
+
+    def test_fault_after_project_slot_release_resumes(self):
+        self._exercise_fault_boundary('slot_released')
+
+    def test_fault_before_journal_unlink_retains_journal_until_retry(self):
+        self._exercise_fault_boundary('journal_unlink')
 
 
 if __name__ == '__main__':

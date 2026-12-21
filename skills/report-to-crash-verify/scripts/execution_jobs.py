@@ -874,9 +874,17 @@ class ExecutionJobs:
                     or status not in _TERMINAL_STATUSES):
                 return None
             finding_ids = doc.get('finding_ids')
-            if (not isinstance(finding_ids, list) or not finding_ids
+            if (not isinstance(finding_ids, list)
                     or sorted(set(finding_ids)) != sorted(finding_ids)
                     or job.get('finding_ids') != finding_ids):
+                return None
+            # A controller-interrupted job may have no durable association if
+            # the process died before its terminal state was ever written.
+            # No finding is invented for it; every other job still requires
+            # at least one association to avoid an anonymous terminal record.
+            if not finding_ids and not (
+                    status == 'CANCELLED'
+                    and job.get('code') == 'CONTROLLER_INTERRUPTED'):
                 return None
             if any(not isinstance(item, str)
                    or _FINDING_ID_RE.fullmatch(item) is None
@@ -896,6 +904,10 @@ class ExecutionJobs:
             record.status = status
             record.code = job.get('code')
             record.ok = job.get('ok') is True
+            record.executed = job.get('executed') is True
+            record.executed_real = job.get('executed_real') is True
+            record.simulated = job.get('simulated') is True
+            record.synthetic = job.get('synthetic') is True
             record.backend = job.get('backend')
             record.build = copy.deepcopy(job.get('build'))
             record.test = copy.deepcopy(job.get('test'))
@@ -1022,13 +1034,21 @@ class ExecutionJobs:
     def _snapshot(self, record):
         results = [item for item in (record.build, record.test)
                    if isinstance(item, Mapping)]
-        synthetic = bool(results) and all(
-            item.get('synthetic') is True for item in results)
-        simulated = bool(results) and all(
-            item.get('simulated') is True or item.get('synthetic') is True
-            for item in results)
-        executed_real = any(item.get('executed_real') is True
-                            for item in results)
+        if results:
+            synthetic = all(
+                item.get('synthetic') is True for item in results)
+            simulated = all(
+                item.get('simulated') is True or item.get('synthetic') is True
+                for item in results)
+            executed_real = any(item.get('executed_real') is True
+                                for item in results)
+        else:
+            # A recovered interrupted job has no phase result to inspect.
+            # Preserve only the bounded provenance proven by its signed
+            # attempt instead of inventing build/test output.
+            synthetic = record.synthetic is True
+            simulated = record.simulated is True
+            executed_real = record.executed_real is True
         backend = record.backend
         if backend is None and results:
             backend = results[0].get('backend')
@@ -2368,6 +2388,12 @@ class ExecutionJobs:
         payload['attempt_id'] = info.get('job_id')
         payload['attempt_number'] = record.current_attempt_number
         payload['attempt_total'] = record.current_attempt_total
+        payload['backend'] = 'docker'
+        # This is evidence from the executor that actually owned the
+        # attempt.  Recovery uses it to avoid presenting a simulated test
+        # runner as a real container execution.
+        payload['simulated'] = not bool(
+            getattr(executor, 'is_real_runner', False) is True)
         workspace_handle = getattr(record, 'workspace', None)
         lock_identity = getattr(workspace_handle, '_lock_identity', None)
         payload['workspace_lock'] = (
@@ -2399,6 +2425,9 @@ class ExecutionJobs:
         attempt.  Evidence of mismatch remains pending and issues no Docker
         command.  Recovery never creates, starts or reserves budget for work.
         """
+        return self._recover_job(job_id, finalize=False)
+
+    def _recover_job(self, job_id, *, finalize):
         if not isinstance(job_id, str) or re.fullmatch(
                 r'job-[0-9a-f]{32}', job_id) is None:
             return self._denial('REJECTED', 'INVALID_REQUEST')
@@ -2408,6 +2437,10 @@ class ExecutionJobs:
         except Exception as exc:
             code = getattr(exc, 'code', 'RECOVERY_JOURNAL_INVALID')
             if code == 'RECOVERY_JOURNAL_MISSING':
+                if finalize:
+                    return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                            'reconciled': False,
+                            'code': 'RECOVERY_JOURNAL_MISSING'}
                 try:
                     if self._authority_attempts():
                         tombstone = self._authority.get_attempt(job_id)
@@ -2449,27 +2482,37 @@ class ExecutionJobs:
             getattr(self._build_executor, 'owner_token', None),
             getattr(self._test_executor, 'owner_token', None),
         }
+        strict_binding = (
+            journal_doc.get('attempt_id') == attempt_id
+            and record.get('phase') == journal_doc.get('phase')
+            and record.get('attempt_number')
+            == journal_doc.get('attempt_number'))
+        stale_binding = self._stale_journal_transition_matches(
+            job_id, record, journal_doc)
+        lag_binding = self._journal_lag_matches(
+            job_id, record, journal_doc)
         if (record.get('job_id') != job_id
                 or not isinstance(attempt_id, str)
                 or re.fullmatch(r'job-[0-9a-f]{32}', attempt_id) is None
-                or journal_doc.get('attempt_id') != attempt_id
                 or record.get('plan_id') != journal_doc.get('plan_id')
                 or record.get('lease_id') != journal_doc.get('lease_id')
                 or record.get('run_id') != journal_doc.get('run_id')
-                or record.get('phase') != journal_doc.get('phase')
-                or record.get('attempt_number') != journal_doc.get('attempt_number')
-                or record.get('owner_token') not in owner_tokens):
+                or record.get('owner_token') not in owner_tokens
+                or not (strict_binding or stale_binding or lag_binding)):
             return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
                     'reconciled': False, 'code': 'OWNERSHIP_UNVERIFIED'}
+        adopted_no_resource = (
+            lag_binding and self._attempt_has_no_resource(record))
         if (record.get('state') == 'RECONCILED'
                 and record.get('reconciled') is True):
-            try:
-                _journal.clear_journal(self._run_dir, job_id)
-            except Exception:
-                return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
-                        'reconciled': False,
-                        'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
-            self._release_recorded_slot(record)
+            if not finalize:
+                try:
+                    _journal.clear_journal(self._run_dir, job_id)
+                except Exception:
+                    return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
+                            'reconciled': False,
+                            'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
+                self._release_recorded_slot(record)
             return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
                     'code': 'CANCELED', 'executing': False}
         resource_id = record.get('resource_id')
@@ -2505,6 +2548,7 @@ class ExecutionJobs:
                 and isinstance(record.get('owned_ids'), list)
                 and not record.get('owned_ids')
                 and isinstance(remaining, list) and not remaining)
+            proven_no_resource = proven_no_resource or adopted_no_resource
             if not (proven_clean or proven_no_resource):
                 return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
                         'reconciled': False, 'code': 'WORKSPACE_UNAVAILABLE'}
@@ -2513,12 +2557,14 @@ class ExecutionJobs:
                     job_id, owner_token=executor.owner_token,
                     attempt_id=record.get('attempt_id'),
                     lease_id=record.get('lease_id'))
-                _journal.clear_journal(self._run_dir, job_id)
+                if not finalize:
+                    _journal.clear_journal(self._run_dir, job_id)
             except Exception:
                 return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
                         'reconciled': False,
                         'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
-            self._release_recorded_slot(record)
+            if not finalize:
+                self._release_recorded_slot(record)
             return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
                     'code': 'CANCELED', 'executing': False,
                     'workspace_cleanup': 'CLEAN'}
@@ -2543,19 +2589,43 @@ class ExecutionJobs:
                     'reconciled': False, 'code': 'WORKSPACE_CLEANUP_FAILED'}
         try:
             return self._reconcile_verified_attempt(
-                job_id, record, executor, workspace_guard)
+                job_id, record, executor, workspace_guard, finalize=finalize,
+                allow_no_resource=adopted_no_resource)
         finally:
             if workspace_guard is not None:
                 workspace_guard._release_lock(unlink=False)
 
     def _reconcile_verified_attempt(self, job_id, record, executor,
-                                    workspace_guard):
+                                    workspace_guard, *, finalize=False,
+                                    allow_no_resource=False):
         """Docker/worktree cleanup after all trusted bindings were checked."""
         resource_id = record.get('resource_id')
         container_name = record.get('container_name')
         try:
             plan, _ = self._resolve_plan(record.get('plan_id'))
-            if isinstance(resource_id, str):
+            proven_clean = (
+                record.get('cleanup') == 'CLEAN'
+                and isinstance(record.get('remaining'), list)
+                and not record.get('remaining')
+                and isinstance(resource_id, str)
+                and _RESOURCE_ID_RE.fullmatch(resource_id) is not None)
+            if proven_clean:
+                owned = record.get('owned_ids')
+                resource_ids = (
+                    [item for item in owned
+                     if isinstance(item, str)
+                     and _RESOURCE_ID_RE.fullmatch(item) is not None]
+                    if isinstance(owned, list) else [])
+                raw = {'cleanup': 'CLEAN',
+                       'resource_ids': resource_ids or [resource_id]}
+            elif (allow_no_resource
+                  and self._attempt_has_no_resource(record)):
+                # The signed authority write completed inside _record_attempt,
+                # but its journal binding did not. The callback therefore
+                # never returned to the executor, so no container was created.
+                raw = {'cleanup': 'CLEAN', 'resource_ids': []}
+                resource_id = None
+            elif isinstance(resource_id, str):
                 raw = executor.reconcile_recorded_container(
                     job_id=job_id, plan=plan, owner_token=executor.owner_token,
                     resource_id=resource_id, container_name=container_name,
@@ -2599,7 +2669,13 @@ class ExecutionJobs:
         # during workspace cleanup resumes from a verified, absent container.
         updated = copy.deepcopy(dict(record))
         updated['resource_id'] = resource_id
-        updated['owned_ids'] = list(raw.get('resource_ids') or [resource_id])
+        raw_ids = raw.get('resource_ids')
+        if isinstance(raw_ids, list):
+            updated['owned_ids'] = list(raw_ids)
+        elif resource_id is not None:
+            updated['owned_ids'] = [resource_id]
+        else:
+            updated['owned_ids'] = []
         updated['remaining'] = []
         updated['cleanup'] = 'CLEAN'
         try:
@@ -2626,14 +2702,937 @@ class ExecutionJobs:
                 job_id, owner_token=executor.owner_token,
                 attempt_id=record.get('attempt_id'),
                 lease_id=record.get('lease_id'))
-            _journal.clear_journal(self._run_dir, job_id)
+            if not finalize:
+                _journal.clear_journal(self._run_dir, job_id)
         except Exception:
             return {'job_id': job_id, 'cleanup': 'CLEANUP_PENDING',
                     'reconciled': False, 'code': 'RECOVERY_JOURNAL_UNAVAILABLE'}
-        self._release_recorded_slot(record)
+        if not finalize:
+            self._release_recorded_slot(record)
         return {'job_id': job_id, 'cleanup': 'CLEAN', 'reconciled': True,
                 'code': 'CANCELED', 'executing': False,
                 'workspace_cleanup': workspace_cleanup}
+
+    # ------------------------------------------------------------------
+    # Crash-safe recovery and interrupted-job finalization
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _recovery_result(job_id, *, status, code, cleanup, reconciled,
+                         settled, workspace_cleanup=None):
+        return {
+            'job_id': job_id,
+            'status': status,
+            'code': code,
+            'cleanup': cleanup,
+            'reconciled': bool(reconciled),
+            'settled': bool(settled),
+            'terminal': bool(settled),
+            'workspace_cleanup': workspace_cleanup,
+        }
+
+    def _recovery_blocked(self, job_id, code, *, reconciled=False,
+                          workspace_cleanup=None):
+        return self._recovery_result(
+            job_id, status='BLOCKED',
+            code=_safe_code(code, 'RECOVERY_FAILED'),
+            cleanup='CLEANUP_PENDING', reconciled=reconciled, settled=False,
+            workspace_cleanup=workspace_cleanup)
+
+    @staticmethod
+    def _ledger_matches_attempt(snapshot, attempt):
+        return (
+            isinstance(snapshot, Mapping)
+            and isinstance(attempt, Mapping)
+            and snapshot.get('run_id') == attempt.get('run_id')
+            and snapshot.get('plan_digest') == attempt.get('plan_id')
+            and snapshot.get('lease_id') == attempt.get('lease_id')
+        )
+
+    @staticmethod
+    def _durable_record_matches(record, frozen, identity, attempt):
+        if (not isinstance(record, _JobRecord) or not record.terminal
+                or record.job_id != attempt.get('job_id')
+                or record.run_id != frozen.run_id
+                or record.project_id != frozen.project_id
+                or record.plan_id != frozen.plan_id
+                or record.recipe_id != frozen.recipe_id
+                or record.lease_id != attempt.get('lease_id')):
+            return False
+        if (record.recipe_version != identity.get('recipe_version')
+                or record.recipe_commands_digest
+                != identity.get('recipe_commands_digest')
+                or record.build_key != identity.get('build_key')
+                or record.test_key != identity.get('test_key')):
+            return False
+        return True
+
+    @staticmethod
+    def _stale_journal_transition(attempt, journal_doc):
+        """Journal names the next phase before its first attempt was signed."""
+        return (
+            isinstance(attempt, Mapping)
+            and isinstance(journal_doc, Mapping)
+            and journal_doc.get('state') == 'TESTING'
+            and journal_doc.get('phase') == 'test'
+            and journal_doc.get('attempt_id') is None
+            and journal_doc.get('attempt_number') is None
+            and attempt.get('phase') == 'build'
+            and journal_doc.get('plan_id') == attempt.get('plan_id')
+            and journal_doc.get('lease_id') == attempt.get('lease_id')
+            and journal_doc.get('run_id') == attempt.get('run_id'))
+
+    def _stale_journal_transition_matches(self, job_id, attempt, journal_doc):
+        """Prove a build->test journal handoff from the immutable ledger."""
+        if (not self._stale_journal_transition(attempt, journal_doc)
+                or attempt.get('job_id') != job_id):
+            return False
+        snapshot, code = self._load_ledger_snapshot()
+        if code is not None or not isinstance(snapshot, Mapping):
+            return False
+        if not self._ledger_matches_attempt(snapshot, attempt):
+            return False
+        attempts = snapshot.get('attempts')
+        outcomes = snapshot.get('last_outcomes')
+        if (not isinstance(attempts, Mapping)
+                or not isinstance(outcomes, Mapping)):
+            return False
+        number = attempt.get('attempt_number')
+        if type(number) is not int or number < 1:
+            return False
+        if attempts.get('build') != number or outcomes.get('build') is None:
+            return False
+        status = snapshot.get('status')
+        active = snapshot.get('active_attempt')
+        closed_test = (
+            (attempts.get('test') == 0 and outcomes.get('test') is None)
+            or (attempts.get('test') == 1
+                and outcomes.get('test') == _budget.OUTCOME_ABNORMAL))
+        if status == _budget.LEDGER_ACTIVE:
+            if active is None:
+                return closed_test
+            if (not isinstance(active, Mapping)
+                    or active.get('kind') != 'test'
+                    or active.get('number') != 1
+                    or attempts.get('test') != 1
+                    or outcomes.get('test') is not None):
+                return False
+            return True
+        if status == _budget.LEDGER_CANCELED:
+            return active is None and closed_test
+        return False
+
+    @staticmethod
+    def _strict_journal_attempt_binding(attempt, journal_doc):
+        return (
+            isinstance(attempt, Mapping)
+            and isinstance(journal_doc, Mapping)
+            and journal_doc.get('attempt_id') == attempt.get('attempt_id')
+            and journal_doc.get('attempt_number')
+            == attempt.get('attempt_number')
+            and journal_doc.get('phase') == attempt.get('phase')
+            and journal_doc.get('plan_id') == attempt.get('plan_id')
+            and journal_doc.get('lease_id') == attempt.get('lease_id')
+            and journal_doc.get('run_id') == attempt.get('run_id'))
+
+    @staticmethod
+    def _attempt_has_no_resource(attempt):
+        return (
+            isinstance(attempt, Mapping)
+            and attempt.get('cleanup') == 'NOT_APPLICABLE'
+            and attempt.get('resource_id') is None
+            and isinstance(attempt.get('owned_ids'), list)
+            and not attempt.get('owned_ids')
+            and isinstance(attempt.get('remaining'), list)
+            and not attempt.get('remaining'))
+
+    def _signed_attempt_safe_to_adopt(self, attempt):
+        remaining = attempt.get('remaining')
+        if not isinstance(remaining, list) or remaining:
+            return False
+        cleanup = attempt.get('cleanup')
+        if cleanup == 'CLEAN':
+            return True
+        return (cleanup == 'NOT_APPLICABLE'
+                and self._attempt_has_no_resource(attempt))
+
+    def _journal_lag_matches(self, job_id, attempt, journal_doc):
+        """Accept authority/journal split-write lag only with ledger proof."""
+        if not isinstance(attempt, Mapping) or not isinstance(journal_doc, Mapping):
+            return False
+        if attempt.get('job_id') != job_id:
+            return False
+        phase = attempt.get('phase')
+        if phase not in ('build', 'test'):
+            return False
+        if journal_doc.get('phase') != phase:
+            return False
+        if journal_doc.get('plan_id') != attempt.get('plan_id'):
+            return False
+        if journal_doc.get('lease_id') != attempt.get('lease_id'):
+            return False
+        if journal_doc.get('run_id') != attempt.get('run_id'):
+            return False
+        if journal_doc.get('state') != (
+                'BUILDING' if phase == 'build' else 'TESTING'):
+            return False
+        attempt_id = attempt.get('attempt_id')
+        attempt_number = attempt.get('attempt_number')
+        if (not isinstance(attempt_id, str)
+                or re.fullmatch(r'job-[0-9a-f]{32}', attempt_id) is None
+                or type(attempt_number) is not int or attempt_number < 1):
+            return False
+        journal_attempt = journal_doc.get('attempt_id')
+        journal_number = journal_doc.get('attempt_number')
+        if journal_attempt is None:
+            if journal_number is not None or attempt_number != 1:
+                return False
+        else:
+            if (not isinstance(journal_attempt, str)
+                    or re.fullmatch(r'job-[0-9a-f]{32}', journal_attempt) is None
+                    or journal_attempt == attempt_id
+                    or type(journal_number) is not int
+                    or journal_number != attempt_number - 1
+                    or attempt_number < 2):
+                return False
+        if not self._signed_attempt_safe_to_adopt(attempt):
+            return False
+        snapshot, code = self._load_ledger_snapshot()
+        if code is not None or not isinstance(snapshot, Mapping):
+            return False
+        if not self._ledger_matches_attempt(snapshot, attempt):
+            return False
+        attempts = snapshot.get('attempts')
+        retries = snapshot.get('retries')
+        limits = snapshot.get('limits')
+        outcomes = snapshot.get('last_outcomes')
+        if any(not isinstance(item, Mapping)
+               for item in (attempts, retries, limits, outcomes)):
+            return False
+        if (attempts.get(phase) != attempt_number
+                or retries.get(phase) != attempt_number - 1):
+            return False
+        limit = limits.get(phase + '_retries')
+        if (type(limit) is not int
+                or retries.get(phase) > limit):
+            return False
+        status = snapshot.get('status')
+        active = snapshot.get('active_attempt')
+        if status == _budget.LEDGER_ACTIVE:
+            if (not isinstance(active, Mapping)
+                    or active.get('kind') != phase
+                    or active.get('number') != attempt_number):
+                return False
+            if attempt_number > 1:
+                if (outcomes.get(phase)
+                        not in _budget.RECOVERABLE_OUTCOMES):
+                    return False
+            elif outcomes.get(phase) is not None:
+                return False
+            return True
+        if status in (_budget.LEDGER_FINISHED, _budget.LEDGER_CANCELED):
+            return (
+                active is None
+                and attempt.get('state') == 'RECONCILED'
+                and attempt.get('reconciled') is True
+                and attempt.get('cleanup') == 'CLEAN'
+                and attempt.get('remaining') == [])
+        return False
+
+    def _valid_reconciled_attempt(self, attempt, journal_doc, job_id):
+        if not isinstance(attempt, Mapping):
+            return False
+        if (attempt.get('job_id') != job_id
+                or attempt.get('state') != 'RECONCILED'
+                or attempt.get('reconciled') is not True
+                or attempt.get('cleanup') != 'CLEAN'):
+            return False
+        remaining = attempt.get('remaining')
+        if not isinstance(remaining, list) or remaining:
+            return False
+        phase = attempt.get('phase')
+        if phase not in ('build', 'test'):
+            return False
+        executor = (self._test_executor if phase == 'test'
+                    else self._build_executor)
+        if (not isinstance(executor, DockerExecutor)
+                or attempt.get('owner_token') != executor.owner_token):
+            return False
+        lock_binding = attempt.get('workspace_lock')
+        if (not isinstance(lock_binding, Mapping)
+                or type(lock_binding.get('dev')) is not int
+            or type(lock_binding.get('ino')) is not int):
+            return False
+        if journal_doc is not None:
+            attempt_id = attempt.get('attempt_id')
+            strict = (
+                isinstance(attempt_id, str)
+                and re.fullmatch(r'job-[0-9a-f]{32}', attempt_id) is not None
+                and journal_doc.get('attempt_id') == attempt_id
+                and journal_doc.get('plan_id') == attempt.get('plan_id')
+                and journal_doc.get('lease_id') == attempt.get('lease_id')
+                and journal_doc.get('run_id') == attempt.get('run_id')
+                and journal_doc.get('phase') == phase
+                and journal_doc.get('attempt_number')
+                == attempt.get('attempt_number'))
+            if (not strict
+                    and not self._stale_journal_transition_matches(
+                        job_id, attempt, journal_doc)
+                    and not self._journal_lag_matches(
+                        job_id, attempt, journal_doc)):
+                return False
+        return True
+
+    def _load_ledger_snapshot(self):
+        """Read-only ledger snapshot; a missing ledger is not an error."""
+        path = self._run_dir / 'execution' / 'ledger.json'
+        if not os.path.lexists(path):
+            return None, None
+        try:
+            ledger = _budget.BudgetLedger.load(
+                self._run_dir, workspace_root=self._workspace_root)
+            snapshot = ledger.snapshot()
+        except _budget.ExecutionBudgetError as exc:
+            return None, _safe_code(exc.code, 'BUDGET_UNAVAILABLE')
+        except Exception:
+            return None, 'BUDGET_UNAVAILABLE'
+        if not isinstance(snapshot, Mapping):
+            return None, 'BUDGET_UNAVAILABLE'
+        return snapshot, None
+
+    def _pending_recovery_attempt_kind(self, job_id, journal_doc, attempt,
+                                       snapshot):
+        """Return a ledger-reserved attempt kind that recovery may close."""
+        if not isinstance(snapshot, Mapping):
+            return None
+        active = snapshot.get('active_attempt')
+        if not isinstance(active, Mapping):
+            return None
+        kind = active.get('kind')
+        number = active.get('number')
+        if kind not in ('build', 'test') or type(number) is not int or number < 1:
+            return None
+        attempts = snapshot.get('attempts')
+        outcomes = snapshot.get('last_outcomes')
+        retries = snapshot.get('retries')
+        limits = snapshot.get('limits')
+        if (not isinstance(attempts, Mapping)
+                or not isinstance(outcomes, Mapping)
+                or not isinstance(retries, Mapping)
+                or not isinstance(limits, Mapping)
+                or attempts.get(kind) != number
+                or retries.get(kind) != number - 1):
+            return None
+        limit = limits.get(kind + '_retries')
+        if (type(limit) is not int
+                or retries.get(kind) > limit):
+            return None
+        if number > 1:
+            if outcomes.get(kind) not in _budget.RECOVERABLE_OUTCOMES:
+                return None
+        elif outcomes.get(kind) is not None:
+            return None
+        if (kind == attempt.get('phase')
+                and type(attempt.get('attempt_number')) is int
+                and number == attempt.get('attempt_number')):
+            return kind
+        if self._stale_journal_transition_matches(
+                job_id, attempt, journal_doc):
+            if kind == journal_doc.get('phase') and number == 1:
+                return kind
+            return None
+        if (kind == attempt.get('phase')
+                and journal_doc.get('phase') == kind
+                and type(attempt.get('attempt_number')) is int
+                and number == attempt.get('attempt_number') + 1
+                and self._strict_journal_attempt_binding(
+                    attempt, journal_doc)):
+            return kind
+        return None
+
+    def _read_lease_for_attempt(self, attempt):
+        lease_id = attempt.get('lease_id')
+        if not isinstance(lease_id, str) or not lease_id:
+            return None, 'LEASE_IDENTITY_MISMATCH'
+        try:
+            lease = self._authority.get_lease(lease_id)
+        except Exception:
+            return None, 'LEASE_UNAVAILABLE'
+        if not isinstance(lease, Mapping):
+            return None, 'LEASE_UNAVAILABLE'
+        if (lease.get('lease_id') != lease_id
+                or lease.get('plan_digest') != attempt.get('plan_id')
+                or lease.get('run_id') != attempt.get('run_id')
+                or lease.get('project_id') != attempt.get('project_id')):
+            return None, 'LEASE_IDENTITY_MISMATCH'
+        return lease, None
+
+    def _read_recorded_project_slot(self, job_id, attempt):
+        """Return the exact attempt-recorded slot after checking its identity."""
+        token = attempt.get('project_slot_token')
+        generation = attempt.get('project_slot_generation')
+        project_id = attempt.get('project_id')
+        if token is None and generation is None:
+            getter = getattr(self._authority, 'get_project_slot_by_job', None)
+            if callable(getter):
+                try:
+                    found = getter(job_id)
+                except Exception:
+                    return None, 'PROJECT_SLOT_UNAVAILABLE'
+                if isinstance(found, Mapping):
+                    return None, 'PROJECT_SLOT_UNVERIFIED'
+            return None, None
+        if (not isinstance(token, str)
+                or re.fullmatch(r'slot-[0-9a-f]{32}', token) is None
+                or type(generation) is not int or generation < 1
+                or not isinstance(project_id, str)
+                or re.fullmatch(r'[0-9a-f]{64}', project_id) is None):
+            return None, 'PROJECT_SLOT_UNVERIFIED'
+        if not self._project_slot_api():
+            return None, 'PROJECT_SLOT_UNAVAILABLE'
+        try:
+            slot = self._authority.get_project_slot(project_id)
+        except Exception:
+            return None, 'PROJECT_SLOT_UNAVAILABLE'
+        if not isinstance(slot, Mapping):
+            return None, 'PROJECT_SLOT_UNVERIFIED'
+        if (slot.get('holder_token') != token
+                or slot.get('generation') != generation
+                or slot.get('job_id') != job_id
+                or slot.get('run_id') != attempt.get('run_id')
+                or slot.get('plan_id') != attempt.get('plan_id')):
+            return None, 'PROJECT_SLOT_IDENTITY_MISMATCH'
+        if slot.get('state') not in ('ACTIVE', 'RELEASED'):
+            return None, 'PROJECT_SLOT_IDENTITY_MISMATCH'
+        return {
+            'project_id': project_id, 'token': token,
+            'generation': generation, 'state': slot.get('state'),
+        }, None
+
+    def _recovery_clock(self, ledger, now):
+        if now is not None:
+            if (type(now) is not int or now < 0 or now > 2 ** 63 - 1):
+                return None, 'INVALID_TIME'
+            return now, None
+        reading, _sampled = self._finish_reading(ledger)
+        if reading is None:
+            return None, 'CLOCK_UNAVAILABLE'
+        return reading, None
+
+    def _preflight_recovered_accounting(self, job_id, attempt, journal_doc,
+                                        interrupted):
+        """Verify all accounting identities without writing any state."""
+        lease, code = self._read_lease_for_attempt(attempt)
+        if code is not None:
+            return code
+        lease_status = lease.get('status')
+        if interrupted:
+            if lease_status not in (_policy.LEASE_ACTIVE,
+                                    _policy.LEASE_CANCELED,
+                                    _policy.LEASE_FINISHED):
+                return 'LEASE_STATE_MISMATCH'
+        elif lease_status not in (_policy.LEASE_FINISHED,
+                                  _policy.LEASE_CANCELED):
+            return 'LEASE_STATE_MISMATCH'
+        snapshot, code = self._load_ledger_snapshot()
+        if code is not None:
+            return code
+        if snapshot is not None:
+            if not self._ledger_matches_attempt(snapshot, attempt):
+                return 'BUDGET_IDENTITY_MISMATCH'
+            status = snapshot.get('status')
+            active = snapshot.get('active_attempt')
+            outcomes = snapshot.get('last_outcomes')
+            if interrupted:
+                if (attempt.get('phase') not in ('build', 'test')
+                        or not isinstance(outcomes, Mapping)):
+                    return 'BUDGET_IDENTITY_MISMATCH'
+                if status in (_budget.LEDGER_FINISHED,
+                              _budget.LEDGER_CANCELED):
+                    if active is not None:
+                        return 'LEDGER_STATE_MISMATCH'
+                elif status == _budget.LEDGER_ACTIVE:
+                    if active is not None:
+                        if self._pending_recovery_attempt_kind(
+                                job_id, journal_doc, attempt,
+                                snapshot) is None:
+                            return 'LEDGER_ATTEMPT_MISMATCH'
+                else:
+                    return 'LEDGER_STATE_MISMATCH'
+            elif (status not in (_budget.LEDGER_FINISHED,
+                                 _budget.LEDGER_CANCELED)
+                    or active is not None):
+                return 'LEDGER_STATE_MISMATCH'
+        _slot, code = self._read_recorded_project_slot(job_id, attempt)
+        return code
+
+    def _close_interrupted_ledger(self, job_id, attempt, journal_doc, *, now):
+        """Close the exact active attempt ABNORMAL, then the ledger CANCELED."""
+        snapshot, code = self._load_ledger_snapshot()
+        if code is not None:
+            return code
+        if snapshot is None:
+            return None
+        if not self._ledger_matches_attempt(snapshot, attempt):
+            return 'BUDGET_IDENTITY_MISMATCH'
+        if attempt.get('phase') not in ('build', 'test'):
+            return 'LEDGER_IDENTITY_MISMATCH'
+        status = snapshot.get('status')
+        active = snapshot.get('active_attempt')
+        if status in (_budget.LEDGER_FINISHED, _budget.LEDGER_CANCELED):
+            if active is not None:
+                return 'LEDGER_STATE_MISMATCH'
+            return None
+        if status != _budget.LEDGER_ACTIVE:
+            return 'LEDGER_STATE_MISMATCH'
+        try:
+            ledger = _budget.BudgetLedger.load(
+                self._run_dir, workspace_root=self._workspace_root)
+            snapshot = ledger.snapshot()
+        except _budget.ExecutionBudgetError as exc:
+            return _safe_code(exc.code, 'BUDGET_UNAVAILABLE')
+        except Exception:
+            return 'BUDGET_UNAVAILABLE'
+        if not self._ledger_matches_attempt(snapshot, attempt):
+            return 'BUDGET_IDENTITY_MISMATCH'
+        active = snapshot.get('active_attempt')
+        if snapshot.get('status') != _budget.LEDGER_ACTIVE:
+            return 'LEDGER_STATE_MISMATCH'
+        if active is not None:
+            kind = self._pending_recovery_attempt_kind(
+                job_id, journal_doc, attempt, snapshot)
+            if kind is None:
+                return 'LEDGER_ATTEMPT_MISMATCH'
+            close_now, code = self._recovery_clock(ledger, now)
+            if code is not None:
+                return code
+            try:
+                outcome = ledger.finish_attempt(
+                    kind, close_now, outcome=_budget.OUTCOME_ABNORMAL)
+            except Exception:
+                return 'BUDGET_CLOSE_FAILED'
+            if (not isinstance(outcome, Mapping)
+                    or outcome.get('kind') != kind
+                    or outcome.get('outcome') != _budget.OUTCOME_ABNORMAL):
+                return 'BUDGET_CLOSE_FAILED'
+            try:
+                snapshot = ledger.snapshot()
+            except Exception:
+                return 'BUDGET_UNAVAILABLE'
+            outcomes = (snapshot.get('last_outcomes')
+                        if isinstance(snapshot, Mapping) else None)
+            if (snapshot.get('status') != _budget.LEDGER_ACTIVE
+                    or snapshot.get('active_attempt') is not None
+                    or not isinstance(outcomes, Mapping)
+                    or outcomes.get(kind)
+                    != _budget.OUTCOME_ABNORMAL):
+                return 'BUDGET_CLOSE_FAILED'
+        close_now, code = self._recovery_clock(ledger, now)
+        if code is not None:
+            return code
+        try:
+            ledger.cancel_lease(close_now)
+            snapshot = ledger.snapshot()
+        except Exception:
+            return 'BUDGET_CLOSE_FAILED'
+        if (not self._ledger_matches_attempt(snapshot, attempt)
+                or snapshot.get('status') != _budget.LEDGER_CANCELED
+                or snapshot.get('active_attempt') is not None):
+            return 'BUDGET_CLOSE_FAILED'
+        return None
+
+    def _close_interrupted_lease(self, attempt):
+        lease, code = self._read_lease_for_attempt(attempt)
+        if code is not None:
+            return code
+        status = lease.get('status')
+        if status in (_policy.LEASE_CANCELED, _policy.LEASE_FINISHED):
+            return None
+        if status != _policy.LEASE_ACTIVE:
+            return 'LEASE_STATE_MISMATCH'
+        try:
+            closed = self._authority.cancel_lease(attempt['lease_id'])
+        except Exception:
+            return 'LEASE_CLOSE_FAILED'
+        if closed is not True:
+            return 'LEASE_CLOSE_FAILED'
+        try:
+            after = self._authority.get_lease(attempt['lease_id'])
+        except Exception:
+            return 'LEASE_UNAVAILABLE'
+        if (not isinstance(after, Mapping)
+                or after.get('lease_id') != attempt.get('lease_id')
+                or after.get('plan_digest') != attempt.get('plan_id')
+                or after.get('run_id') != attempt.get('run_id')
+                or after.get('project_id') != attempt.get('project_id')
+                or after.get('status') != _policy.LEASE_CANCELED):
+            return 'LEASE_CLOSE_FAILED'
+        return None
+
+    def _verify_preserved_accounting(self, attempt):
+        lease, code = self._read_lease_for_attempt(attempt)
+        if code is not None:
+            return code
+        if lease.get('status') not in (_policy.LEASE_FINISHED,
+                                       _policy.LEASE_CANCELED):
+            return 'LEASE_STATE_MISMATCH'
+        snapshot, code = self._load_ledger_snapshot()
+        if code is not None:
+            return code
+        if snapshot is not None:
+            if not self._ledger_matches_attempt(snapshot, attempt):
+                return 'BUDGET_IDENTITY_MISMATCH'
+            if (snapshot.get('status') not in (
+                    _budget.LEDGER_FINISHED, _budget.LEDGER_CANCELED)
+                    or snapshot.get('active_attempt') is not None):
+                return 'LEDGER_STATE_MISMATCH'
+        return None
+
+    def _verify_settled_accounting(self, job_id, record, attempt,
+                                   interrupted):
+        snapshot, code = self._load_ledger_snapshot()
+        if code is not None:
+            return code
+        if snapshot is not None:
+            if not self._ledger_matches_attempt(snapshot, attempt):
+                return 'BUDGET_IDENTITY_MISMATCH'
+            if (snapshot.get('status') == _budget.LEDGER_ACTIVE
+                    or snapshot.get('active_attempt') is not None):
+                return 'BUDGET_SETTLEMENT_PENDING'
+            if interrupted:
+                phase = attempt.get('phase')
+                if (phase not in ('build', 'test')
+                        or snapshot.get('status') not in (
+                            _budget.LEDGER_FINISHED,
+                            _budget.LEDGER_CANCELED)):
+                    return 'BUDGET_SETTLEMENT_PENDING'
+        lease, code = self._read_lease_for_attempt(attempt)
+        if code is not None:
+            return code
+        if interrupted:
+            if lease.get('status') not in (_policy.LEASE_CANCELED,
+                                           _policy.LEASE_FINISHED):
+                return 'LEASE_SETTLEMENT_PENDING'
+        elif lease.get('status') not in (_policy.LEASE_FINISHED,
+                                         _policy.LEASE_CANCELED):
+            return 'LEASE_SETTLEMENT_PENDING'
+        slot, code = self._read_recorded_project_slot(job_id, attempt)
+        if code is not None:
+            return code
+        if slot is not None and slot.get('state') != 'RELEASED':
+            return 'PROJECT_SLOT_SETTLEMENT_PENDING'
+        return None
+
+    def _release_recovery_project_slot(self, job_id, attempt):
+        slot, code = self._read_recorded_project_slot(job_id, attempt)
+        if code is not None:
+            return code
+        if slot is None or slot.get('state') == 'RELEASED':
+            return None
+        try:
+            released = self._authority.release_project_slot(
+                slot['project_id'], holder_token=slot['token'],
+                generation=slot['generation'])
+        except Exception:
+            return 'PROJECT_SLOT_RELEASE_FAILED'
+        if not isinstance(released, Mapping):
+            return 'PROJECT_SLOT_RELEASE_FAILED'
+        if (released.get('state') != 'RELEASED'
+                or released.get('holder_token') != slot['token']
+                or released.get('generation') != slot['generation']
+                or released.get('job_id') != job_id
+                or released.get('run_id') != attempt.get('run_id')
+                or released.get('plan_id') != attempt.get('plan_id')):
+            return 'PROJECT_SLOT_RELEASE_FAILED'
+        return None
+
+    def _reconstruct_recovered_record(self, job_id, frozen, recipe,
+                                      identity, attempt, memory_record):
+        """Build the minimal truthful cancelled snapshot from durable data."""
+        finding_ids = ()
+        if memory_record is not None:
+            candidate = getattr(memory_record, 'finding_ids', None)
+            if (getattr(memory_record, 'job_id', None) == job_id
+                    and getattr(memory_record, 'plan_id', None)
+                    == frozen.plan_id
+                    and getattr(memory_record, 'run_id', None)
+                    == frozen.run_id
+                    and getattr(memory_record, 'project_id', None)
+                    == frozen.project_id
+                    and getattr(memory_record, 'lease_id', None)
+                    == attempt.get('lease_id')
+                    and isinstance(candidate, (set, frozenset, tuple, list))):
+                validated = []
+                for item in candidate:
+                    if (isinstance(item, str)
+                            and _FINDING_ID_RE.fullmatch(item) is not None
+                            and item not in validated):
+                        validated.append(item)
+                finding_ids = tuple(sorted(validated))
+        record = _JobRecord(
+            job_id=job_id, run_id=frozen.run_id,
+            project_id=frozen.project_id, plan_id=frozen.plan_id,
+            recipe_id=frozen.recipe_id,
+            build_key=identity.get('build_key'),
+            test_key=identity.get('test_key'),
+            lease_id=attempt.get('lease_id'), finding_ids=finding_ids)
+        record.recipe_version = identity.get('recipe_version')
+        record.recipe_commands_digest = identity.get(
+            'recipe_commands_digest')
+        record.status = 'CANCELLED'
+        record.code = 'CONTROLLER_INTERRUPTED'
+        record.ok = False
+        record.executed = False
+        record.build = None
+        record.test = None
+        record.attempts = None
+        record.budget = None
+        record.gaps = []
+        record.terminal = True
+        record.workspace_cleanup = 'CLEAN'
+        record.attempt_id = attempt.get('attempt_id')
+        record.attempt_owner_token = attempt.get('owner_token')
+        record.project_slot_token = attempt.get('project_slot_token')
+        record.project_slot_generation = attempt.get(
+            'project_slot_generation')
+        backend_evidenced = attempt.get('backend') == 'docker'
+        record.backend = 'docker' if backend_evidenced else None
+        simulated_evidenced = (
+            backend_evidenced and attempt.get('simulated') is False)
+        record.simulated = not simulated_evidenced
+        record.synthetic = False
+        record.executed_real = bool(
+            simulated_evidenced and attempt.get('started') is True)
+        return record
+
+    def _finalize_recovered_job(self, job_id, *, now):
+        try:
+            journal_doc = _journal.read_journal(self._run_dir, job_id)
+        except Exception as exc:
+            code = _safe_code(getattr(exc, 'code', None),
+                              'RECOVERY_JOURNAL_UNAVAILABLE')
+            return self._recovery_blocked(job_id, code, reconciled=True)
+        if (not isinstance(journal_doc, Mapping)
+                or journal_doc.get('schema_version')
+                != _journal.JOURNAL_SCHEMA_VERSION):
+            return self._recovery_blocked(
+                job_id, 'RECOVERY_JOURNAL_UNSUPPORTED', reconciled=True)
+        if not self._authority_attempts():
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED', reconciled=True)
+        try:
+            attempt = self._authority.get_attempt(job_id)
+        except Exception:
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED', reconciled=True)
+        if not self._valid_reconciled_attempt(attempt, journal_doc, job_id):
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED', reconciled=True)
+        try:
+            frozen, plan_dict = self._resolve_plan(attempt.get('plan_id'))
+        except JobsError as exc:
+            return self._recovery_blocked(
+                job_id, exc.code, reconciled=True)
+        if (frozen.run_id != attempt.get('run_id')
+                or frozen.project_id != attempt.get('project_id')
+                or frozen.plan_id != attempt.get('plan_id')):
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED', reconciled=True)
+        catalog_for_recipe = self._catalog
+        if catalog_for_recipe is None and self._approved_tests is not None:
+            catalog_for_recipe = self._approved_tests
+        try:
+            recipe = _recipes.resolve_for_plan(
+                plan_dict, catalog=catalog_for_recipe, recipes=self._recipes)
+            normalized = self._normalize_context(recipe, None)
+            derived_job_id, identity = self._derive_identity(
+                frozen, plan_dict, normalized, recipe)
+        except JobsError as exc:
+            return self._recovery_blocked(
+                job_id, exc.code, reconciled=True)
+        except Exception:
+            return self._recovery_blocked(
+                job_id, 'CACHE_KEY_UNAVAILABLE', reconciled=True)
+        if derived_job_id != job_id:
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED', reconciled=True)
+        try:
+            durable = self._read_job_record_from_disk(job_id)
+        except JobsError as exc:
+            return self._recovery_blocked(
+                job_id, exc.code, reconciled=True)
+        with self._condition:
+            memory_record = self._jobs.get(job_id)
+        if durable is not None:
+            if not self._durable_record_matches(
+                    durable, frozen, identity, attempt):
+                return self._recovery_blocked(
+                    job_id, 'OWNERSHIP_UNVERIFIED', reconciled=True)
+            record = durable
+            interrupted = (record.status == 'CANCELLED'
+                           and record.code == 'CONTROLLER_INTERRUPTED')
+            if (interrupted
+                    and record.workspace_cleanup != 'CLEAN'):
+                return self._recovery_blocked(
+                    job_id, 'WORKSPACE_CLEANUP_PENDING', reconciled=True,
+                    workspace_cleanup=record.workspace_cleanup)
+            with self._condition:
+                self._jobs[job_id] = record
+        else:
+            record = self._reconstruct_recovered_record(
+                job_id, frozen, recipe, identity, attempt, memory_record)
+            interrupted = True
+        code = self._preflight_recovered_accounting(
+            job_id, attempt, journal_doc, interrupted)
+        if code is not None:
+            return self._recovery_blocked(
+                job_id, code, reconciled=True)
+        if durable is None:
+            try:
+                self._persist_record(record)
+            except JobsError as exc:
+                return self._recovery_blocked(
+                    job_id, _safe_code(exc.code, 'JOBS_REGISTRY_UNAVAILABLE'),
+                    reconciled=True)
+            except Exception:
+                return self._recovery_blocked(
+                    job_id, 'JOBS_REGISTRY_UNAVAILABLE', reconciled=True)
+            with self._condition:
+                self._jobs[job_id] = record
+                self._condition.notify_all()
+        if interrupted:
+            code = self._close_interrupted_ledger(
+                job_id, attempt, journal_doc, now=now)
+            if code is not None:
+                return self._recovery_blocked(
+                    job_id, code, reconciled=True)
+            code = self._close_interrupted_lease(attempt)
+            if code is not None:
+                return self._recovery_blocked(
+                    job_id, code, reconciled=True)
+        else:
+            code = self._verify_preserved_accounting(attempt)
+            if code is not None:
+                return self._recovery_blocked(
+                    job_id, code, reconciled=True)
+        code = self._release_recovery_project_slot(job_id, attempt)
+        if code is not None:
+            return self._recovery_blocked(
+                job_id, code, reconciled=True)
+        try:
+            _journal.clear_journal(self._run_dir, job_id)
+        except Exception:
+            return self._recovery_blocked(
+                job_id, 'RECOVERY_JOURNAL_UNAVAILABLE', reconciled=True)
+        try:
+            if os.path.lexists(_journal.journal_path(self._run_dir, job_id)):
+                return self._recovery_blocked(
+                    job_id, 'RECOVERY_JOURNAL_UNAVAILABLE', reconciled=True)
+        except Exception:
+            return self._recovery_blocked(
+                job_id, 'RECOVERY_JOURNAL_UNAVAILABLE', reconciled=True)
+        return self._recovery_result(
+            job_id, status=record.status, code=record.code,
+            cleanup='CLEAN', reconciled=True, settled=True,
+            workspace_cleanup=record.workspace_cleanup or 'CLEAN')
+
+    def _recover_settled_job(self, job_id):
+        """Idempotently report an already-settled job without any mutation."""
+        if not self._authority_attempts():
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED')
+        try:
+            attempt = self._authority.get_attempt(job_id)
+        except Exception:
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED')
+        if not self._valid_reconciled_attempt(attempt, None, job_id):
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED')
+        try:
+            record = self._read_job_record_from_disk(job_id)
+        except JobsError as exc:
+            return self._recovery_blocked(job_id, exc.code)
+        if record is None:
+            return self._recovery_blocked(
+                job_id, 'RECOVERY_JOURNAL_MISSING')
+        if (not record.terminal
+                or record.job_id != job_id
+                or record.run_id != attempt.get('run_id')
+                or record.project_id != attempt.get('project_id')
+                or record.plan_id != attempt.get('plan_id')
+                or record.lease_id != attempt.get('lease_id')):
+            return self._recovery_blocked(
+                job_id, 'OWNERSHIP_UNVERIFIED')
+        interrupted = (record.status == 'CANCELLED'
+                       and record.code == 'CONTROLLER_INTERRUPTED')
+        if (record.workspace_cleanup == 'CLEANUP_PENDING'
+                or (interrupted
+                    and record.workspace_cleanup != 'CLEAN')):
+            return self._recovery_blocked(
+                job_id, 'WORKSPACE_CLEANUP_PENDING', reconciled=True,
+                workspace_cleanup=record.workspace_cleanup)
+        code = self._verify_settled_accounting(
+            job_id, record, attempt, interrupted)
+        if code is not None:
+            return self._recovery_blocked(
+                job_id, code, reconciled=True)
+        return self._recovery_result(
+            job_id, status=record.status, code=record.code,
+            cleanup='CLEAN', reconciled=True, settled=True,
+            workspace_cleanup=record.workspace_cleanup)
+
+    def recover_and_finalize(self, job_id, *, now=None):
+        """Recover one interrupted job and durably cancel its accounting.
+
+        The recovery journal is retained until container/workspace cleanup,
+        the terminal CANCELLED/CONTROLLER_INTERRUPTED job record, the exact
+        ABNORMAL attempt closure, the CANCELED ledger/lease and the exact
+        project slot release have all been committed.  A second call on a
+        settled job performs reads only and reports the same terminal state.
+        """
+        if (not isinstance(job_id, str)
+                or re.fullmatch(r'job-[0-9a-f]{32}', job_id) is None):
+            return self._recovery_blocked(
+                job_id if isinstance(job_id, str) else None,
+                'INVALID_REQUEST')
+        if now is not None and (
+                type(now) is not int or now < 0 or now > 2 ** 63 - 1):
+            return self._recovery_blocked(job_id, 'INVALID_TIME')
+        with _job_registry_lock(job_id):
+            try:
+                journal_doc = _journal.read_journal(self._run_dir, job_id)
+            except _journal.ExecutionRecoveryError as exc:
+                if getattr(exc, 'code', None) == 'RECOVERY_JOURNAL_MISSING':
+                    return self._recover_settled_job(job_id)
+                return self._recovery_blocked(
+                    job_id,
+                    _safe_code(getattr(exc, 'code', None),
+                               'RECOVERY_JOURNAL_INVALID'))
+            except Exception:
+                return self._recovery_blocked(
+                    job_id, 'RECOVERY_JOURNAL_INVALID')
+            if (not isinstance(journal_doc, Mapping)
+                    or journal_doc.get('schema_version')
+                    != _journal.JOURNAL_SCHEMA_VERSION):
+                return self._recovery_blocked(
+                    job_id, 'RECOVERY_JOURNAL_UNSUPPORTED')
+            try:
+                recovered = self._recover_job(job_id, finalize=True)
+            except Exception:
+                return self._recovery_blocked(
+                    job_id, 'RECOVERY_FAILED')
+            if not (isinstance(recovered, Mapping)
+                    and recovered.get('cleanup') == 'CLEAN'
+                    and recovered.get('reconciled') is True):
+                code = (recovered.get('code')
+                        if isinstance(recovered, Mapping) else None)
+                return self._recovery_blocked(
+                    job_id, code or 'RECOVERY_FAILED')
+            try:
+                return self._finalize_recovered_job(job_id, now=now)
+            except Exception:
+                return self._recovery_blocked(
+                    job_id, 'RECOVERY_SETTLEMENT_FAILED', reconciled=True)
 
     def _execute_new_job(self, record, frozen, plan_dict, recipe,
                          finding_ids, *, principal, now, mode, gate_request):

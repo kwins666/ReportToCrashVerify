@@ -2017,6 +2017,10 @@ class DockerExecutor(Executor):
                     exit_code=None, started=False, kill=False)
             record['started'] = True
             record['state'] = 'RUNNING'
+            # Persist the successful start before blocking on wait: a
+            # controller crash during a long-running test must leave signed
+            # evidence that this owned container actually started.
+            self._record_attempt_identity(record)
             boundary, _clock_remaining = self._clock_boundary(clock_state)
             if boundary in ('EXPIRED', 'UNAVAILABLE'):
                 status = 'TIMEOUT' if boundary == 'EXPIRED' else 'BLOCKED'

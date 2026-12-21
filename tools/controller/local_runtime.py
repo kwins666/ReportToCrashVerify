@@ -334,7 +334,7 @@ def build_local_runtime(config, *, clock=None):
     return jobs, executor, backend
 
 
-def recover_pending_jobs(jobs, run_dir):
+def recover_pending_jobs(jobs, run_dir, *, now=None):
     """Reconcile journals left by a previous controller process.
 
     This delegates only to the reviewed recovery API. It never creates a
@@ -342,16 +342,22 @@ def recover_pending_jobs(jobs, run_dir):
     for the caller to fail closed.
     """
     from execution_journal import pending_recovery
+    import time
+    if now is None:
+        now = int(time.time())
     results = []
     for journal in pending_recovery(run_dir):
         job_id = journal.get('job_id')
-        result = jobs.recover(job_id=job_id)
+        result = jobs.recover_and_finalize(job_id=job_id, now=now)
+        if not isinstance(result, Mapping):
+            result = {}
         results.append({
             'job_id': job_id,
             'status': result.get('status'),
             'code': result.get('code'),
             'cleanup': result.get('cleanup'),
-            'reconciled': result.get('reconciled'),
+            'reconciled': result.get('reconciled') is True,
+            'settled': result.get('settled') is True,
         })
     return results
 

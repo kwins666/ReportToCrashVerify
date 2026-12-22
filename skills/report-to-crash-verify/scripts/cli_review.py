@@ -1692,7 +1692,8 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                 retraction = _retract_verdict(
                     run_dir, finding_id, state_doc=state_doc)
                 review_count = _review_count_for(
-                    run_dir, finding_id, finding['version'])
+                    run_dir, finding_id, finding['version'],
+                    state_doc=state_doc)
                 return _evidence_data(
                     context['run_id'], finding_id, record, kind, existing,
                     manifest_bytes, None, None, None, review_count,
@@ -1713,7 +1714,8 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                 stage_status = stage_record['status']
                 evidence_version = stage_record['evidence_version']
                 review_count = _review_count_for(
-                    run_dir, finding_id, finding['version'])
+                    run_dir, finding_id, finding['version'],
+                    state_doc=state_doc)
                 return _evidence_data(
                     context['run_id'], finding_id, record, kind, existing,
                     manifest_bytes, stage, stage_status, evidence_version,
@@ -1741,7 +1743,8 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                         existing['record_sha256'],
                         existing['manifest_sha256']))
                 review_count = _review_count_for(
-                    run_dir, finding_id, finding['version'])
+                    run_dir, finding_id, finding['version'],
+                    state_doc=state_doc)
                 state.validate_state(state_doc)
                 state.save(state_path, state_doc)
                 retraction = _retract_verdict(
@@ -1809,7 +1812,8 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                 stage_status = None
                 evidence_version = None
                 review_count = _review_count_for(
-                    run_dir, finding_id, finding['version'])
+                    run_dir, finding_id, finding['version'],
+                    state_doc=state_doc)
             else:
                 stage, stage_status, evidence_version = (
                     _update_branch_state(
@@ -1817,7 +1821,8 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
                         manifest['record_sha256'],
                         _sha256_hex(manifest_bytes)))
                 review_count = _review_count_for(
-                    run_dir, finding_id, finding['version'])
+                    run_dir, finding_id, finding['version'],
+                    state_doc=state_doc)
             state.validate_state(state_doc)
             state.save(state_path, state_doc)
             # Retraction happens after the state commit: a death before this

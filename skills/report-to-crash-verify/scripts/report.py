@@ -1137,6 +1137,7 @@ def _markdown(payload):
                     f'- Eligibility: {_md_text(quality.get("eligibility"))}',
                     '- Reasons: ' + _md_text(
                         ', '.join(quality.get('reasons', [])) or 'none'),
+                    f'- Binding SHA-256: {_md_text(quality.get("binding_sha256"))}',
                     '',
                 ])
         records = '\n'.join(lines).rstrip()

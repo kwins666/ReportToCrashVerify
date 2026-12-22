@@ -108,7 +108,7 @@ def _artifacts_map(artifacts):
     return dict(artifacts)
 
 
-def _check_item(item, expected, declared):
+def _check_item(item, expected, declared, archived=()):
     if (not isinstance(item, Mapping)
             or not _ITEM_KEYS <= set(item)
             or not set(item) <= _ITEM_KEYS | {'zero_byte_refs'}):
@@ -138,7 +138,7 @@ def _check_item(item, expected, declared):
                 or re.fullmatch(r'[A-Za-z0-9._/-]+', ref) is None
                 or ref.startswith('/')
                 or any(part in ('', '.', '..') for part in ref.split('/'))
-                or ref in declared):
+                or ref in declared or ref in archived):
             raise ValueError('invalid zero-byte observation ref')
 
 
@@ -234,7 +234,7 @@ def validate_extension(record, artifacts):
                 or item.get('id') not in expected_eng
                 or item['id'] in seen_eng):
             raise ValueError('engineering opinion item id mismatch')
-        _check_item(item, item['id'], declared)
+        _check_item(item, item['id'], declared, raw)
         seen_eng.add(item['id'])
     obs = quality['observations']
     expected_obs = frozenset(f'Q{i:02}' for i in range(7, 16))
@@ -247,7 +247,7 @@ def validate_extension(record, artifacts):
                 or item.get('id') not in expected_obs
                 or item['id'] in seen_obs):
             raise ValueError('observation item id mismatch')
-        _check_item(item, item['id'], declared)
+        _check_item(item, item['id'], declared, raw)
         seen_obs.add(item['id'])
     scope = quality['scope']
     _shape(scope, frozenset({'role', 'refs'}))
@@ -266,9 +266,9 @@ def validate_extension(record, artifacts):
         codes.add('QUALITY_SCOPE_' + scope['role'])
     # Bind both the decision inputs and the archived bytes they cite.  The
     # extension alone cannot detect a changed observation log at the same ref.
-    artifact_hashes = {
-        ref: _sha(raw[ref]) for ref in sorted(declared) if ref in raw
-    }
+    # Nested dynamic.log_refs/coverage refs may not also appear in top-level
+    # refs, but the manifest still archives them. Bind every read artifact.
+    artifact_hashes = {ref: _sha(raw[ref]) for ref in sorted(raw)}
     binding = _sha(json.dumps({
         'quality': quality, 'artifacts': artifact_hashes,
     }, ensure_ascii=True, sort_keys=True,

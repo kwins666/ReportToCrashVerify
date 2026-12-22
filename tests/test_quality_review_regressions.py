@@ -58,7 +58,9 @@ class QualityReviewRegressionTests(ReviewCliTestCase):
         second = self.add_quality(self.dynamic(), status='UNKNOWN')
         second['id'] = 'DYNAMIC-002'
         second['extensions']['driver_quality_v1']['dynamic_record_id'] = 'DYNAMIC-002'
-        self.assertTrue(self.evidence(second)['success'])
+        replaced = self.evidence(second)
+        self.assertTrue(replaced['success'])
+        self.assertEqual(replaced['data']['review_count'], 0)
         reply = self.call('verdict', 'FIND-001')
         self.assertEqual(reply['data']['status'], 'REVIEW_REQUIRED')
         self.assertEqual(reply['data']['reviews'], 0)
@@ -137,9 +139,18 @@ class QualityReviewRegressionTests(ReviewCliTestCase):
         self.call('report', '--locale', 'zh-CN')
         html = (self.run_dir / 'reports/summary.html').read_text('utf-8')
         zh = (self.run_dir / 'reports/summary.zh-CN.html').read_text('utf-8')
+        md = (self.run_dir / 'reports/summary.md').read_text('utf-8')
+        finding_zh = (self.run_dir / 'reports/findings/FIND-001.html').read_text(
+            'utf-8')
+        stored = self.read_json(self.run_dir / 'findings/FIND-001/verdict.json')
+        binding = stored['extensions']['quality']['binding_sha256']
         self.assertIn('Quality evidence', html)
         self.assertIn('质量原因码', zh)
         self.assertIn('Q01_UNKNOWN', zh)
+        self.assertIn('Binding SHA-256', md)
+        for content in (md, html, zh, finding_zh):
+            self.assertIn(binding, content)
+        self.assertIn('质量证据', finding_zh)
 
     def test_quality_binding_changes_with_cited_artifact_bytes(self):
         self.init_trial()
@@ -152,6 +163,47 @@ class QualityReviewRegressionTests(ReviewCliTestCase):
         changed['logs/run.txt'] = b'different log bytes\n'
         second = validate_extension(record, changed)['binding_sha256']
         self.assertNotEqual(first, second)
+
+    def test_quality_binding_includes_nested_only_archived_artifacts(self):
+        self.init_trial()
+        self.evidence(self.static_record(verdict='CONFIRMED', version='v1'))
+        record = self.add_quality(self.dynamic())
+        record['dynamic']['log_refs'] = ['logs/nested-only.log']
+        self.write_input('logs/nested-only.log', 'nested log A\n')
+        self.assertTrue(self.evidence(record)['success'])
+        manifest = self.read_json(
+            self.run_dir / 'evidence/DYNAMIC-001/manifest.json')
+        self.assertIn('logs/nested-only.log',
+                      [entry['ref'] for entry in manifest['refs']])
+        self.assertEqual(self.call('verdict', 'FIND-001')['data']['verdict'],
+                         'CONFIRMED')
+        binding = self.read_json(
+            self.run_dir / 'findings/FIND-001/verdict.json')[
+                'extensions']['quality']['binding_sha256']
+        from driver_quality import validate_extension
+        artifacts = {entry['ref']: (self.run_dir / 'evidence/DYNAMIC-001/blobs'
+                                   / entry['sha256']).read_bytes()
+                     for entry in manifest['refs']}
+        changed = dict(artifacts)
+        changed['logs/nested-only.log'] = b'nested log B\n'
+        self.assertNotEqual(
+            binding, validate_extension(record, changed)['binding_sha256'])
+
+    def test_zero_byte_declaration_cannot_alias_nested_archived_ref(self):
+        self.init_trial()
+        self.evidence(self.static_record(verdict='CONFIRMED', version='v1'))
+        record = self.add_quality(self.dynamic())
+        record['dynamic']['log_refs'] = ['logs/nested-only.log']
+        self.write_input('logs/nested-only.log', 'real nonempty log\n')
+        raw = (self.inputs / 'quality/engineering.json').read_bytes()
+        opinion = json.loads(raw)
+        opinion['items'][0]['zero_byte_refs'] = ['logs/nested-only.log']
+        new_raw = json.dumps(opinion).encode('utf-8')
+        self.write_input('quality/engineering.json', new_raw)
+        record['extensions']['driver_quality_v1']['engineering_sha256'] = digest(
+            new_raw)
+        self.evidence(record, code=2)
+        self.assertFalse((self.run_dir / 'evidence/DYNAMIC-001').exists())
 
     def test_removing_metadata_pin_cannot_downgrade_run(self):
         self.init_trial()

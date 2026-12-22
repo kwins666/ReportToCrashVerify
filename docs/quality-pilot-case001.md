@@ -30,3 +30,6 @@
 依据上述阻塞完成三项增量修改：待复核/最终结果的 `missing_info` 现在直接包含 `QUALITY_Q01_UNKNOWN` 等具体缺口；工程意见可用 `driver_files` 哈希绑定 C 探针与 Python harness 的完整 bundle；零字节日志通过 `zero_byte_refs` 显式记录审查观察，不再伪装成可归档的内容文件。没有放松非空归档和摘要校验。
 
 使用同一批历史材料在 `workspace-v2` 新运行回放（输入 `inputs-v2`）：归档与报告成功，首次 `verdict` 直接返回五个缺口码 `QUALITY_Q01_UNKNOWN / Q06_UNKNOWN / Q07_UNKNOWN / Q09_UNKNOWN / Q10_UNKNOWN`；独立复核后仍为 `INCONCLUSIVE / NONE`，`validate=true`。这说明工具能给出可操作的复核列表，同时没有把未知项变成通过。本次回放仍使用相同审查意见；判据一致性的真实改善还需要多审查者独立校准，不能靠测试通过宣称已经解决。
+
+
+独立审查一致性校准首轮完成后，题定 PASS/FAIL/UNKNOWN 边界仍暴露了一次 Q05 严重误判和一次 Q01 的 UNKNOWN/FAIL 混用，因此首轮未通过。随后在角色说明中补充“缺记录不等于反证”“记录错误不等于处理错误，Q05 与 Q06 可因同一事实同时 FAIL”，用未用过的一批旧 ASan 构建记录与同一 Driver 九个全新上下文做定向复测：Q01 为三路 UNKNOWN，Q05 与 Q06 为三路 FAIL，无严重误判。该结果仅支持定向澄清有效，不替代首轮九项完整校准，也未写入安装包样本或答案。

@@ -224,17 +224,31 @@ def validate_extension(record, artifacts):
                 != opinion['driver_sha256']):
             raise ValueError('driver file bundle does not bind primary driver')
     eng_items = opinion['items']
-    expected_eng = [f'Q{i:02}' for i in range(1, 7)]
+    expected_eng = frozenset(f'Q{i:02}' for i in range(1, 7))
     if not isinstance(eng_items, list) or len(eng_items) != len(expected_eng):
         raise ValueError('engineering opinion item count mismatch')
-    for item, key in zip(eng_items, expected_eng):
-        _check_item(item, key, declared)
+    seen_eng = set()
+    for item in eng_items:
+        if (not isinstance(item, Mapping)
+                or not isinstance(item.get('id'), str)
+                or item.get('id') not in expected_eng
+                or item['id'] in seen_eng):
+            raise ValueError('engineering opinion item id mismatch')
+        _check_item(item, item['id'], declared)
+        seen_eng.add(item['id'])
     obs = quality['observations']
-    expected_obs = [f'Q{i:02}' for i in range(7, 16)]
+    expected_obs = frozenset(f'Q{i:02}' for i in range(7, 16))
     if not isinstance(obs, list) or len(obs) != len(expected_obs):
         raise ValueError('observation item count mismatch')
-    for item, key in zip(obs, expected_obs):
-        _check_item(item, key, declared)
+    seen_obs = set()
+    for item in obs:
+        if (not isinstance(item, Mapping)
+                or not isinstance(item.get('id'), str)
+                or item.get('id') not in expected_obs
+                or item['id'] in seen_obs):
+            raise ValueError('observation item id mismatch')
+        _check_item(item, item['id'], declared)
+        seen_obs.add(item['id'])
     scope = quality['scope']
     _shape(scope, frozenset({'role', 'refs'}))
     if (scope['role'] not in ROLES
@@ -250,8 +264,15 @@ def validate_extension(record, artifacts):
     codes = set(reason_codes(statuses, conflict=conflict))
     if conflict:
         codes.add('QUALITY_SCOPE_' + scope['role'])
-    binding = _sha(json.dumps(quality, ensure_ascii=True, sort_keys=True,
-                              separators=(',', ':')).encode('ascii'))
+    # Bind both the decision inputs and the archived bytes they cite.  The
+    # extension alone cannot detect a changed observation log at the same ref.
+    artifact_hashes = {
+        ref: _sha(raw[ref]) for ref in sorted(declared) if ref in raw
+    }
+    binding = _sha(json.dumps({
+        'quality': quality, 'artifacts': artifact_hashes,
+    }, ensure_ascii=True, sort_keys=True,
+        separators=(',', ':')).encode('ascii'))
     return {
         'policy': POLICY,
         'profile': profile,

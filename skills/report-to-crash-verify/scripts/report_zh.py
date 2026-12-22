@@ -293,8 +293,13 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
         if isinstance(quality, Mapping):
             html_parts.append(
                 '<tr><th>质量策略</th><td>' + _esc(
-                    f"{quality.get('policy')} / {quality.get('profile')} / "
+                    f"{quality.get('policy')} / {quality.get('profile') or '无画像'} / "
                     f"{quality.get('eligibility')}") + '</td></tr>')
+            reasons = quality.get('reasons')
+            if isinstance(reasons, list):
+                html_parts.append(
+                    '<tr><th>质量原因码</th><td>' + _esc(
+                        ', '.join(str(code) for code in reasons)) + '</td></tr>')
         html_parts.append('</tbody></table>')
         html_parts.append(_crash_stack_section(row))
         html_parts.append(_attribution_section(row))

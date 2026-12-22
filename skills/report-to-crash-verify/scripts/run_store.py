@@ -734,7 +734,25 @@ def _read_run_metadata(run_dir):
 def quality_policy(run_dir):
     """Return the explicitly pinned quality policy, or None for a legacy run."""
     metadata = _read_run_metadata(run_dir)
-    return metadata['versions'].get('quality_policy')
+    pinned = metadata['versions'].get('quality_policy')
+    state_path = Path(run_dir) / 'state.json'
+    state_doc = _read_regular_json(
+        state_path, missing_code='STATE_CONFLICT',
+        missing_message='run state is missing or invalid')
+    if state_doc is None:
+        _conflict('run state is missing or invalid')
+    try:
+        state.validate_state(state_doc)
+    except (ValueError, TypeError, KeyError):
+        _conflict('run state is missing or invalid')
+    if 'quality_policy' in state_doc:
+        anchored = state_doc['quality_policy']
+        if anchored != pinned:
+            _conflict('run quality policy does not match its anchored state')
+        return anchored
+    # Runs created before the state anchor existed remain readable; their
+    # metadata pin, when present, is still enforced.
+    return pinned
 
 
 def _validate_run_config(run_dir, metadata):
@@ -1182,6 +1200,15 @@ def initialize_run(project=None, output=None, mode=None, *, cwd=None,
             _conflict('workspace path is unsafe')
         run_id = run['run_id']
         run_dir = Path(run['run_dir'])
+        if quality_policy is not None:
+            if quality_policy not in QUALITY_POLICIES:
+                raise ValueError('unsupported quality policy')
+            # Anchor the opt-in pin independently of mutable metadata and its
+            # run-manifest mirror. Removing quality_policy from both files
+            # must not turn the run back into a legacy evidence path.
+            run['state']['quality_policy'] = quality_policy
+            state.validate_state(run['state'])
+            state.save(run_dir / 'state.json', run['state'])
         created_at = _utc_now()
         metadata = _metadata_for(paths, run_id, config, settings, created_at,
                                  quality_policy)

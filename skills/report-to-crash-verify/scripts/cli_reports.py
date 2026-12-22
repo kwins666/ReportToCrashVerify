@@ -1156,6 +1156,9 @@ def _recompute_final(run_dir, state_doc, finding, finding_id, *,
            for stage in ('static', 'dynamic')):
         return None
     decision = cli_review._decision_inputs(inputs)
+    if (decision.get('quality_excluded')
+            and decision['reasons'] and inputs['reviews'] == 0):
+        return None
     result = scheduler.final_decision(
         decision['static_verdict'], decision['assessment'],
         reviews=inputs['reviews'], missing_info=decision['gaps'],

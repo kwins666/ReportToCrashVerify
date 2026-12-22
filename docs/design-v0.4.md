@@ -56,6 +56,9 @@
 - 工程意见可有选择地声明 `driver_files: [{ref, sha256}, ...]`，按 ref 排序、最多 32 项，必须包含 `driver_ref` 且该条摘要等于 `driver_sha256`。每项都必须是已声明、已归档的普通非空文件，摘要必须与本次实际读取字节一致。这样 C 探针与 Python fixture/调度器可共同构成 Driver bundle；未声明时为旧单文件形式，不能声称覆盖了其他伴随文件。
 - 评价项可用 `zero_byte_refs` 声明审查时观察到为零字节、因此不进入内容寻址归档的路径（最多 16 项）。它只是审查者关于原件的声明，不是归档摘要，不放进顶层 `refs`，不得与已归档 ref 混用，路径仍需是安全的相对形式。原始空文件不可变且没有内容摘要，故不把该声明当作可重新验证的原始证据。
 - 待复核与最终结果的 `missing_info` 必须直接携带质量缺口码：`QUALITY_EVIDENCE_MISSING`、`QUALITY_Q01_UNKNOWN` 等（已有 `QUALITY_` 前缀的原因不再重复加前缀）。独立复核新增的缺口另保留，不因原因码已存在而消失。这样无需读取归档内部才能知道补什么。
+- `binding_sha256` 绑定规范化质量扩展以及记录声明、实际归档的全部非空引用的字节摘要；只改观察日志、同 ref 换内容也会改变该摘要。`MISSING` 分支仍为 PENDING 并显示质量缺口；`EXCLUDED` 在待复核输出也必须是 BLOCKED/无动态结论，并保留既有冲突/显式复核触发。只有一次独立复核完成后才可按原规则收敛 INCONCLUSIVE。策略固定且动态分支为显式 limitation 时，派生质量摘要的 eligibility 为 UNAVAILABLE、profile 为空，不虚构画像。
+- `rtc init --quality-policy dqm-v1` 同时把策略固定值写入 `state.json`；读取时要求它与运行元数据一致，以拒绝只改 metadata/manifest 的降级。旧运行没有这个可选状态键时保持兼容。DQM 运行归档独立复核时，由程序在当前复核记录 `extensions.review_binding` 写入当时的 static/dynamic 记录与清单摘要；换入新动态证据后旧复核不再计数，并允许同一 Finding/版本的当前证据再归档一份新复核。旧的无绑定复核保持原读取语义。此绑定由归档程序生成，不由审查者自报。
+- JSON、Markdown、英文 HTML 与中文 HTML 都必须展示同一份有界质量摘要及稳定原因码；更具体的渲染与验证细节见使用说明。
 
 ### 4.2 判据校准
 

@@ -314,6 +314,7 @@ from pathlib import Path
 from jsonschema.exceptions import ValidationError
 
 import crash_stack
+import driver_quality
 import intake
 import observations
 import run_store
@@ -889,6 +890,23 @@ def _inspect_archive(run_dir, record_id):
             valid = _manifest_matches(
                 run_dir, record_id, kind, record, record_bytes,
                 manifest, manifest_bytes) and valid
+            if valid and kind == 'dynamic' and isinstance(
+                    record.get('extensions'), Mapping) and (
+                    'driver_quality_v1' in record['extensions']):
+                try:
+                    ext = record['extensions']['driver_quality_v1']
+                    wanted = {ext['driver_ref'], ext['engineering_ref']}
+                    blobs = {
+                        entry['ref']: _read_bounded_regular(
+                            archive / 'blobs' / entry['sha256'],
+                            MAX_ARTIFACT_BYTES)
+                        for entry in manifest['refs']
+                        if entry['ref'] in wanted
+                    }
+                    result['quality'] = driver_quality.validate_extension(
+                        record, blobs)
+                except (ValueError, TypeError, KeyError, OSError):
+                    valid = False
     result['valid'] = valid
     return result
 
@@ -989,6 +1007,11 @@ def _manifest_matches(run_dir, record_id, kind, record, record_bytes,
             crash_stack.validate_record_crash_stack(record, artifacts)
         except (ValueError, TypeError, KeyError, UnicodeError):
             return False
+        if isinstance(record.get('extensions'), Mapping) and 'driver_quality_v1' in record['extensions']:
+            try:
+                driver_quality.validate_extension(record, artifacts)
+            except (ValueError, TypeError, KeyError, UnicodeError):
+                return False
     if execution_provenance is not None:
         try:
             import execution_results
@@ -1571,9 +1594,18 @@ def archive_evidence(finding_id, *, file_path, base_dir=None, project=None,
         finding = load_finding(run_dir, finding_id)
         _cleanup_stale_staging(run_dir)
         kind = _validate_record(record, finding, finding_id)
+        extensions = record.get('extensions')
+        if (isinstance(extensions, Mapping)
+                and 'driver_quality_v1' in extensions
+                and run_store.quality_policy(run_dir) != 'dqm-v1'):
+            _bad('quality evidence requires the dqm-v1 run policy')
         record_id = record['id']
         refs = _normalized_refs(record, kind)
         artifacts = _read_artifacts(base, refs)
+        try:
+            driver_quality.validate_extension(record, dict(artifacts))
+        except (ValueError, TypeError, KeyError, UnicodeError):
+            _bad('driver quality evidence does not match its frozen inputs')
         try:
             crash_stack.validate_record_crash_stack(
                 record, dict(artifacts))
@@ -1901,6 +1933,24 @@ def _collect_verdict_inputs(run_dir, state_doc, finding, finding_id):
             for gap in record['independent_review'].get('gaps', []):
                 _add_gap(gaps, gap)
 
+    policy = run_store.quality_policy(run_dir)
+    if policy is not None:
+        dynamic_branch = branches['dynamic']
+        if dynamic_branch['mode'] == 'evidence':
+            archive = dynamic_branch['archive'] or {}
+            quality = archive.get('quality') if archive.get('valid') else None
+            if quality is None:
+                quality = {
+                    'policy': policy, 'profile': 'INSUFFICIENT_EVIDENCE',
+                    'eligibility': 'REVIEW_REQUIRED',
+                    'reasons': ['QUALITY_EVIDENCE_MISSING'],
+                    'binding_sha256': None, 'role': 'UNKNOWN',
+                }
+            if quality.get('policy') != policy:
+                quality = dict(quality, eligibility='REVIEW_REQUIRED',
+                               reasons=['QUALITY_REVIEW_REQUIRED'])
+            dynamic_branch['quality'] = quality
+
     return {
         'branches': branches,
         'reasons': _reason_set_to_list(reasons),
@@ -1908,6 +1958,7 @@ def _collect_verdict_inputs(run_dir, state_doc, finding, finding_id):
         'reviews': reviews,
         'review_records': review_records,
         'gaps': gaps,
+        'quality_policy': policy,
     }
 
 
@@ -1940,13 +1991,64 @@ def _branch_status(branches):
     limitations = {}
     for stage in ('static', 'dynamic'):
         branch = branches[stage]
-        if branch['mode'] == 'evidence':
+        quality = branch.get('quality')
+        if (branch['mode'] == 'evidence' and isinstance(quality, Mapping)
+                and quality.get('eligibility') == 'EXCLUDED'):
+            status[stage] = 'BLOCKED'
+            limitations[stage] = (
+                'Dynamic evidence was excluded by the quality policy.')
+        elif branch['mode'] == 'evidence':
             status[stage] = 'COMPLETED'
         elif branch['mode'] == 'limitation':
             limitation = branch['record']['limitation']
             status[stage] = limitation['status']
             limitations[stage] = limitation['reason']
     return status, limitations
+
+
+def _decision_inputs(inputs):
+    """Build scheduler inputs once for writing and read-only recomputation."""
+    branches = inputs['branches']
+    statuses, limitations = _branch_status(branches)
+    static_verdict = (
+        branches['static']['record']['static']['verdict']
+        if branches['static']['mode'] == 'evidence' else None)
+    reasons = list(inputs['reasons'])
+    if branches['dynamic']['mode'] == 'evidence':
+        dynamic_record = branches['dynamic']['record']
+        quality = branches['dynamic'].get('quality')
+        excluded = (isinstance(quality, Mapping)
+                    and quality.get('eligibility') == 'EXCLUDED')
+        if (isinstance(quality, Mapping)
+                and quality.get('eligibility') == 'REVIEW_REQUIRED'):
+            code = ('QUALITY_EVIDENCE_MISSING'
+                    if 'QUALITY_EVIDENCE_MISSING'
+                    in quality.get('reasons', ())
+                    else 'QUALITY_REVIEW_REQUIRED')
+            if code not in reasons:
+                reasons.append(code)
+        assessment = {
+            'verdict': None if excluded else
+                dynamic_record['dynamic']['dynamic_verdict'],
+            'evidence_conflict': (False if excluded else
+                bool(dynamic_record['dynamic']['evidence_conflict'])),
+            'review_reasons': reasons,
+        }
+    else:
+        assessment = {
+            'verdict': None, 'evidence_conflict': False,
+            'review_reasons': reasons,
+        }
+    if 'EVIDENCE_CONFLICT' in inputs['reason_set']:
+        assessment['evidence_conflict'] = True
+    return {
+        'static_verdict': static_verdict,
+        'assessment': assessment,
+        'statuses': statuses,
+        'limitations': limitations,
+        'reasons': reasons,
+        'gaps': list(dict.fromkeys(inputs['gaps'])),
+    }
 
 
 def _pending_result(run_id, finding_id, status, *, branches, reasons, gaps,
@@ -2036,7 +2138,10 @@ def _build_final_document(finding, finding_id, branches, result,
     else:
         static_verdict = None
         static_confidence = 'LOW'
-    if dynamic_branch['mode'] == 'evidence':
+    dynamic_quality = dynamic_branch.get('quality')
+    if (dynamic_branch['mode'] == 'evidence'
+            and not (isinstance(dynamic_quality, Mapping)
+                     and dynamic_quality.get('eligibility') == 'EXCLUDED')):
         dynamic_verdict = dynamic_branch['record']['dynamic'][
             'dynamic_verdict']
     else:
@@ -2069,6 +2174,9 @@ def _build_final_document(finding, finding_id, branches, result,
             'fingerprint': copy.deepcopy(baseline['fingerprint']),
         },
     }
+    quality = branches['dynamic'].get('quality')
+    if isinstance(quality, Mapping):
+        doc['extensions']['quality'] = copy.deepcopy(quality)
     if 'static' in limitations:
         doc['static_limitation'] = limitations['static']
     if 'dynamic' in limitations:
@@ -2254,34 +2362,12 @@ def resolve_verdict(finding_id, *, project=None, output=None, run_id=None,
                           'action': 'archive_evidence_or_limitation'}
                          for stage in missing_stages])
 
-        statuses, limitations = _branch_status(branches)
-        static_verdict = (
-            branches['static']['record']['static']['verdict']
-            if branches['static']['mode'] == 'evidence' else None)
-        if branches['dynamic']['mode'] == 'evidence':
-            dynamic_record = branches['dynamic']['record']
-            assessment = {
-                'verdict': dynamic_record['dynamic']['dynamic_verdict'],
-                'evidence_conflict':
-                    dynamic_record['dynamic']['evidence_conflict'],
-                'review_reasons': reasons,
-            }
-            evidence_conflict = bool(assessment['evidence_conflict'])
-        else:
-            assessment = {
-                'verdict': None,
-                'evidence_conflict': False,
-                'review_reasons': reasons,
-            }
-            evidence_conflict = False
-        if 'EVIDENCE_CONFLICT' in inputs['reason_set']:
-            evidence_conflict = True
-
-        gaps = list(dict.fromkeys(gaps))
+        decision = _decision_inputs(inputs)
         result = scheduler.final_decision(
-            static_verdict, assessment, reviews=reviews,
-            missing_info=gaps, limitations=limitations,
-            branch_statuses=statuses)
+            decision['static_verdict'], decision['assessment'],
+            reviews=reviews, missing_info=decision['gaps'],
+            limitations=decision['limitations'],
+            branch_statuses=decision['statuses'])
 
         if result['verdict'] == 'REVIEW' or result['review_required']:
             _retract_pending_verdict(context, state_doc, finding_id)

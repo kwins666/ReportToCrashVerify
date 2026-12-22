@@ -15,6 +15,9 @@ not a limitation and contributes nothing.  ``conflict=True`` adds
 """
 
 from collections.abc import Mapping
+import hashlib
+import json
+import re
 
 ALL = frozenset(f'Q{i:02}' for i in range(1, 16))
 G0 = frozenset({'Q01', 'Q02', 'Q03', 'Q04', 'Q06'})
@@ -73,3 +76,146 @@ def reason_codes(items, *, conflict=False):
     if conflict:
         codes.append(CONFLICT_REASON)
     return tuple(sorted(codes))
+
+
+POLICY = 'dqm-v1'
+ROLES = frozenset({'IN_SCOPE', 'FIXED', 'UNKNOWN', 'CONFLICT'})
+_DIGEST = re.compile(r'^[0-9a-f]{64}$')
+_ENGINEERING_KEYS = frozenset({
+    'schema_version', 'policy', 'finding_id', 'version', 'driver_ref',
+    'driver_sha256', 'items',
+})
+_QUALITY_KEYS = frozenset({
+    'policy', 'driver_ref', 'engineering_ref', 'engineering_sha256',
+    'dynamic_record_id', 'observations', 'scope',
+})
+_ITEM_KEYS = frozenset({'id', 'status', 'refs', 'reason'})
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _shape(value, keys):
+    if not isinstance(value, Mapping) or set(value) != keys:
+        raise ValueError('invalid quality evidence shape')
+
+
+def _artifacts_map(artifacts):
+    if isinstance(artifacts, Mapping):
+        return dict(artifacts)
+    return dict(artifacts)
+
+
+def _check_item(item, expected, declared):
+    _shape(item, _ITEM_KEYS)
+    if item['id'] != expected:
+        raise ValueError('invalid quality item id')
+    if item['status'] not in VALID:
+        raise ValueError('invalid quality item status')
+    refs = item['refs']
+    if (not isinstance(refs, list) or len(refs) > 16
+            or any(not isinstance(ref, str) or ref not in declared
+                   for ref in refs)
+            or len(set(refs)) != len(refs)):
+        raise ValueError('invalid quality item refs')
+    reason = item['reason']
+    if (not isinstance(reason, str) or not reason.strip()
+            or len(reason) > 1024):
+        raise ValueError('invalid quality item reason')
+    if item['status'] != 'UNKNOWN' and not refs:
+        raise ValueError('quality item lacks evidence refs')
+
+
+def validate_extension(record, artifacts):
+    """Validate the embedded quality protocol against already read bytes."""
+    extensions = record.get('extensions')
+    if not isinstance(extensions, Mapping) or 'driver_quality_v1' not in extensions:
+        return None
+    if 'dynamic' not in record:
+        raise ValueError('quality evidence requires a dynamic record')
+    quality = extensions['driver_quality_v1']
+    _shape(quality, _QUALITY_KEYS)
+    if (quality['policy'] != POLICY
+            or quality['dynamic_record_id'] != record.get('id')):
+        raise ValueError('quality evidence identity mismatch')
+    declared = record.get('refs')
+    if (not isinstance(declared, list)
+            or any(not isinstance(ref, str) for ref in declared)):
+        raise ValueError('invalid record refs')
+    declared = set(declared)
+    driver_ref = quality['driver_ref']
+    engineering_ref = quality['engineering_ref']
+    if (not isinstance(driver_ref, str)
+            or not isinstance(engineering_ref, str)
+            or driver_ref == engineering_ref
+            or driver_ref not in declared or engineering_ref not in declared):
+        raise ValueError('quality evidence refs are invalid')
+    raw = _artifacts_map(artifacts)
+    if driver_ref not in raw or engineering_ref not in raw:
+        raise ValueError('quality evidence artifacts are missing')
+    digest = quality['engineering_sha256']
+    if (not isinstance(digest, str) or _DIGEST.fullmatch(digest) is None
+            or digest != _sha(raw[engineering_ref])):
+        raise ValueError('engineering opinion digest mismatch')
+    try:
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('duplicate JSON field')
+                result[key] = value
+            return result
+        opinion = json.loads(
+            raw[engineering_ref].decode('utf-8'),
+            object_pairs_hook=unique_pairs)
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        raise ValueError('engineering opinion is invalid JSON') from None
+    _shape(opinion, _ENGINEERING_KEYS)
+    if (type(opinion['schema_version']) is not int
+            or opinion['schema_version'] != 1
+            or opinion['policy'] != POLICY
+            or opinion['finding_id'] != record.get('finding_id')
+            or opinion['version'] != record.get('version')
+            or opinion['driver_ref'] != driver_ref
+            or not isinstance(opinion['driver_sha256'], str)
+            or _DIGEST.fullmatch(opinion['driver_sha256']) is None
+            or opinion['driver_sha256'] != _sha(raw[driver_ref])):
+        raise ValueError('engineering opinion identity mismatch')
+    eng_items = opinion['items']
+    expected_eng = [f'Q{i:02}' for i in range(1, 7)]
+    if not isinstance(eng_items, list) or len(eng_items) != len(expected_eng):
+        raise ValueError('engineering opinion item count mismatch')
+    for item, key in zip(eng_items, expected_eng):
+        _check_item(item, key, declared)
+    obs = quality['observations']
+    expected_obs = [f'Q{i:02}' for i in range(7, 16)]
+    if not isinstance(obs, list) or len(obs) != len(expected_obs):
+        raise ValueError('observation item count mismatch')
+    for item, key in zip(obs, expected_obs):
+        _check_item(item, key, declared)
+    scope = quality['scope']
+    _shape(scope, frozenset({'role', 'refs'}))
+    if (scope['role'] not in ROLES
+            or not isinstance(scope['refs'], list) or not scope['refs']
+            or len(scope['refs']) > 16 or len(set(scope['refs'])) != len(scope['refs'])
+            or any(not isinstance(ref, str) or ref not in declared
+                   for ref in scope['refs'])):
+        raise ValueError('quality scope is invalid')
+    statuses = {entry['id']: entry['status']
+                for entry in list(eng_items) + list(obs)}
+    conflict = scope['role'] != 'IN_SCOPE'
+    profile, eligibility = evaluate(statuses, conflict=conflict)
+    codes = set(reason_codes(statuses, conflict=conflict))
+    if conflict:
+        codes.add('QUALITY_SCOPE_' + scope['role'])
+    binding = _sha(json.dumps(quality, ensure_ascii=True, sort_keys=True,
+                              separators=(',', ':')).encode('ascii'))
+    return {
+        'policy': POLICY,
+        'profile': profile,
+        'eligibility': eligibility,
+        'reasons': sorted(codes),
+        'binding_sha256': binding,
+        'role': scope['role'],
+    }

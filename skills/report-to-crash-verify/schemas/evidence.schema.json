@@ -17,7 +17,12 @@
     "dynamic": {"$ref": "#/$defs/dynamicReview"},
     "independent_review": {"$ref": "#/$defs/independentReview"},
     "limitation": {"$ref": "#/$defs/limitation"},
-    "extensions": {"type": "object"}
+    "extensions": {
+      "type": "object",
+      "properties": {
+        "driver_quality_v1": {"$ref": "#/$defs/driverQuality"}
+      }
+    }
   },
   "anyOf": [
     {"required": ["static"]},
@@ -25,9 +30,78 @@
     {"required": ["independent_review"]},
     {"required": ["limitation"]}
   ],
+  "allOf": [
+    {
+      "if": {
+        "required": ["extensions"],
+        "properties": {
+          "extensions": {"required": ["driver_quality_v1"]}
+        }
+      },
+      "then": {
+        "required": ["dynamic"],
+        "not": {
+          "anyOf": [
+            {"required": ["static"]},
+            {"required": ["independent_review"]},
+            {"required": ["limitation"]}
+          ]
+        }
+      }
+    }
+  ],
   "$defs": {
     "nonemptyString": {"type": "string", "minLength": 1},
     "findingId": {"type": "string", "pattern": "^FIND-[0-9]{3,}$"},
+    "driverQualityItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "status", "refs", "reason"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^Q(0[1-9]|1[0-5])$"},
+        "status": {"enum": ["PASS", "FAIL", "UNKNOWN", "NOT_APPLICABLE"]},
+        "refs": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 16,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 1024}
+      }
+    },
+    "driverQuality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy", "driver_ref", "engineering_ref", "engineering_sha256", "dynamic_record_id", "observations", "scope"],
+      "properties": {
+        "policy": {"const": "dqm-v1"},
+        "driver_ref": {"type": "string", "minLength": 1},
+        "engineering_ref": {"type": "string", "minLength": 1},
+        "engineering_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "dynamic_record_id": {"type": "string", "minLength": 1},
+        "observations": {
+          "type": "array",
+          "minItems": 9,
+          "maxItems": 9,
+          "items": {"$ref": "#/$defs/driverQualityItem"}
+        },
+        "scope": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["role", "refs"],
+          "properties": {
+            "role": {"enum": ["IN_SCOPE", "FIXED", "UNKNOWN", "CONFLICT"]},
+            "refs": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "uniqueItems": true,
+              "items": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      }
+    },
     "refs": {
       "type": "array",
       "minItems": 1,
@@ -160,7 +234,10 @@
           "type": "array",
           "items": {"$ref": "#/$defs/nonemptyString"}
         },
-        "extensions": {"type": "object"}
+        "extensions": {
+          "type": "object",
+          "not": {"required": ["driver_quality_v1"]}
+        }
       }
     },
     "coverage": {
@@ -196,6 +273,7 @@
         "dynamic_verdict",
         "evidence_conflict"
       ],
+      "not": {"required": ["driver_quality_v1"]},
       "properties": {
         "collection_status": {
           "enum": ["COMPLETED", "FAILED", "INTERRUPTED"]
@@ -506,7 +584,10 @@
                 ]
               }
             },
-            "extensions": {"type": "object"}
+            "extensions": {
+              "type": "object",
+              "not": {"required": ["driver_quality_v1"]}
+            }
           }
         }
       ]

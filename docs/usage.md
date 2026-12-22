@@ -1459,3 +1459,9 @@ performs the verified CLI-specific readiness instead, and `validate` reports
 - `examples/review.json` contains illustrative synthetic evidence reference
   strings. They contain no real vulnerability, source, raw log, secret, or
   execution output.
+
+## v0.4 DQM v1 quality trial
+
+A new run can explicitly pin `dqm-v1` with `rtc init --quality-policy dqm-v1`; omitting it keeps the legacy rules. A pinned run checks a separately archived Driver-quality package on its dynamic evidence. Existing runs are never migrated or rewritten. The package contains frozen Q01–Q06 engineering items, Q07–Q15 observation items, Driver and engineering file refs, digests, and a version role. Missing material is unknown, not passing. Invalid hashes or shapes are input errors.
+
+`rtc verdict` and `rtc validate` share the same policy projection. `UNQUALIFIED` or any trust-gate failure excludes the dynamic evidence from decision use while retaining its archive and static evidence. `INSUFFICIENT_EVIDENCE` or `LIMITED` requires independent review and remains `INCONCLUSIVE` if material gaps persist. `ELIGIBLE` still enters the normal evidence matrix. Reports expose only the policy, profile, eligibility, stable reasons and binding digest, never raw quality prose or artifact paths. See `docs/design-v0.4.md` and `agents/driver-reviewer.md`.

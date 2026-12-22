@@ -127,7 +127,7 @@ PUBLIC_ROW_FIELDS = (
     'static_verdict', 'dynamic_verdict', 'static_status', 'dynamic_status',
     'review_reasons', 'evidence_record_ids', 'review_record_ids',
     'evidence_refs', 'verdict_ref', 'verdict_sha256', 'description',
-    'crash_stack', 'attribution',
+    'crash_stack', 'attribution', 'quality',
 )
 _LOCATION_FIELDS = ('path', 'function', 'start_line', 'start_column',
                     'end_line', 'end_column', 'role')
@@ -370,6 +370,32 @@ def _project_row(finding, finding_state, verdict, *, verdict_sha256=None,
                 and verdict.get('verdict') == 'CONFIRMED'
                 and crash_stack is not None):
             row['crash_stack'] = public_stack(crash_stack)
+        quality = extensions.get('quality')
+        if isinstance(quality, Mapping):
+            reasons = quality.get('reasons')
+            binding = quality.get('binding_sha256')
+            row['quality'] = {
+                'policy': quality.get('policy')
+                if quality.get('policy') in ('dqm-v1',) else None,
+                'profile': quality.get('profile')
+                if quality.get('profile') in (
+                    'QUALIFIED', 'LIMITED', 'UNQUALIFIED',
+                    'INSUFFICIENT_EVIDENCE') else None,
+                'eligibility': quality.get('eligibility')
+                if quality.get('eligibility') in (
+                    'ELIGIBLE', 'REVIEW_REQUIRED', 'EXCLUDED',
+                    'UNAVAILABLE') else None,
+                'reasons': [code for code in reasons
+                            if isinstance(code, str)
+                            and len(code) <= 80
+                            and code.replace('_', '').isalnum()
+                            and code.upper() == code][:64]
+                if isinstance(reasons, list) else [],
+                'binding_sha256': (binding
+                    if isinstance(binding, str) and len(binding) == 64
+                    and all(c in '0123456789abcdef' for c in binding)
+                    else None),
+            }
     if attribution is not None:
         row['attribution'] = attribution_module.public_status(attribution)
     return row
@@ -1129,33 +1155,12 @@ def _recompute_final(run_dir, state_doc, finding, finding_id, *,
     if any(branches[stage]['mode'] == 'missing'
            for stage in ('static', 'dynamic')):
         return None
-    statuses, limitations = cli_review._branch_status(branches)
-    static_verdict = (
-        branches['static']['record']['static']['verdict']
-        if branches['static']['mode'] == 'evidence' else None)
-    if branches['dynamic']['mode'] == 'evidence':
-        dynamic_record = branches['dynamic']['record']
-        assessment = {
-            'verdict': dynamic_record['dynamic']['dynamic_verdict'],
-            'evidence_conflict':
-                dynamic_record['dynamic']['evidence_conflict'],
-            'review_reasons': inputs['reasons'],
-        }
-    else:
-        assessment = {
-            'verdict': None, 'evidence_conflict': False,
-            'review_reasons': inputs['reasons'],
-        }
-    evidence_conflict = bool(assessment['evidence_conflict'])
-    if 'EVIDENCE_CONFLICT' in inputs['reason_set']:
-        evidence_conflict = True
-    if evidence_conflict != assessment['evidence_conflict']:
-        assessment['evidence_conflict'] = evidence_conflict
-    gaps = list(dict.fromkeys(inputs['gaps']))
+    decision = cli_review._decision_inputs(inputs)
     result = scheduler.final_decision(
-        static_verdict, assessment, reviews=inputs['reviews'],
-        missing_info=gaps, limitations=limitations,
-        branch_statuses=statuses)
+        decision['static_verdict'], decision['assessment'],
+        reviews=inputs['reviews'], missing_info=decision['gaps'],
+        limitations=decision['limitations'],
+        branch_statuses=decision['statuses'])
     if result['verdict'] == 'REVIEW' or result['review_required']:
         return None
     expected_doc = cli_review._build_final_document(

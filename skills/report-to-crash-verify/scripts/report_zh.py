@@ -289,6 +289,12 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
                              ('版本', row.get('version')),
                              ('证据引用', row.get('evidence_refs'))):
             html_parts.append(f'<tr><th>{_esc(label)}</th><td>{_esc(value)}</td></tr>')
+        quality = row.get('quality')
+        if isinstance(quality, Mapping):
+            html_parts.append(
+                '<tr><th>质量策略</th><td>' + _esc(
+                    f"{quality.get('policy')} / {quality.get('profile')} / "
+                    f"{quality.get('eligibility')}") + '</td></tr>')
         html_parts.append('</tbody></table>')
         html_parts.append(_crash_stack_section(row))
         html_parts.append(_attribution_section(row))

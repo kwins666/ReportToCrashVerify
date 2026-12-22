@@ -1128,6 +1128,17 @@ def _markdown(payload):
             attribution_section = _markdown_attribution(row, 5)
             if attribution_section:
                 lines.extend([attribution_section, ''])
+            quality = row.get('quality')
+            if isinstance(quality, Mapping):
+                lines.extend([
+                    '##### Quality evidence', '',
+                    f'- Policy: {_md_text(quality.get("policy"))}',
+                    f'- Driver profile: {_md_text(quality.get("profile"))}',
+                    f'- Eligibility: {_md_text(quality.get("eligibility"))}',
+                    '- Reasons: ' + _md_text(
+                        ', '.join(quality.get('reasons', [])) or 'none'),
+                    '',
+                ])
         records = '\n'.join(lines).rstrip()
     values = {
         'SUMMARY_BULLETS': summary_bullets,

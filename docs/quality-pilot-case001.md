@@ -24,3 +24,9 @@
 5. **质量扩展较重。** 本次 26 个引用、472,527 字节，工程意见 + 9 项观察 + scope 均为人工组织。规则能跑通，但还没有便利的填写、预览、缺口反馈工具。不应先做大型平台，应先解决 1、3、4 这类直接阻塞可信使用的问题。
 
 原始机器可读结果保存在 `bench/quality-pilot-case001/{verdict,verdict-final,validate-final,report}.json` 与对应 workspace；这些是本机验收材料，不进入 Git 夹具，也不是新的漏洞执行记录。
+
+## 试评后的修复与回放
+
+依据上述阻塞完成三项增量修改：待复核/最终结果的 `missing_info` 现在直接包含 `QUALITY_Q01_UNKNOWN` 等具体缺口；工程意见可用 `driver_files` 哈希绑定 C 探针与 Python harness 的完整 bundle；零字节日志通过 `zero_byte_refs` 显式记录审查观察，不再伪装成可归档的内容文件。没有放松非空归档和摘要校验。
+
+使用同一批历史材料在 `workspace-v2` 新运行回放（输入 `inputs-v2`）：归档与报告成功，首次 `verdict` 直接返回五个缺口码 `QUALITY_Q01_UNKNOWN / Q06_UNKNOWN / Q07_UNKNOWN / Q09_UNKNOWN / Q10_UNKNOWN`；独立复核后仍为 `INCONCLUSIVE / NONE`，`validate=true`。这说明工具能给出可操作的复核列表，同时没有把未知项变成通过。本次回放仍使用相同审查意见；判据一致性的真实改善还需要多审查者独立校准，不能靠测试通过宣称已经解决。

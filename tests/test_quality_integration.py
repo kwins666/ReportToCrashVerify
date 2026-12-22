@@ -32,8 +32,9 @@ class QualityGateTests(ReviewCliTestCase):
         self.write_input('quality/note.txt', 'synthetic quality basis\n')
 
     def add_quality(self, record, *, status='PASS', role='IN_SCOPE',
-                    observation_overrides=None):
+                    observation_overrides=None, bundle=False, zero_note=False):
         driver = b'/* harmless test driver fixture */\n'
+        self.write_input('driver/harness.py', '# synthetic harness\n')
         eng_ref = 'quality/engineering.json'
         items = []
         for i in range(1, 7):
@@ -44,6 +45,14 @@ class QualityGateTests(ReviewCliTestCase):
                    'finding_id': 'FIND-001', 'version': 'v1',
                    'driver_ref': 'driver/synthetic.c',
                    'driver_sha256': digest(driver), 'items': items}
+        if zero_note:
+            items[0]['zero_byte_refs'] = ['logs/empty-build.log']
+        if bundle:
+            opinion['driver_files'] = [
+                {'ref': 'driver/harness.py',
+                 'sha256': digest(b'# synthetic harness\n')},
+                {'ref': 'driver/synthetic.c', 'sha256': digest(driver)},
+            ]
         raw = json.dumps(opinion).encode('utf-8')
         self.write_input(eng_ref, raw)
         observations = []
@@ -55,6 +64,8 @@ class QualityGateTests(ReviewCliTestCase):
                                  'reason': 'Synthetic experiment finding.'})
         record['refs'] = list(record['refs']) + [
             'driver/synthetic.c', eng_ref, 'scope/version.txt']
+        if bundle:
+            record['refs'].append('driver/harness.py')
         extension = {'policy': 'dqm-v1', 'driver_ref': 'driver/synthetic.c',
                      'engineering_ref': eng_ref, 'engineering_sha256': digest(raw),
                      'dynamic_record_id': record['id'],
@@ -92,6 +103,7 @@ class QualityGateTests(ReviewCliTestCase):
         verdict = self.call('verdict', 'FIND-001')
         self.assertEqual(verdict['data']['status'], 'REVIEW_REQUIRED')
         self.assertIn('QUALITY_EVIDENCE_MISSING', verdict['data']['review_reasons'])
+        self.assertIn('QUALITY_EVIDENCE_MISSING', verdict['data']['missing_info'])
         self.assertFalse((self.run_dir / 'findings/FIND-001/verdict.json').exists())
 
     def test_unknown_engineering_item_requires_review(self):
@@ -102,6 +114,8 @@ class QualityGateTests(ReviewCliTestCase):
         verdict = self.call('verdict', 'FIND-001')
         self.assertEqual(verdict['data']['status'], 'REVIEW_REQUIRED')
         self.assertIn('QUALITY_REVIEW_REQUIRED', verdict['data']['review_reasons'])
+        self.assertIn('QUALITY_Q01_UNKNOWN', verdict['data']['missing_info'])
+        self.assertIn('QUALITY_Q06_UNKNOWN', verdict['data']['missing_info'])
 
     def test_review_cannot_upgrade_unknown_quality_to_confirmed(self):
         self.init_trial()
@@ -117,6 +131,7 @@ class QualityGateTests(ReviewCliTestCase):
         verdict = self.call('verdict', 'FIND-001')
         self.assertEqual(verdict['data']['verdict'], 'INCONCLUSIVE')
         self.assertEqual(verdict['data']['basis'], 'NONE')
+        self.assertIn('QUALITY_Q01_UNKNOWN', verdict['data']['missing_info'])
 
     def test_hard_failure_excludes_dynamic_without_erasing_static(self):
         self.init_trial()
@@ -181,6 +196,60 @@ class QualityGateTests(ReviewCliTestCase):
         record = self.add_quality(self.dynamic())
         self.evidence(record, code=2)
         self.assertFalse((self.run_dir / 'evidence/DYNAMIC-001').exists())
+
+    def test_driver_bundle_binds_all_archived_files(self):
+        self.init_trial()
+        self.evidence(self.static_record(verdict='CONFIRMED', version='v1'))
+        record = self.add_quality(self.dynamic(), bundle=True)
+        self.assertTrue(self.evidence(record)['success'])
+        self.assertEqual(self.call('verdict', 'FIND-001')['data']['verdict'],
+                         'CONFIRMED')
+        manifest = self.read_json(
+            self.run_dir / 'evidence/DYNAMIC-001/manifest.json')
+        helper = next(entry for entry in manifest['refs']
+                      if entry['ref'] == 'driver/harness.py')
+        self.assertEqual(helper['sha256'], digest(b'# synthetic harness\n'))
+        blob = self.run_dir / 'evidence/DYNAMIC-001/blobs' / helper['sha256']
+        blob.write_bytes(b'# modified harness\n')
+        self.assertFalse(self.call('validate', code=3)['data']['valid'])
+
+    def test_driver_bundle_rejects_bad_helper_digest(self):
+        self.init_trial()
+        self.evidence(self.static_record(verdict='CONFIRMED', version='v1'))
+        record = self.add_quality(self.dynamic(), bundle=True)
+        raw = (self.inputs / 'quality/engineering.json').read_bytes()
+        opinion = json.loads(raw)
+        opinion['driver_files'][0]['sha256'] = '0' * 64
+        new_raw = json.dumps(opinion).encode('utf-8')
+        self.write_input('quality/engineering.json', new_raw)
+        extension = record['extensions']['driver_quality_v1']
+        extension['engineering_sha256'] = digest(new_raw)
+        self.evidence(record, code=2)
+        self.assertFalse((self.run_dir / 'evidence/DYNAMIC-001').exists())
+
+    def test_zero_byte_log_is_declared_not_archived_as_evidence_blob(self):
+        self.init_trial()
+        self.evidence(self.static_record(verdict='CONFIRMED', version='v1'))
+        record = self.add_quality(self.dynamic(), zero_note=True)
+        self.assertTrue(self.evidence(record)['success'])
+        manifest = self.read_json(
+            self.run_dir / 'evidence/DYNAMIC-001/manifest.json')
+        self.assertNotIn('logs/empty-build.log',
+                         [entry['ref'] for entry in manifest['refs']])
+        self.assertNotIn('logs/empty-build.log', record['refs'])
+
+    def test_zero_byte_declaration_rejects_traversal(self):
+        self.init_trial()
+        self.evidence(self.static_record(verdict='CONFIRMED', version='v1'))
+        record = self.add_quality(self.dynamic(), zero_note=True)
+        raw = (self.inputs / 'quality/engineering.json').read_bytes()
+        opinion = json.loads(raw)
+        opinion['items'][0]['zero_byte_refs'] = ['../escape.log']
+        new_raw = json.dumps(opinion).encode('utf-8')
+        self.write_input('quality/engineering.json', new_raw)
+        record['extensions']['driver_quality_v1']['engineering_sha256'] = digest(
+            new_raw)
+        self.evidence(record, code=2)
 
     def test_invalid_policy_metadata_does_not_silently_fallback(self):
         self.init_trial()

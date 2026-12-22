@@ -85,6 +85,7 @@ _ENGINEERING_KEYS = frozenset({
     'schema_version', 'policy', 'finding_id', 'version', 'driver_ref',
     'driver_sha256', 'items',
 })
+_DRIVER_FILE_KEYS = frozenset({'ref', 'sha256'})
 _QUALITY_KEYS = frozenset({
     'policy', 'driver_ref', 'engineering_ref', 'engineering_sha256',
     'dynamic_record_id', 'observations', 'scope',
@@ -108,7 +109,10 @@ def _artifacts_map(artifacts):
 
 
 def _check_item(item, expected, declared):
-    _shape(item, _ITEM_KEYS)
+    if (not isinstance(item, Mapping)
+            or not _ITEM_KEYS <= set(item)
+            or not set(item) <= _ITEM_KEYS | {'zero_byte_refs'}):
+        raise ValueError('invalid quality evidence shape')
     if item['id'] != expected:
         raise ValueError('invalid quality item id')
     if item['status'] not in VALID:
@@ -125,6 +129,17 @@ def _check_item(item, expected, declared):
         raise ValueError('invalid quality item reason')
     if item['status'] != 'UNKNOWN' and not refs:
         raise ValueError('quality item lacks evidence refs')
+    empty_refs = item.get('zero_byte_refs', [])
+    if (not isinstance(empty_refs, list) or len(empty_refs) > 16
+            or len(set(empty_refs)) != len(empty_refs)):
+        raise ValueError('invalid zero-byte observation refs')
+    for ref in empty_refs:
+        if (not isinstance(ref, str) or not ref or len(ref) > 240
+                or re.fullmatch(r'[A-Za-z0-9._/-]+', ref) is None
+                or ref.startswith('/')
+                or any(part in ('', '.', '..') for part in ref.split('/'))
+                or ref in declared):
+            raise ValueError('invalid zero-byte observation ref')
 
 
 def validate_extension(record, artifacts):
@@ -171,7 +186,10 @@ def validate_extension(record, artifacts):
             object_pairs_hook=unique_pairs)
     except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise ValueError('engineering opinion is invalid JSON') from None
-    _shape(opinion, _ENGINEERING_KEYS)
+    if (not isinstance(opinion, Mapping)
+            or not _ENGINEERING_KEYS <= set(opinion)
+            or not set(opinion) <= _ENGINEERING_KEYS | {'driver_files'}):
+        raise ValueError('invalid engineering opinion shape')
     if (type(opinion['schema_version']) is not int
             or opinion['schema_version'] != 1
             or opinion['policy'] != POLICY
@@ -182,6 +200,29 @@ def validate_extension(record, artifacts):
             or _DIGEST.fullmatch(opinion['driver_sha256']) is None
             or opinion['driver_sha256'] != _sha(raw[driver_ref])):
         raise ValueError('engineering opinion identity mismatch')
+    driver_files = opinion.get('driver_files')
+    if driver_files is not None:
+        if (not isinstance(driver_files, list) or not driver_files
+                or len(driver_files) > 32):
+            raise ValueError('invalid driver file bundle')
+        seen = []
+        for entry in driver_files:
+            if (not isinstance(entry, Mapping)
+                    or set(entry) != _DRIVER_FILE_KEYS
+                    or not isinstance(entry['ref'], str)
+                    or entry['ref'] not in declared
+                    or entry['ref'] not in raw
+                    or not isinstance(entry['sha256'], str)
+                    or _DIGEST.fullmatch(entry['sha256']) is None
+                    or entry['sha256'] != _sha(raw[entry['ref']])):
+                raise ValueError('driver file bundle does not match archived bytes')
+            seen.append(entry['ref'])
+        if (seen != sorted(set(seen))
+                or driver_ref not in seen
+                or dict((entry['ref'], entry['sha256'])
+                        for entry in driver_files).get(driver_ref)
+                != opinion['driver_sha256']):
+            raise ValueError('driver file bundle does not bind primary driver')
     eng_items = opinion['items']
     expected_eng = [f'Q{i:02}' for i in range(1, 7)]
     if not isinstance(eng_items, list) or len(eng_items) != len(expected_eng):

@@ -894,14 +894,11 @@ def _inspect_archive(run_dir, record_id):
                     record.get('extensions'), Mapping) and (
                     'driver_quality_v1' in record['extensions']):
                 try:
-                    ext = record['extensions']['driver_quality_v1']
-                    wanted = {ext['driver_ref'], ext['engineering_ref']}
                     blobs = {
                         entry['ref']: _read_bounded_regular(
                             archive / 'blobs' / entry['sha256'],
                             MAX_ARTIFACT_BYTES)
                         for entry in manifest['refs']
-                        if entry['ref'] in wanted
                     }
                     result['quality'] = driver_quality.validate_extension(
                         record, blobs)
@@ -2041,13 +2038,23 @@ def _decision_inputs(inputs):
         }
     if 'EVIDENCE_CONFLICT' in inputs['reason_set']:
         assessment['evidence_conflict'] = True
+    gaps = list(dict.fromkeys(inputs['gaps']))
+    quality = branches['dynamic'].get('quality')
+    if isinstance(quality, Mapping):
+        for reason in quality.get('reasons', ()):
+            if not isinstance(reason, str):
+                continue
+            code = (reason if reason.startswith('QUALITY_')
+                    else 'QUALITY_' + reason)
+            if code not in gaps:
+                gaps.append(code)
     return {
         'static_verdict': static_verdict,
         'assessment': assessment,
         'statuses': statuses,
         'limitations': limitations,
         'reasons': reasons,
-        'gaps': list(dict.fromkeys(inputs['gaps'])),
+        'gaps': gaps,
     }
 
 

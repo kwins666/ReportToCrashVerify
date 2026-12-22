@@ -47,7 +47,9 @@
 
 建议先显式试点：`rtc init --quality-policy dqm-v1`，仅新建时选择，记录在运行元数据与相应清单的版本信息中。旧版本键集走原路径；未知值、相互矛盾的版本或旧运行冒用保留扩展键拒绝。不得靠有无质量记录切换策略。首版不自动迁移，切换默认值另议。
 
-使用既有动态证据顶层 `extensions.driver_quality_v1`，不是第五种归档分支。内含 `driver_ref`、`engineering_ref`（冻结意见原件）、`engineering_sha256`、`observations`（第二阶段项）、`scope`（版本角色与引用）。工程意见与动态记录绑定同一 finding、版本、Driver 内容摘要；第二阶段另绑定动态记录 ID。引用只能来自本记录已有 refs，沿用普通文件、非空、大小、摘要和基线路径规则。版本信息与工程原件由协调者提供，不能以模型自报的布尔值充当校验。摘要证明归档后未变，不证明隔离过程或作者身份。多项实验若不能共享同一身份和评价范围，则暂停采信，不跨样本沿用。
+使用既有动态证据顶层 `extensions.driver_quality_v1`，不是第五种归档分支。内含 `policy`（`dqm-v1`）、`driver_ref`、`engineering_ref`（冻结意见原件）、`engineering_sha256`、`dynamic_record_id`、`observations`（Q07–Q15 的九项）和 `scope`（`role` 为 `IN_SCOPE / FIXED / UNKNOWN / CONFLICT`，另有非空 `refs`）。每个评价项为 `{id,status,refs,reason}`，`reason` 非空且有长度上限；`PASS / FAIL / NOT_APPLICABLE` 必须给出非空材料引用，`UNKNOWN` 至少给出缺口理由。引用必须已在顶层 `refs`，工程意见内与观测内均不得指向未声明文件。
+
+`driver_ref` 是已有通用测试 Driver 原件的 ref，`engineering_ref` 是第一阶段冻结意见 JSON 的 ref。冻结意见含 `schema_version=1`、`policy`、`finding_id`、`version`、`driver_ref`、`driver_sha256` 与恰好 Q01–Q06 的 `items`。校验从已读入归档流程的同一份字节计算两个 SHA-256：工程意见文件对应 `engineering_sha256`，Driver 文件对应意见中的 `driver_sha256`；`dynamic_record_id` 必须等于所在记录 ID。第一阶段只有上述工程材料。第二阶段补充 Q07–Q15；摘要不证明作者或隔离，隔离由协调者声明。归档事件之后改动任一字节应拒绝；归档时任何缺失、重复、错版本、错身份或伪造自报结论都是输入错误，不是 UNKNOWN。多项实验若不能共享同一身份和评价范围，则暂停采信，不跨样本沿用。
 
 裁决 `extensions` 仅写派生摘要：策略版本、画像、资格、排序后的原因码和输入绑定摘要，不接受上游自报结论。动态材料或版本改变即走现有撤回、历史与重算流程；独立复核不得复用失效的证据绑定。报告仅增带策略的可选摘要，旧行不新增空字段。禁止输出原始材料、路径、身份、自由文本和诊断正文。
 

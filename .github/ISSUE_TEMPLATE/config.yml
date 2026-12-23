@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security policy for ReportToCrashVerify
+    url: https://github.com/kwins666/ReportToCrashVerify/security/policy
+    about: Read this before sharing any sensitive information. Public issues are not private reports.

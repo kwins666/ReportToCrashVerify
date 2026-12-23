@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a non-sensitive problem with ReportToCrashVerify.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public.** For security concerns, read the [security policy](https://github.com/kwins666/ReportToCrashVerify/security/policy) instead.
+        Use invented data only. Do not attach real reports, logs, credentials or workspaces.
+  - type: input
+    id: environment
+    attributes:
+      label: Version and environment
+      description: Include a tag or commit, OS and Python version. Omit machine names and personal paths.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps using synthetic data
+      description: Describe the smallest example that shows the problem, preferably using the bundled demo.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected result
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Actual result
+      description: Summarize what happened. Include a stable error code if available, not raw output.
+    validations:
+      required: true

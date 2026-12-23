@@ -7,7 +7,7 @@ evidence. The Python CLI keeps a local archive, tracks missing evidence and
 exports the same findings to JSON, Markdown and offline HTML. You can resume a
 review without starting over. The optional host Skill guides the review.
 
-[Quick start](#quick-start) · [User guide](docs/usage.md) · [Changelog](CHANGELOG.md) · [Scope and safety](#scope-and-safety) · [License](#license)
+[Quick start](#quick-start) · [User guide](docs/usage.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license)
 
 **Version status:** `main` includes the v0.4 **opt-in trial**. The latest Git
 tag is [v0.2.0](https://github.com/kwins666/ReportToCrashVerify/tree/v0.2.0).
@@ -600,6 +600,13 @@ service, installs into the real `$HOME`/DSH, or launches a browser.
 - `examples/review.json` and `tests/pilot/**` contain only synthetic public
   fixtures/inputs; no real source, vulnerability, log, token, credential, or
   target output is included.
+
+## Community
+
+Read the [contribution guide](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
+before opening an issue or pull request. Use synthetic examples only. For a
+security concern about this project, follow the [security policy](SECURITY.md)
+instead of posting details publicly. See also [scope and safety](#scope-and-safety).
 
 ## License
 

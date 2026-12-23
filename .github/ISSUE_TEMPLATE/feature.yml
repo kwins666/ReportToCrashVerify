@@ -1,0 +1,27 @@
+name: Feature request
+description: Propose a change to the offline workflow, reports or documentation.
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public.** Use synthetic examples only. Do not submit third-party vulnerability reports.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the limitation in the current workflow and who it affects.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would success look like?
+      description: Give one observable outcome a reviewer could check with harmless sample data.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and compatibility
+      description: Mention workarounds or effects on existing runs and reports, if known.

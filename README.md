@@ -1,5 +1,6 @@
 # Report-to-Crash-Verify
 
+[![Offline tests on main](https://github.com/kwins666/ReportToCrashVerify/actions/workflows/offline-tests.yml/badge.svg?branch=main&event=push)](https://github.com/kwins666/ReportToCrashVerify/actions/workflows/offline-tests.yml?query=branch%3Amain)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Review an **existing C/C++ userland vulnerability report** against recorded

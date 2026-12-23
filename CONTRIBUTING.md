@@ -34,6 +34,8 @@ suite on Ubuntu with Python 3.11 and 3.14 for pushes and pull requests. You can
 also start it manually from Actions. Both versions run even if one fails.
 Check each job's test log for failures and platform-specific skips. The workflow
 uses a read-only repository token and requires no project secrets.
+Use a full Git clone for the suite: two compatibility tests read the v0.2.0
+commit (`2af9f7e`) via `git archive`. A source ZIP or shallow clone lacks it.
 
 Run from the repository root after setup. For a documentation-only change,
 check the affected links and examples and run the relevant tests. For code

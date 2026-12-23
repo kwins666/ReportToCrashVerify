@@ -392,7 +392,11 @@ def _controller_operation(args, operation):
     workspace_root = (context.get('workspace_root')
                       if isinstance(context, Mapping) else None)
     try:
-        client = ControllerClient(args.endpoint, workspace_root=workspace_root)
+        client_options = {}
+        if getattr(args, 'timeout', None) is not None:
+            client_options['timeout'] = args.timeout
+        client = ControllerClient(args.endpoint, workspace_root=workspace_root,
+                                  **client_options)
         if operation == 'execute':
             result = client.execute_job(
                 args.plan_id, args.finding_id, run_id=run_id)
@@ -711,6 +715,9 @@ def build_parser() -> RtcArgumentParser:
     execute_parser.add_argument(
         '--endpoint', metavar='PATH', default=None,
         help='trusted controller local Unix-domain socket outside the workspace')
+    execute_parser.add_argument(
+        '--timeout', metavar='SECONDS', type=float, default=None,
+        help='optional controller response timeout from 0 to 300 seconds')
     execute_parser.set_defaults(handler=_execute_handler)
 
     cancel_parser = commands.add_parser(
@@ -728,6 +735,9 @@ def build_parser() -> RtcArgumentParser:
     cancel_parser.add_argument(
         '--endpoint', metavar='PATH', default=None,
         help='trusted controller local Unix-domain socket outside the workspace')
+    cancel_parser.add_argument(
+        '--timeout', metavar='SECONDS', type=float, default=None,
+        help='optional controller response timeout from 0 to 300 seconds')
     cancel_parser.set_defaults(handler=_cancel_handler)
 
     attribution_parser = commands.add_parser(

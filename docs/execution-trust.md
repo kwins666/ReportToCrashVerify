@@ -1,5 +1,12 @@
 # Execution approval trust boundary (v0.3 Task 2)
 
+> **2026-12-21 follow-up:** a manual, same-user
+> [development controller](local-controller.md) now speaks the local Unix
+> socket protocol and can run a namespaced-Docker fixture with an explicit
+> development grant. It is not an authenticated deployed controller; the
+> production account, approval UI, revocation and installation gaps below
+> remain open. See the follow-up for real fixture results and limits.
+
 Status: **offline checkpoint implemented and tested with synthetic records,
 an in-process fake controller, an injected fake Docker runner and a local
 fake Unix-socket peer; no real controller server, approval service, user

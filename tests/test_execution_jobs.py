@@ -1693,8 +1693,8 @@ class ReviewRegressionTests(JobsTestBase):
         self.assertIn('/work/build', configure)
         self.assertEqual(build, ('cmake', '--build', '/work/build'))
         self.assertEqual(ctest[0], 'ctest')
-        self.assertTrue(any(token.startswith('--test-dir=/work/build')
-                            for token in ctest))
+        self.assertIn('--test-dir', ctest)
+        self.assertEqual(ctest[ctest.index('--test-dir') + 1], '/work/build')
         # Every issued create argv contains the approved isolation flags,
         # bounded resources, read-only /src and one shared controller-owned
         # writable /work bind mount; never a host path chosen by the caller.

@@ -7,6 +7,12 @@ headings below identify development milestones, not published releases.
 
 ## Unreleased
 
+### Licensing
+
+- Adopted the [Apache License, Version 2.0](LICENSE) for the project's original
+  code and documentation. The standalone Skill also includes the license and
+  [attribution notice](NOTICE).
+
 ### v0.4 — Optional evidence quality checks
 
 - New runs can opt into `dqm-v1`. The policy checks the evidence package and

@@ -1,11 +1,13 @@
 # Report-to-Crash-Verify
 
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
 Review an **existing C/C++ userland vulnerability report** against recorded
 evidence. The Python CLI keeps a local archive, tracks missing evidence and
 exports the same findings to JSON, Markdown and offline HTML. You can resume a
 review without starting over. The optional host Skill guides the review.
 
-[Quick start](#quick-start) · [User guide](docs/usage.md) · [Changelog](CHANGELOG.md) · [Scope and safety](#scope-and-safety)
+[Quick start](#quick-start) · [User guide](docs/usage.md) · [Changelog](CHANGELOG.md) · [Scope and safety](#scope-and-safety) · [License](#license)
 
 **Version status:** `main` includes the v0.4 **opt-in trial**. The latest Git
 tag is [v0.2.0](https://github.com/kwins666/ReportToCrashVerify/tree/v0.2.0).
@@ -598,3 +600,13 @@ service, installs into the real `$HOME`/DSH, or launches a browser.
 - `examples/review.json` and `tests/pilot/**` contain only synthetic public
   fixtures/inputs; no real source, vulnerability, log, token, credential, or
   target output is included.
+
+## License
+
+Copyright 2026 kwins666. The original code and documentation in this project
+are licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE)
+for attribution. The standalone Skill includes the same [license](skills/report-to-crash-verify/LICENSE)
+and [notice](skills/report-to-crash-verify/NOTICE).
+
+Third-party dependencies retain their own licenses. This license does not
+grant rights to third-party reports, source code or evidence you review.

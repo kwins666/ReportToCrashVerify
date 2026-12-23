@@ -66,10 +66,10 @@ except ImportError:  # pragma: no cover - executed as a script from tools/
     from platforms import dsh, PlatformError
 
 
-TOOL_VERSION = '0.4.0-rc.1'
-# The previous installer used the same manifest and ownership contract.
-# Keep the installer independent of the Skill modules it checks and installs.
-_SUPPORTED_SOURCE_VERSIONS = (TOOL_VERSION, '0.2.0')
+TOOL_VERSION = '0.4.0'
+# The previous stable and release-candidate installers used the same manifest
+# and ownership contract. Keep the installer independent of Skill modules.
+_SUPPORTED_SOURCE_VERSIONS = (TOOL_VERSION, '0.4.0-rc.1', '0.2.0')
 MANIFEST_SCHEMA_VERSION = 1
 SKILL_NAME = dsh.SKILL_NAME
 STATE_DIR_NAME = '.report-to-crash-verify'

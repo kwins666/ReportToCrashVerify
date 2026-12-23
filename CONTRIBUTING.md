@@ -29,6 +29,12 @@ source, run directories or logs. Check filenames and screenshots as well as text
 
 ## Check your work
 
+The [Offline tests workflow](.github/workflows/offline-tests.yml) runs the full
+suite on Ubuntu with Python 3.11 and 3.14 for pushes and pull requests. You can
+also start it manually from Actions. Both versions run even if one fails.
+Check each job's test log for failures and platform-specific skips. The workflow
+uses a read-only repository token and requires no project secrets.
+
 Run from the repository root after setup. For a documentation-only change,
 check the affected links and examples and run the relevant tests. For code
 changes, run the full suite before requesting review:

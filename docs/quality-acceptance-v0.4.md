@@ -39,7 +39,7 @@ Lead 补上这四项并提交 `6131a40` 后，原复审者再次只读检查并�
 
 采用明确的预发布迁移：在同一个运行上用当前代码先重跑 `rtc verdict`，再重跑 `rtc report`，最后 `rtc validate`。Lead 用首个正向夹具 `workspace`（运行 `20261222-172449`，旧绑定）实测：迁移前 validate 失败；重跑 verdict 返回 `changed=true` 并更新绑定，报告重生成后 validate 为 true；最终 `workspace-v2` 则从当前代码新建，始终有效。使用者若保留了更早的 v0.4 中间提交试验运行，应执行相同重算；不同源码快照、输入缺失或状态冲突时仍以 validate 报错为准，不自动迁移。
 
-修复保留旧运行读取兼容：没有 `state.quality_policy` 的旧 pinned 运行仍按 metadata；没有任何 state 绑定且无 pin 的旧运行仍走 legacy。无绑定的旧独立复核仍可读；新 pinned 复核由程序生成绑定，不依赖审查者自报。摘要协同的说明已写入设计 §4.1 与使用说明。全量最终回归为 1432 项通过、1 项既有跳过（此前 1420 项，新增 12 项回归）。
+修复保留旧运行读取兼容：没有 `state.quality_policy` 的旧 pinned 运行仍按 metadata；没有任何 state 绑定且无 pin 的旧运行仍走 legacy。无绑定的旧独立复核仍可读；新 pinned 复核由程序生成绑定，不依赖审查者自报。摘要协同的说明已写入设计 §4.1 与使用说明。全量回归共 1432 项，1431 项通过、1 项跳过（此前 1420 项，新增 12 项回归）。
 
 ## 2. 正向验收
 
@@ -60,7 +60,7 @@ Lead 补上这四项并提交 `6131a40` 后，原复审者再次只读检查并�
 | 裁决来源 | static `LIKELY_TRUE`，dynamic `REPRODUCED`，无 quality review 原因 |
 | `state.quality_policy` | `dqm-v1` |
 | `rtc validate` | `success=true, valid=true` |
-| 报告 | JSON/Markdown/英文 HTML/中文 HTML 与中文详情页均生成；五类报告产物都包含相同的真实绑定摘要与有质量摘要；旧无质量字段的格式由原测试覆盖 |
+| 报告 | JSON、Markdown、英文 HTML、中文 HTML 与中文详情页均包含质量摘要，且绑定摘要一致；旧无质量字段的格式由原测试覆盖 |
 | 复核重算 | 重跑同 verdict 幂等，裁决与报告摘要不变；重跑 validate 通过 |
 
 首版验收 `20261222-172449` 也走通了同一终态；修复后的 `workspace-v2` 是最终验收结果。最终复审后的补丁没有改变绑定摘要（`b39ab2c0...`），重新生成中英文报告并 `validate=true`。验收还实际发现了一个无害输入问题：日志耗时最初写成浮点 `365.098`，被现有 schema 明确拒绝（`duration_ms` 必须整数）；按 schema 修正为 365 后归档成功。这属于夹具编写错误，不是代码缺陷。

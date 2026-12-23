@@ -47,6 +47,8 @@ rtc report --project <project> --output <workspace>
 
 详细依据：[quality-pilot-case001.md](quality-pilot-case001.md)、[quality-acceptance-v0.4.md](quality-acceptance-v0.4.md)、[2026-12-22-dqm-calibration.md](plans/2026-12-22-dqm-calibration.md)。
 
+`v0.4.0` 本地验收（2026-12-23，macOS 本机 Python 3.14.10）：全量回归共 1439 项，1438 项通过、1 项因文件系统规范化 NFC/NFD 目录名跳过、0 项失败。真实 `v0.4.0-rc.1` 标签安装的临时沙箱验证通过只读 `--doctor`、升级到 `0.4.0`、身份保留与卸载；由 RC.1 代码生成的合成运行用新代码重新校验并重渲染后，38 个文件摘要全部不变（`report` 返回 `changed=false`），中文页眉仍为 `v0.4.0-rc.1`。GitHub Actions 的最终合并提交结果在发布后回读，并记录到正式版 Release。
+
 ## 4. 已知限制
 
 - **稳定版承诺范围。** `v0.4.0` 对已验证离线复核核心的版本稳定性、兼容性和声明边界负责；不把实验性 DQM v1 的判据校准或准确率纳入稳定承诺。DQM v1 需显式 opt-in，未指定时默认规则不变。

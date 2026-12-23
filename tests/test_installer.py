@@ -329,7 +329,7 @@ class ScriptContractTests(InstallerSandbox):
         self.assertEqual(manifest['schema_version'], 1)
         self.assertEqual(manifest['platform'], 'dsh')
         self.assertEqual(manifest['mode'], 'dev')
-        self.assertEqual(manifest['source_version'], '0.2.0')
+        self.assertEqual(manifest['source_version'], '0.4.0-rc.1')
         head = subprocess.run(
             ['git', '-C', str(REPO), 'rev-parse', 'HEAD'],
             text=True, capture_output=True, timeout=15)
@@ -499,6 +499,39 @@ class ScriptContractTests(InstallerSandbox):
 
 
 class DoctorTests(InstallerSandbox):
+    def test_legacy_manifest_upgrade_preserves_identity(self):
+        self.assert_ok(self.install('--platform', 'dsh'))
+        original = self.manifest()
+        original['source_version'] = '0.2.0'
+        self.manifest_path.write_text(json.dumps(original), encoding='utf-8')
+        before = _snapshot(self.home)
+        self.assert_ok(self.install('--doctor', '--json'))
+        self.assertEqual(_snapshot(self.home), before)
+        self.assert_ok(self.install('--platform', 'dsh'))
+        updated = self.manifest()
+        self.assertEqual(updated['source_version'], '0.4.0-rc.1')
+        for key in ('installation_id', 'installed_at', 'schema_version'):
+            self.assertEqual(updated[key], original[key])
+        self.assert_ok(self.uninstall('--platform', 'dsh'))
+
+    def test_legacy_manifest_direct_uninstall(self):
+        self.assert_ok(self.install('--platform', 'dsh', '--dev'))
+        legacy = self.manifest()
+        legacy['source_version'] = '0.2.0'
+        self.manifest_path.write_text(json.dumps(legacy), encoding='utf-8')
+        self.assert_ok(self.uninstall('--platform', 'dsh'))
+        self.assertFalse(self.target.is_symlink())
+
+    def test_unknown_installer_version_never_changes_owned_files(self):
+        self.assert_ok(self.install('--platform', 'dsh', '--dev'))
+        future = self.manifest()
+        future['source_version'] = '9.9.9'
+        self.manifest_path.write_text(json.dumps(future), encoding='utf-8')
+        before = _snapshot(self.home)
+        self.assert_fails(self.install('--platform', 'dsh'))
+        self.assert_fails(self.uninstall('--platform', 'dsh'))
+        self.assertEqual(_snapshot(self.home), before)
+
     def test_doctor_is_read_only_json_and_readable_after_install(self):
         # Fresh home: unhealthy, and doctor must not create state.
         fresh = self.install('--platform', 'dsh', '--doctor', '--json')
@@ -1471,7 +1504,7 @@ class DshAdapterTests(InstallerSandbox):
         from tools import install_skill
         pins = install_skill.parse_requirements((REPO / 'requirements.txt').read_text(encoding='utf-8'))
         self.assertEqual(pins, [('jsonschema', '4.26.0'), ('PyYAML', '6.0.5')])
-        self.assertEqual(install_skill.TOOL_VERSION, '0.2.0')
+        self.assertEqual(install_skill.TOOL_VERSION, '0.4.0-rc.1')
         self.assertEqual(install_skill.MANIFEST_SCHEMA_VERSION, 1)
 
 

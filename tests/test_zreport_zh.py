@@ -37,6 +37,22 @@ class LocalizedReportTests(unittest.TestCase):
         self.assertEqual(report_zh.display('SKIPPED'), '已跳过')
         self.assertEqual(report_zh.display(None), '—')
 
+    def test_new_run_records_release_versions(self):
+        status = cli_support.call(self.p, 'status', '--run', self.run_id, env=self.env)
+        run = Path(status['data']['run_dir'])
+        versions = json.loads((run / 'metadata.json').read_text())['versions']
+        self.assertEqual(versions['rtc'], '0.4.0-rc.1')
+        self.assertEqual(versions['skill'], versions['rtc'])
+        self.assertEqual(json.loads((run / 'environment.json').read_text())['rtc'],
+                         versions['rtc'])
+
+    def test_legacy_header_and_escaped_recorded_version(self):
+        old = report_zh.render_summary([], {}, metadata={'rtc_version': '0.2.0'})
+        self.assertIn('证据裁决库 v0.3</p>', old)
+        other = report_zh.render_summary([], {}, metadata={'rtc_version': '1.0.0<x>'})
+        self.assertIn('1.0.0&lt;x&gt;', other)
+        self.assertNotIn('<x>', other)
+
     def test_zh_report_writes_localized_summary_and_is_valid(self):
         reply = cli_support.call(self.p, 'report', '--locale', 'zh-CN', '--run', self.run_id, env=self.env)
         self.assertEqual(reply['data']['locale'], 'zh-CN')
@@ -44,6 +60,7 @@ class LocalizedReportTests(unittest.TestCase):
         zh = (run / 'reports/summary.zh-CN.html').read_text()
         self.assertIn('离线验证报告', zh)
         self.assertIn('lang="zh-CN"', zh)
+        self.assertIn('证据裁决库 v0.4.0-rc.1', zh)
         validate = cli_support.call(self.p, 'validate', '--run', self.run_id, env=self.env)
         self.assertTrue(validate['data']['valid'], validate['data'].get('errors'))
 

@@ -2,10 +2,20 @@
 
 [Project overview](README.md) · [User guide](docs/usage.md) · [Git tags](https://github.com/kwins666/ReportToCrashVerify/tags)
 
-This log distinguishes work on `main` from tagged versions. The v0.3 and v0.4
-headings below identify development milestones, not published releases.
+The v0.3 and v0.4 headings group changes since `v0.2.0` by development milestone.
 
 ## Unreleased
+
+### Version compatibility
+
+- New runs record `0.4.0-rc.1` for both the CLI and Skill. This product version
+  does not change the run format or enable DQM by default. Chinese summaries
+  use the recorded CLI version. Runs recorded as `0.2.0` retain the historical
+  `v0.3` Chinese heading so that existing report bytes still validate.
+- The candidate installer can check, upgrade or uninstall owned `0.2.0`
+  installations with the supported manifest schema. A read-only check does not
+  upgrade the manifest. After upgrading, use the candidate installer to uninstall;
+  the older installer rejects newer manifests. Unknown versions remain unsupported.
 
 ### Licensing
 

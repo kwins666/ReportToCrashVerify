@@ -66,7 +66,10 @@ except ImportError:  # pragma: no cover - executed as a script from tools/
     from platforms import dsh, PlatformError
 
 
-TOOL_VERSION = '0.2.0'
+TOOL_VERSION = '0.4.0-rc.1'
+# The previous installer used the same manifest and ownership contract.
+# Keep the installer independent of the Skill modules it checks and installs.
+_SUPPORTED_SOURCE_VERSIONS = (TOOL_VERSION, '0.2.0')
 MANIFEST_SCHEMA_VERSION = 1
 SKILL_NAME = dsh.SKILL_NAME
 STATE_DIR_NAME = '.report-to-crash-verify'
@@ -907,7 +910,7 @@ def _validate_manifest(data: dict, paths: _Paths) -> None:
                 'installed_at', 'updated_at', 'installation_id', 'runtime_backend', 'python',
                 'python_version', 'verified_dsh_version', 'config_path', 'skill_entry'):
         _require_string(data, key)
-    if data['source_version'] != TOOL_VERSION:
+    if data['source_version'] not in _SUPPORTED_SOURCE_VERSIONS:
         raise InstallerError(
             f'install manifest was written by source version {data["source_version"]}; this installer is '
             f'{TOOL_VERSION}. Uninstall with the matching version before reinstalling.')

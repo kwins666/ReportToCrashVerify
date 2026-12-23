@@ -9,9 +9,9 @@ review without starting over. The optional host Skill guides the review.
 
 [Quick start](#quick-start) · [User guide](docs/usage.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license)
 
-**Version status:** `main` includes the v0.4 **opt-in trial**. The latest Git
-tag is [v0.2.0](https://github.com/kwins666/ReportToCrashVerify/tree/v0.2.0).
-The v0.3 and v0.4 changes are not tagged releases.
+**Version status:** `0.4.0-rc.1` is a release candidate, not a stable release.
+The DQM trial remains **opt-in**. See the [upgrade notes](CHANGELOG.md#version-compatibility)
+if you have an existing installation or saved runs.
 
 ## Quick start
 

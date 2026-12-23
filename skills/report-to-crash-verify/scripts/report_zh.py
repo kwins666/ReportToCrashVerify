@@ -236,6 +236,11 @@ def _crash_stack_section(row):
 def render_summary(rows, summary, *, metadata=None, dimensions=None):
     rows = list(rows)
     dimensions = dimensions or {}
+    # Validation reproduces archived report bytes. Legacy runs recorded RTC
+    # 0.2.0 but their localized header used the literal label v0.3.
+    version = (metadata or {}).get('rtc_version')
+    if version in (None, '0.2.0'):
+        version = '0.3'
     attribution_counts = _attribution_counts(rows)
     pending_ids = ', '.join(attribution_counts['pending_ids']) or '无'
     html_parts = [
@@ -247,7 +252,7 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
         'code{background:#eef2f7;padding:.1rem .25rem;border-radius:.2rem}',
         'pre{white-space:pre-wrap;overflow-wrap:anywhere}@media print{body{margin:0}}',
         '</style></head><body><main><h1>离线验证报告</h1>',
-        f'<p>运行 <code>{_esc(metadata.get("run_id") if metadata else None)}</code> · 证据裁决库 v0.3</p>',
+        f'<p>运行 <code>{_esc(metadata.get("run_id") if metadata else None)}</code> · 证据裁决库 v{_esc(version)}</p>',
         '<h2>总览</h2><table><tbody>',
         f'<tr><th>记录总数</th><td>{summary.get("total_records", len(rows))}</td></tr>',
         f'<tr><th>独立问题</th><td>{summary.get("unique_primaries", 0)}</td></tr>',

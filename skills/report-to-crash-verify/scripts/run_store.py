@@ -91,8 +91,8 @@ CONFIG_VERSION = 1
 LATEST_VERSION = 1
 METADATA_VERSION = 1
 ENVIRONMENT_VERSION = 1
-RTC_VERSION = '0.2.0'
-SKILL_VERSION = '0.2.0'
+RTC_VERSION = '0.4.0-rc.1'
+SKILL_VERSION = RTC_VERSION
 
 _CONFIG_KEYS = frozenset({'version', 'mode', 'budgets', 'retries'})
 _CONFIG_SOURCES = frozenset({'builtin', 'user', 'project', 'argument'})

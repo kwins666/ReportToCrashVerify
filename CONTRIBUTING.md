@@ -54,6 +54,12 @@ Report skips and checks you could not run separately from passing checks.
 
 ## Submit a pull request
 
+Changes to `main` go through pull requests, including documentation updates.
+Keep the branch up to date with `main` and wait for both required GitHub Actions
+checks: `Python 3.11 / Ubuntu` and `Python 3.14 / Ubuntu`. If `main` advances,
+update your branch and wait for checks on the new revision. The README badge
+shows the latest push to `main`, not the status of your pull request.
+
 Target `main`. Explain the problem, what changed, and how a reviewer can verify
 it. Include a short test summary rather than raw output. Check every commit in
 the branch for sensitive material, including files removed by later commits.

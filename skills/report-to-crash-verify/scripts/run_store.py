@@ -109,6 +109,7 @@ _METADATA_KEYS = frozenset({
     'config_files', 'versions',
 })
 _VERSION_KEYS = ('rtc', 'skill', 'config', 'state', 'metadata', 'environment')
+QUALITY_POLICIES = ('dqm-v1',)
 
 
 # ---------------------------------------------------------------------------
@@ -696,9 +697,14 @@ def _validate_metadata(value):
                 not isinstance(label, str) or not label):
             raise ValueError('run metadata config file is invalid')
     versions = value['versions']
+    allowed_versions = set(_VERSION_KEYS) | {'quality_policy'}
     if (not isinstance(versions, Mapping)
-            or set(versions) != set(_VERSION_KEYS)):
+            or not set(_VERSION_KEYS) <= set(versions)
+            or not set(versions) <= allowed_versions):
         raise ValueError('run metadata versions are invalid')
+    if ('quality_policy' in versions
+            and versions['quality_policy'] not in QUALITY_POLICIES):
+        raise ValueError('run metadata quality policy is invalid')
     for item in versions.values():
         if isinstance(item, bool) or not isinstance(item, (str, int)):
             raise ValueError('run metadata version is invalid')
@@ -723,6 +729,30 @@ def _read_run_metadata(run_dir):
     _validate_run_config(run_dir, value)
     _validate_run_environment(run_dir)
     return value
+
+
+def quality_policy(run_dir):
+    """Return the explicitly pinned quality policy, or None for a legacy run."""
+    metadata = _read_run_metadata(run_dir)
+    pinned = metadata['versions'].get('quality_policy')
+    state_path = Path(run_dir) / 'state.json'
+    state_doc = _read_regular_json(
+        state_path, missing_code='STATE_CONFLICT',
+        missing_message='run state is missing or invalid')
+    if state_doc is None:
+        _conflict('run state is missing or invalid')
+    try:
+        state.validate_state(state_doc)
+    except (ValueError, TypeError, KeyError):
+        _conflict('run state is missing or invalid')
+    if 'quality_policy' in state_doc:
+        anchored = state_doc['quality_policy']
+        if anchored != pinned:
+            _conflict('run quality policy does not match its anchored state')
+        return anchored
+    # Runs created before the state anchor existed remain readable; their
+    # metadata pin, when present, is still enforced.
+    return pinned
 
 
 def _validate_run_config(run_dir, metadata):
@@ -1049,7 +1079,20 @@ def _safe_environment():
     }
 
 
-def _metadata_for(paths, run_id, config, settings, created_at):
+def _metadata_for(paths, run_id, config, settings, created_at,
+                  quality_policy_value=None):
+    versions = {
+        'rtc': RTC_VERSION,
+        'skill': SKILL_VERSION,
+        'config': CONFIG_VERSION,
+        'state': state.STATE_VERSION,
+        'metadata': METADATA_VERSION,
+        'environment': ENVIRONMENT_VERSION,
+    }
+    if quality_policy_value is not None:
+        if quality_policy_value not in QUALITY_POLICIES:
+            raise ValueError('unsupported quality policy')
+        versions['quality_policy'] = quality_policy_value
     return {
         'version': METADATA_VERSION,
         'run_id': run_id,
@@ -1069,14 +1112,7 @@ def _metadata_for(paths, run_id, config, settings, created_at):
         'config': config,
         'config_sources': dict(settings['sources']),
         'config_files': dict(settings['files']),
-        'versions': {
-            'rtc': RTC_VERSION,
-            'skill': SKILL_VERSION,
-            'config': CONFIG_VERSION,
-            'state': state.STATE_VERSION,
-            'metadata': METADATA_VERSION,
-            'environment': ENVIRONMENT_VERSION,
-        },
+        'versions': versions,
     }
 
 
@@ -1135,7 +1171,7 @@ def _discard_uncommitted_run(workspace, project_id, run_id, run_dir):
 
 
 def initialize_run(project=None, output=None, mode=None, *, cwd=None,
-                   environ=None):
+                   environ=None, quality_policy=None):
     """Create a run, persist its artifacts, then atomically advance latest.
 
     The new run is created with state.create_run_in_workspace (atomic mkdir
@@ -1164,8 +1200,18 @@ def initialize_run(project=None, output=None, mode=None, *, cwd=None,
             _conflict('workspace path is unsafe')
         run_id = run['run_id']
         run_dir = Path(run['run_dir'])
+        if quality_policy is not None:
+            if quality_policy not in QUALITY_POLICIES:
+                raise ValueError('unsupported quality policy')
+            # Anchor the opt-in pin independently of mutable metadata and its
+            # run-manifest mirror. Removing quality_policy from both files
+            # must not turn the run back into a legacy evidence path.
+            run['state']['quality_policy'] = quality_policy
+            state.validate_state(run['state'])
+            state.save(run_dir / 'state.json', run['state'])
         created_at = _utc_now()
-        metadata = _metadata_for(paths, run_id, config, settings, created_at)
+        metadata = _metadata_for(paths, run_id, config, settings, created_at,
+                                 quality_policy)
         environment = _safe_environment()
 
         _save_yaml(run_dir / 'config.yaml', config)

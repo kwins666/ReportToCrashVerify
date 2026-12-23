@@ -289,6 +289,20 @@ def render_summary(rows, summary, *, metadata=None, dimensions=None):
                              ('版本', row.get('version')),
                              ('证据引用', row.get('evidence_refs'))):
             html_parts.append(f'<tr><th>{_esc(label)}</th><td>{_esc(value)}</td></tr>')
+        quality = row.get('quality')
+        if isinstance(quality, Mapping):
+            html_parts.append(
+                '<tr><th>质量策略</th><td>' + _esc(
+                    f"{quality.get('policy')} / {quality.get('profile') or '无画像'} / "
+                    f"{quality.get('eligibility')}") + '</td></tr>')
+            reasons = quality.get('reasons')
+            if isinstance(reasons, list):
+                html_parts.append(
+                    '<tr><th>质量原因码</th><td>' + _esc(
+                        ', '.join(str(code) for code in reasons)) + '</td></tr>')
+            html_parts.append(
+                '<tr><th>输入绑定 SHA-256</th><td>' + _esc(
+                    quality.get('binding_sha256') or '无') + '</td></tr>')
         html_parts.append('</tbody></table>')
         html_parts.append(_crash_stack_section(row))
         html_parts.append(_attribution_section(row))
@@ -317,6 +331,20 @@ def render_finding(row, dimension):
     body.append('</ul>')
     body.append(_crash_stack_section(row))
     body.append(_attribution_section(row))
+    quality = row.get('quality')
+    if isinstance(quality, Mapping):
+        reasons = quality.get('reasons')
+        body.append(
+            '<h2>质量证据</h2><table><tbody>'
+            '<tr><th>策略</th><td>' + _esc(quality.get('policy')) + '</td></tr>'
+            '<tr><th>画像</th><td>' + _esc(quality.get('profile') or '无') + '</td></tr>'
+            '<tr><th>资格</th><td>' + _esc(quality.get('eligibility')) + '</td></tr>'
+            '<tr><th>原因码</th><td>' + _esc(
+                ', '.join(str(code) for code in reasons)
+                if isinstance(reasons, list) and reasons else '无') + '</td></tr>'
+            '<tr><th>输入绑定 SHA-256</th><td>' + _esc(
+                quality.get('binding_sha256') or '无') + '</td></tr>'
+            '</tbody></table>')
     body.append('<p>未执行或证据不足均如实保留；证据完整性不代表漏洞不存在。</p></main></body></html>\n')
     return ''.join(body)
 

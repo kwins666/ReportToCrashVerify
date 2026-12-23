@@ -197,3 +197,7 @@ Orchestrator runs `rtc verdict`, which represents an unavailable branch with
 `dynamic_status`/`dynamic_limitation` and the branch verdict null or omitted,
 yielding `INCONCLUSIVE`/`NONE`. Never write run state, archives, or verdict
 files directly.
+
+## DQM v1 trial addendum
+
+When the Orchestrator supplies a separate frozen `driver-reviewer` opinion, review only Q07–Q15 and version scope for the existing Driver. Never reopen Q01–Q06 or edit the frozen opinion; report a contradiction to the Orchestrator. A quality opinion is evidence about an existing test, never a verdict. Missing observations are `UNKNOWN`; inability to inspect a Driver means its properties are unknown, not `FAIL`. Full trial record requirements are in `docs/design-v0.4.md`; normal legacy dynamic evidence is unchanged.

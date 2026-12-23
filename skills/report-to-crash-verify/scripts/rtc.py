@@ -220,7 +220,8 @@ def _init_handler(args):
     if args.run is not None:
         raise CommandError('BAD_ARGUMENTS', 'init does not accept --run')
     data = initialize_run(
-        project=args.project, output=args.output, mode=args.mode)
+        project=args.project, output=args.output, mode=args.mode,
+        quality_policy=args.quality_policy)
     return response(data, run_id=data['run_id'])
 
 
@@ -496,6 +497,9 @@ def build_parser() -> RtcArgumentParser:
         '--mode', metavar='MODE', type=str.upper,
         choices=('AUTO', 'INTERACTIVE'), default=None,
         help='explicit review mode preference')
+    init_parser.add_argument(
+        '--quality-policy', choices=('dqm-v1',), default=None,
+        help='pin an evidence-quality policy for this new run')
     init_parser.set_defaults(handler=_init_handler)
 
     status_parser = commands.add_parser(

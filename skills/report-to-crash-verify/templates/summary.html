@@ -840,6 +840,31 @@ button:hover { background: var(--track); }
     return card;
   }
 
+  function appendQuality(panel, row) {
+    if (!isObject(row.quality)) return;
+    var quality = row.quality;
+    var section = element('section', 'detail-section quality-evidence');
+    section.appendChild(element('h4', null, 'Quality evidence'));
+    var list = element('dl', 'meta-grid');
+    function add(label, value) {
+      list.appendChild(element('dt', null, label));
+      list.appendChild(element('dd', null, value));
+    }
+    add('Policy', displayOrMissing(quality.policy));
+    add('Driver profile', displayOrMissing(quality.profile));
+    add('Eligibility', displayOrMissing(quality.eligibility));
+    var reasons = [];
+    if (Array.isArray(quality.reasons)) {
+      for (var i = 0; i < quality.reasons.length; i += 1) {
+        if (typeof quality.reasons[i] === 'string') reasons.push(quality.reasons[i]);
+      }
+    }
+    add('Reasons', reasons.length ? reasons.join(', ') : 'none');
+    add('Binding SHA-256', displayOrMissing(quality.binding_sha256));
+    section.appendChild(list);
+    panel.appendChild(section);
+  }
+
   function openDetail(rowId, trigger) {
     var row = rowsById[String(rowId)];
     var panel = document.getElementById('detail-panel');
@@ -919,6 +944,7 @@ button:hover { background: var(--track); }
     addTextList(panel, 'Evidence and log references', collectReferences(row));
     appendCrashStack(panel, row);
     appendAttribution(panel, row);
+    appendQuality(panel, row);
 
     var dataSection = element('section', 'detail-section');
     dataSection.appendChild(element('h4', null, 'Available row fields'));

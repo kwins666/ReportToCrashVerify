@@ -790,6 +790,9 @@ def validate_state(state):
     if state.get('version') != _STATE_VERSION or isinstance(
             state.get('version'), bool):
         raise ValueError('unsupported state version')
+    if ('quality_policy' in state
+            and state['quality_policy'] not in ('dqm-v1',)):
+        raise ValueError('unsupported state quality policy')
     run_id = state.get('run_id')
     if run_id is not None and (not isinstance(run_id, str)
                                or _RUN_ID_RE.fullmatch(run_id) is None):

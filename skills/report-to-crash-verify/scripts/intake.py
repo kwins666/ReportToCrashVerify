@@ -1268,9 +1268,27 @@ def validate_document(kind, data):
     contract violation.  Unknown kinds raise ``ValueError``.
     """
     from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import ValidationError
 
     schema = load_schema(kind)
     Draft202012Validator(schema).validate(data)
+    if kind == 'evidence':
+        def reserved_paths(value, path=()):
+            if isinstance(value, Mapping):
+                for key, child in value.items():
+                    child_path = path + (key,)
+                    if (key == 'driver_quality_v1'
+                            and child_path != ('extensions',
+                                               'driver_quality_v1')):
+                        raise ValidationError(
+                            'driver_quality_v1 is only allowed at the '
+                            'dynamic record top-level extensions')
+                    yield from reserved_paths(child, child_path)
+            elif isinstance(value, list):
+                for index, child in enumerate(value):
+                    yield from reserved_paths(child, path + (index,))
+
+        list(reserved_paths(data))
     return None
 
 

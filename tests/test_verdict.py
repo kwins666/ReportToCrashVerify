@@ -254,6 +254,8 @@ class ReviewReasonTests(unittest.TestCase):
             'VERSION_MISMATCH',
             'MISSING_COUNTER_EVIDENCE_REVIEW',
             'EVIDENCE_CONFLICT',
+            'QUALITY_EVIDENCE_MISSING',
+            'QUALITY_REVIEW_REQUIRED',
         })
 
     def test_each_reason_forces_review_for_every_matrix_cell(self):

@@ -10,9 +10,11 @@ review without starting over. The optional host Skill guides the review.
 
 [Quick start](#quick-start) · [User guide](docs/usage.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](#license)
 
-**Version status:** `0.4.0-rc.1` is a release candidate, not a stable release.
-The DQM trial remains **opt-in**. See the [upgrade notes](CHANGELOG.md#version-compatibility)
-if you have an existing installation or saved runs.
+**Version status:** `0.4.0` is the current stable release. The verified offline
+review core is the stable scope. DQM v1 remains **experimental and opt-in**;
+it is not part of the stability or accuracy guarantee. See the
+[upgrade notes](CHANGELOG.md#version-compatibility) if you have an existing
+installation or saved runs.
 
 ## Quick start
 
@@ -51,7 +53,7 @@ built or run.
 | Understand which inputs a review needs | [CLI overview](#cli-overview) · [User guide](docs/usage.md) |
 | Compare expected and actual results on synthetic data | [Pilot fixtures](tests/pilot/README.md) · [Tests](#tests) |
 | Use the Skill instead of the standalone CLI | [DSH installation](#install-doctor-and-uninstall-dsh-only) |
-| Review the quality of recorded dynamic evidence | [DQM trial](docs/release-v0.4.md) · [Acceptance results](docs/quality-acceptance-v0.4.md) |
+| Review the quality of recorded dynamic evidence | [Experimental DQM](docs/release-v0.4.md) · [Acceptance results](docs/quality-acceptance-v0.4.md) |
 
 ## How to read a result
 
@@ -59,7 +61,7 @@ built or run.
 resolve a question. Neither is a final verdict. A final `INCONCLUSIVE` means
 the available evidence did not settle the claim, not that it was false.
 
-On `main`, `--quality-policy dqm-v1` at initialization enables the experimental
+With `0.4.0`, `--quality-policy dqm-v1` at initialization enables the experimental
 Driver Quality Model (DQM). It evaluates whether recorded dynamic evidence
 can be used in a decision. **Eligible evidence is not a confirmed finding.**
 The first full calibration did not pass; the follow-up covered three selected

@@ -152,6 +152,6 @@ decision is `REVIEW`, return that internal action plus the reasons and
 missing information to the Orchestrator instead of a proposed final verdict.
 Do not change evidence or another role's verdict to fit the outcome.
 
-## DQM v1 trial addendum
+## DQM v1 experimental addendum
 
 For a run explicitly pinned to `dqm-v1`, consume the validated quality projection and the eligibility result computed by `rtc`; do not rescore items, infer missing quality from a green verdict, or silently use the legacy matrix. `EXCLUDED` dynamic evidence is unavailable and must not be presented as a negative experiment. `REVIEW_REQUIRED` is not a final verdict and needs independent review when available. A confirmed review result may remain `INCONCLUSIVE`/`NONE` if material is still missing. Old runs without the pin keep their rules and bytes.

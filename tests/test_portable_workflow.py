@@ -1,0 +1,94 @@
+"""Contract checks for the Linux-only portable release workflow."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+import unittest
+
+import yaml
+
+from tools import fetch_portable_inputs
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/release-build.yml"
+EXPECTED_ACTIONS = {
+    "actions/checkout": "d23441a48e516b6c34aea4fa41551a30e30af803",
+    "actions/setup-python": "ece7cb06caefa5fff74198d8649806c4678c61a1",
+    "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+    "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333",
+    "actions/attest": "1e69f48acb82d1966a394da916b4c1698aa569d6",
+}
+
+
+class PortableReleaseWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+        self.workflow = yaml.safe_load(self.text)
+
+    def test_supported_linux_targets_only_and_no_macos_or_windows(self):
+        matrix = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
+        self.assertEqual(
+            [(item["target"], item["os"], item["triple"]) for item in matrix],
+            [
+                ("linux-arm64", "ubuntu-24.04-arm", "aarch64-unknown-linux-gnu"),
+                ("linux-x64", "ubuntu-24.04", "x86_64-unknown-linux-gnu"),
+            ],
+        )
+        for absent in ("macos-", "darwin-", "windows-", "win64", "musl"):
+            self.assertNotIn(absent, self.text)
+
+    def test_actions_are_pinned_and_permissions_are_minimal(self):
+        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
+        self.assertEqual(self.workflow["jobs"]["build"]["permissions"], {"contents": "read"})
+        self.assertEqual(
+            self.workflow["jobs"]["finalize"]["permissions"],
+            {"contents": "read", "id-token": "write", "attestations": "write"},
+        )
+        uses = re.findall(r"uses:\s*(\S+)@([0-9a-f]+)", self.text)
+        self.assertTrue(uses)
+        for action, sha in uses:
+            self.assertEqual(len(sha), 40, action)
+            self.assertEqual(sha, EXPECTED_ACTIONS[action], action)
+        self.assertNotIn("secrets.", self.text)
+        self.assertNotIn("contents: write", self.text)
+
+    def test_build_is_clean_pinned_and_independently_checked(self):
+        for token in (
+            "test -z \"$(git status --porcelain)\"",
+            "tools/fetch_portable_inputs.py",
+            "--source-commit \"$GITHUB_SHA\"",
+            "--source-clean",
+            "--version \"$RTC_VERSION\"",
+            "tools/check_portable_archive.py",
+            "sha256sum -c SHA256SUMS",
+            "subject-path: dist/*",
+            "--signer-workflow \"$GITHUB_REPOSITORY/.github/workflows/release-build.yml\"",
+            "--source-digest \"$GITHUB_SHA\"",
+            "--predicate-type https://slsa.dev/provenance/v1",
+            "--deny-self-hosted-runners",
+        ):
+            self.assertIn(token, self.text, token)
+
+    def test_workflow_never_publishes_a_tag_or_release(self):
+        for forbidden in ("gh release create", "gh release upload", "git tag", "git push", "make_latest"):
+            self.assertNotIn(forbidden, self.text)
+        triggers = self.workflow.get("on", self.workflow.get(True))
+        self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(
+            triggers["push"]["tags"], ["v0.5.0-rc.*", "v0.5.0"]
+        )
+
+    def test_fetch_helper_rejects_non_allowlisted_url(self):
+        with self.assertRaises(ValueError):
+            fetch_portable_inputs.fetch(
+                "https://example.invalid/asset", Path("/tmp/never-written-rtc"),
+                1, "0" * 64,
+            )
+        self.assertTrue(fetch_portable_inputs.RUNTIME_PREFIX.startswith("https://github.com/"))
+        self.assertTrue(fetch_portable_inputs.WHEEL_PREFIX.startswith("https://files.pythonhosted.org/"))
+
+
+if __name__ == "__main__":
+    unittest.main()

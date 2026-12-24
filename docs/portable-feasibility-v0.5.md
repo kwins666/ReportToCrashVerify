@@ -164,12 +164,12 @@
 
 | 目标 | 本地产物 | 结果 |
 |---|---|---|
-| `linux-arm64` | `rtc-0.5.0-rc.1-linux-arm64.tar.gz`，53,777,339 B，sha256 `25d1412b662f48941e4d373990911c3a54afa6bdf1f94c08b5e0d86d7a80ef94`（干净提交 `5187b8e`，source_clean=true） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；原生 ARM64 glibc 2.28/2.36 实包验收通过 |
+| `linux-arm64` | `rtc-0.5.0-rc.1-linux-arm64.tar.gz`，53,777,339 B，sha256 `25d1412b662f48941e4d373990911c3a54afa6bdf1f94c08b5e0d86d7a80ef94`（干净提交 `5187b8e`，source_clean=true） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；原生 ARM64 glibc 2.28 CLI 流程通过 |
 | `linux-x64` | `rtc-0.5.0-rc.1-linux-x64.tar.gz`，68,980,497 B，sha256 `be6524145e416a9d4f551eca034650cc84311283b87fad0e6a02988ee1b71b90`（干净提交 `5187b8e`，source_clean=true） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；本机无原生 x64，未在原生环境运行 |
 
 上述为本地干净提交工程验证；最终发布还要从合并后最终提交在 P5 GitHub 托管原生 runner 重建并由 P6 验收，不能将这些本地摘要当作 Release 摘要。
 
-**ARM64 干净候选包（从 `5187b8e` 构建）验证：**
+**ARM64 历史验证：** Debian 2.36 是早期临时包，Rocky 2.28 用 `5187b8e`。旧 Rocky 目录快照因缺少 `find` 无效，不能据此证明目录未变。`f854a01` 下载包已用新脚本重新验收，见[验收记录 §4](acceptance-v0.5.md)。
 
 - 在 Debian 12 bookworm（glibc 2.36）容器内直接用最终 `bin/rtc`：无效参数 exit 2/`BAD_ARGUMENTS`；`init/status/report --locale zh-CN/validate` 通过（27 项）；中文 HTML 含 `证据裁决库 v0.5.0-rc.1`；整树迁移至中文/空格路径后同一运行摘要不变、`changed=false`；程序树/外部 cwd 只读时新建运行通过，程序树 5,232 条目不变；只读输出目录 exit 4/`IO_ERROR`、无写入、未回退系统 Python。
 - 干净候选包复制到 **Rocky Linux 8.10** 原生 ARM64 容器（`--network none`、`--read-only`、无系统 Python/pip/uv、glibc **2.28**），通过同一组 `bin/rtc` 流程：无效参数、核心/中文报告、迁移复用、只读程序树+cwd、只读输出失败；中文 HTML SHA-256 `267b018baf48fdfb7441bc1cabb2119298cde633abe86716b641fd04a933ad39`。这实测了 glibc 2.28 产品支持底线与 OS 级断网（仅 ARM64 本次；x64 待 P5/P6 原生 runner）。
@@ -178,7 +178,7 @@
 
 ### 9.3 尚未完成（不得跳过）
 
-1. P5 `release-build.yml` 实际在 Linux ARM64/x64 GitHub 托管 runner 上构建、独立归档检查、生成/验证 attestation 与最终 `SHA256SUMS`（workflow 已写但未推送执行）。
+1. P5 在正式发布提交上重跑双架构构建、独立归档检查、attestation 与 `SHA256SUMS`；`f854a01` 仅为分支验证。
 2. P6 干净提交的最终两架构归档；`linux-x64` 原生实包验收（含 glibc 2.28 环境）与 ARM64 最终包复验；DSH 隔离 profile 真实宿主发现/使用/卸载验收。
 3. 启用/确认 immutable releases 并验证最终 `gh release verify`/`verify-asset`；用户 Gate 2/Gate 3 独立授权。
 4. 最终第三方告知由负责人/法律顾问复核（当前 `third_party_notices_complete=false`）；这是发布前责任事项，不由生成器通过替代。

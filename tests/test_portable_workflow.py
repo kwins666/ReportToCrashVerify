@@ -51,6 +51,14 @@ class PortableReleaseWorkflowTests(unittest.TestCase):
             for target in ('linux-arm64', 'linux-x64'):
                 self.assertIn(f'--target {target} --version 0.5.0-rc.1', result.stdout)
 
+    def test_native_smoke_gates_archive_upload(self):
+        steps = self.workflow['jobs']['build']['steps']
+        commands = [step.get('run', '') for step in steps]
+        self.assertTrue(any('portable_smoke.py' in cmd for cmd in commands))
+        index = next(i for i, cmd in enumerate(commands) if 'portable_smoke.py' in cmd)
+        self.assertIn('check_portable_archive.py', ''.join(commands[:index + 1]))
+        self.assertTrue(steps[index + 1]['uses'].startswith('actions/upload-artifact@'))
+
     def test_supported_linux_targets_only_and_no_macos_or_windows(self):
         matrix = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]
         self.assertEqual(

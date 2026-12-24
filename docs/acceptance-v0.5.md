@@ -1,6 +1,6 @@
 # v0.5.0-rc.1 本地阶段验收与未完成门禁
 
-2026-12-24 · 分支 `feature/v0.5.0-portable` · 状态：**本地 Gate 1 工程验收记录；rc/稳定候选未发布，P5/P6 尚未完成。**
+2026-12-24 · 分支 `feature/v0.5.0-portable` · 状态：**§1–3 为历史本地记录，§4 为 Gate 2 分支实测；尚未发布。**
 
 本文记录本地可复验结果，不替代 GitHub 托管原生 runner 的最终构建、attestation、immutable Release、DSH 真实宿主或项目负责人/法务对许可告知的复核。
 
@@ -30,24 +30,37 @@
 
 ## 3. 已实测运行场景（Linux ARM64）
 
-- **Debian 12 bookworm 容器（glibc 2.36）** 与 **Rocky Linux 8.10 容器（glibc 2.28）**：干净候选包用真实 `bin/rtc` 测试；Rocky 8 使用 `--network none --read-only`、无系统 Python/pip/uv。
+- **Debian 12 bookworm 容器（glibc 2.36）** 使用临时包，**Rocky Linux 8.10 容器（glibc 2.28）** 使用干净候选包；Rocky 8 使用 `--network none --read-only`、无系统 Python/pip/uv。旧 Rocky 快照无效，目录完整性以 §4 复验为准。
 - 无效参数：exit 2、单 JSON、`BAD_ARGUMENTS`、空 stderr、外部 cwd 无写入、不回退系统 Python。
 - `init/status/report --locale zh-CN/validate`：全成功，版本 `0.5.0-rc.1`、`validate` 27 项检查；中文 HTML 含 `证据裁决库 v0.5.0-rc.1`；重复 `report` 返回 `changed=false` 且字节不变。
-- 整树迁移至中文/空格路径后复用同一运行：状态/报告/校验成功，运行树摘要与 HTML 摘要不变。
-- 只读程序树 + 只读外部 cwd：新建运行全流程成功，程序树 5,232 条目保持不变；只读输出目录：exit 4、`IO_ERROR`、无写入。
+- 整树迁移至中文/空格路径后复用同一运行：状态/报告/校验成功，HTML 摘要不变。
+- 只读程序树 + 只读外部 cwd：新建运行全流程成功；只读输出目录：exit 4、`IO_ERROR`、无写入。
 - 清理说明：本地 Docker 容器与临时输出只用于本任务，应在结束后清理；不提交运行快照或大二进制。
 
-## 4. 尚未满足的发布门禁
+## 4. Gate 2：功能分支候选制品（`f854a01`）
+
+[双架构构建](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51554632707)、[原生 x64 暂存探针](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51554632350)、[离线测试](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51554632315) 均通过。Ubuntu Python 3.11 / 3.14 各 1,569 项，跳过 2 项。下载 Actions bundle 后再次核验两份归档、`SHA256SUMS` 和[三项来源绑定](https://github.com/kwins666/ReportToCrashVerify/attestations/86281460)，均通过。分支制品不是不可变 Release。
+
+| 目标 | 字节 | SHA-256 |
+|---|---:|---|
+| linux-arm64 | 53,777,341 | `bbbee762be2be4d35c95ac19bf3fc9da784e92faddfde7514907838c264c697d` |
+| linux-x64 | 68,980,482 | `f5a412d1fbf141ba37114258f2f525b283108841f9975c4a10b819393643176d` |
+
+**证据更正：** 早期 Rocky 8 驱动依赖镜像内不存在的 `find`，管道未传播错误，旧的程序树/运行树摘要实际为空输入摘要，不作为目录不变的证据。旧 CLI 退出码不受影响。Debian 2.36 测试为早期临时包，不作为 `5187b8e` 或 `f854a01` 的复验。
+
+用新 [实包验收脚本](../tools/portable_smoke.py) 在原生 ARM64 对上述下载包复验：Rocky 8 镜像索引 `sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732`，内核 `6.8.0-117-generic`，glibc 2.28，无系统 Python/pip/uv，禁网、只读根、非 root。16 次调用全部符合预期，包含迁移、中文报告、只读树与失败路径。改用 `pipefail` 和排序 tar（忽略 mtime）比较非空快照，程序树 `2a25502a…75cf9`、输出树 `12475360…262ba` 前后一致。两架构解包后均通过离线更新预检；这不代表执行了 x64 包。新增 CI 实包步骤尚未在远端执行。
+
+## 5. 尚未满足的发布门禁
 
 | 门禁 | 状态 |
 |---|---|
 | `linux-x64` 原生运行（含 glibc 2.28） | **NOT_RUN**（本地无原生 x64；待 P5 runner/P6 验收） |
-| 最终提交的 Linux 双架构构建与独立验证 | **BLOCKED**（workflow 已写，未推送/运行；须 Gate 2 授权） |
-| 最终资产 SLSA attestation + `SHA256SUMS` 验证 | **BLOCKED / NOT_RUN**（待 workflow 实际运行） |
+| 最终提交的 Linux 双架构构建与独立验证 | 分支通过；正式发布提交须重跑 |
+| 最终资产 SLSA attestation + `SHA256SUMS` 验证 | 分支通过；不得沿用分支摘要作为正式发布摘要 |
 | 启用并验证 immutable releases / `gh release verify` | **BLOCKED**（需仓库管理员启用并 Gate 3 实测） |
 | DSH 真实宿主发现/使用/移动/卸载 | **NOT_RUN**（须隔离 DSH profile/HOME；容器与单元测试不替代） |
 | Claude Code / Codex 实测 | **NOT_RUN**（仅兼容目标，不称已支持） |
 | 第三方许可告知负责人/法务复核 | **待复核**（生成器/镜像通过不等于法务确认；`third_party_notices_complete=false`） |
 | RC 预发布与 `v0.5.0` 稳定版 | **未创建**（先 rc 后稳定，Gate 2/3 单独确认） |
 
-下一步顺序：Gate 2 授权后推送当前分支 → P5 运行 Linux 双架构构建/检查/attestation 并记录实际哈希 → 补 `linux-x64` 原生和 DSH 隔离真实宿主验收 → 整理实际结果到本文件/发布说明 → 最终 Gate 3 单独确认后启用/验证 immutable release、发布 rc/稳定版并清理。
+下一步：经授权推送新增实包验收步骤，补原生 x64 和隔离 Linux DSH 宿主验收。当前 Docker 引擎为 aarch64，本机 macOS 桌面会话不替代 Linux 宿主。PR、合并和发布均须另行授权。

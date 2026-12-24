@@ -4,18 +4,20 @@
 
 The v0.3 and v0.4 headings group changes since `v0.2.0` by development milestone.
 
-## Unreleased
+## v0.4.0 — 2026-12-23
 
 ### Version compatibility
 
-- New runs record `0.4.0-rc.1` for both the CLI and Skill. This product version
+- New runs record `0.4.0` for both the CLI and Skill. This product version
   does not change the run format or enable DQM by default. Chinese summaries
   use the recorded CLI version. Runs recorded as `0.2.0` retain the historical
-  `v0.3` Chinese heading so that existing report bytes still validate.
-- The candidate installer can check, upgrade or uninstall owned `0.2.0`
-  installations with the supported manifest schema. A read-only check does not
-  upgrade the manifest. After upgrading, use the candidate installer to uninstall;
-  the older installer rejects newer manifests. Unknown versions remain unsupported.
+  `v0.3` Chinese heading, and `0.4.0-rc.1` runs retain `v0.4.0-rc.1`, so
+  existing report bytes still validate.
+- The `0.4.0` installer can check, upgrade or uninstall owned `0.2.0` and
+  `0.4.0-rc.1` installations with the supported manifest schema, in addition to
+  `0.4.0`. A read-only check does not upgrade the manifest. After upgrading,
+  use the `0.4.0` installer to uninstall; older installers reject newer
+  manifests. Unknown versions remain unsupported.
 
 ### Licensing
 
@@ -23,9 +25,9 @@ The v0.3 and v0.4 headings group changes since `v0.2.0` by development milestone
   code and documentation. The standalone Skill also includes the license and
   [attribution notice](NOTICE).
 
-### v0.4 — Optional evidence quality checks
+### v0.4 — Experimental optional evidence quality checks
 
-- New runs can opt into `dqm-v1`. The policy checks the evidence package and
+- New runs can opt into experimental `dqm-v1`. The policy checks the evidence package and
   records the quality profile, eligibility and reasons separately from the
   finding's verdict. Existing runs are not automatically migrated.
 - The input digest covers archived artifacts, including logs cited only by
@@ -38,7 +40,7 @@ The v0.3 and v0.4 headings group changes since `v0.2.0` by development milestone
 before following the [migration notes](docs/quality-acceptance-v0.4.md#12-预发布运行绑定算法的迁移).
 Do not assume a validation error is just a digest change.
 
-**Trial limits:** The full calibration failed. The targeted follow-up passed
+**Experimental DQM limits:** The full calibration failed. The targeted follow-up passed
 three cases, not the full set. See the [trial summary](docs/release-v0.4.md)
 and [historical case review](docs/quality-pilot-case001.md).
 

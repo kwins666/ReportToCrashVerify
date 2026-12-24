@@ -1,6 +1,6 @@
 # v0.4 设计：验证质量与证据可靠性
 
-状态：设计已确认，尚未实施。基线 `6216e86`。参见[双案例基线](benchmark-v0.4-baseline.md)和[实施计划](plans/2026-12-22-verification-quality.md)。
+状态：**设计已实现并随 `v0.4.0` 发布；DQM v1 为实验性 opt-in，首轮完整校准未通过。** 当前边界见[验收记录](quality-acceptance-v0.4.md)与[交付说明](release-v0.4.md)。基线 `6216e86`。参见[双案例基线](benchmark-v0.4-baseline.md)和[实施计划](plans/2026-12-22-verification-quality.md)。
 
 ## 1. 要解决的问题
 

@@ -41,14 +41,20 @@ class LocalizedReportTests(unittest.TestCase):
         status = cli_support.call(self.p, 'status', '--run', self.run_id, env=self.env)
         run = Path(status['data']['run_dir'])
         versions = json.loads((run / 'metadata.json').read_text())['versions']
-        self.assertEqual(versions['rtc'], '0.4.0-rc.1')
+        self.assertEqual(versions['rtc'], '0.4.0')
         self.assertEqual(versions['skill'], versions['rtc'])
         self.assertEqual(json.loads((run / 'environment.json').read_text())['rtc'],
                          versions['rtc'])
 
     def test_legacy_header_and_escaped_recorded_version(self):
-        old = report_zh.render_summary([], {}, metadata={'rtc_version': '0.2.0'})
-        self.assertIn('证据裁决库 v0.3</p>', old)
+        for version, expected in (
+                ('0.2.0', 'v0.3'),
+                ('0.4.0-rc.1', 'v0.4.0-rc.1'),
+                ('0.4.0', 'v0.4.0')):
+            with self.subTest(version=version):
+                html = report_zh.render_summary(
+                    [], {}, metadata={'rtc_version': version})
+                self.assertIn(f'证据裁决库 {expected}</p>', html)
         other = report_zh.render_summary([], {}, metadata={'rtc_version': '1.0.0<x>'})
         self.assertIn('1.0.0&lt;x&gt;', other)
         self.assertNotIn('<x>', other)
@@ -60,7 +66,7 @@ class LocalizedReportTests(unittest.TestCase):
         zh = (run / 'reports/summary.zh-CN.html').read_text()
         self.assertIn('离线验证报告', zh)
         self.assertIn('lang="zh-CN"', zh)
-        self.assertIn('证据裁决库 v0.4.0-rc.1', zh)
+        self.assertIn('证据裁决库 v0.4.0', zh)
         validate = cli_support.call(self.p, 'validate', '--run', self.run_id, env=self.env)
         self.assertTrue(validate['data']['valid'], validate['data'].get('errors'))
 

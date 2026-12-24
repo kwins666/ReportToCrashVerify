@@ -154,7 +154,7 @@
 ### 9.1 最终决定
 
 - 正式支持仅 `linux-arm64` / `linux-x64`，glibc ≥ **2.28**，不支持 musl/Alpine、Windows；macOS v0.5.0 暂停正式发行（不提供预构建包，仅开发者源码说明，未来可另审恢复）。
-- 发行包每个 Linux 架构一个 `rtc-v0.5.0-rc.1-<target>.tar.gz`，唯一顶层 `report-to-crash-verify/`，内含内置 Python 3.14.11、完整标准库与 pip、锁定六包、`bin/rtc`、精简 SKILL、按需参考页、完整 54 文件许可镜像（254,567 B）与 `portable.json`。
+- 发行包每个 Linux 架构一个 `rtc-0.5.0-rc.1-<target>.tar.gz`，唯一顶层 `report-to-crash-verify/`，内含内置 Python 3.14.11、完整标准库与 pip、锁定六包、`bin/rtc`、精简 SKILL、按需参考页、完整 54 文件许可镜像（254,567 B）与 `portable.json`。
 - 先 `v0.5.0-rc.1` 候选再 `v0.5.0`；最终制品 attestation + immutable release + `SHA256SUMS`；DSH 真实宿主验收为稳定门槛，Claude Code/Codex 未测只作兼容目标。
 - P0 四目标输入中 Darwin 条目/锁已移除（Task 1）；旧 darwin 探针证据只作历史记录，不代表当前支持。
 
@@ -164,17 +164,17 @@
 
 | 目标 | 本地产物 | 结果 |
 |---|---|---|
-| `linux-arm64` | `rtc-0.5.0-rc.1-linux-arm64.tar.gz`，53,777,326 B，sha256 `29131280625a52824bd3da15633e3a616fb9e7e86cfbf00138420b2f7826591d`（dirty 工作树临时构建，source_clean=false） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；后续同版本真实最终包测试见下 |
-| `linux-x64` | `rtc-0.5.0-rc.1-linux-x64.tar.gz`，68,980,460 B，sha256 `489eb570795a4aaa703e00b5b4dc99c37cdac549b8250a1f04e7017d2fb6aee6`（dirty 工作树临时构建，source_clean=false） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；本机无原生 x64，未在原生环境运行 |
+| `linux-arm64` | `rtc-0.5.0-rc.1-linux-arm64.tar.gz`，53,777,339 B，sha256 `25d1412b662f48941e4d373990911c3a54afa6bdf1f94c08b5e0d86d7a80ef94`（干净提交 `5187b8e`，source_clean=true） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；原生 ARM64 glibc 2.28/2.36 实包验收通过 |
+| `linux-x64` | `rtc-0.5.0-rc.1-linux-x64.tar.gz`，68,980,497 B，sha256 `be6524145e416a9d4f551eca034650cc84311283b87fad0e6a02988ee1b71b90`（干净提交 `5187b8e`，source_clean=true） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；本机无原生 x64，未在原生环境运行 |
 
-上述为未提交工作树临时构建，仅作 P1 工程验证；最终发布必须从 clean commit 重新构建并由 P5/P6 验收，不能将上述摘要当作最终 Release 摘要。
+上述为本地干净提交工程验证；最终发布还要从合并后最终提交在 P5 GitHub 托管原生 runner 重建并由 P6 验收，不能将这些本地摘要当作 Release 摘要。
 
-**ARM64 真实最终包（暂存树）验证：**
+**ARM64 干净候选包（从 `5187b8e` 构建）验证：**
 
 - 在 Debian 12 bookworm（glibc 2.36）容器内直接用最终 `bin/rtc`：无效参数 exit 2/`BAD_ARGUMENTS`；`init/status/report --locale zh-CN/validate` 通过（27 项）；中文 HTML 含 `证据裁决库 v0.5.0-rc.1`；整树迁移至中文/空格路径后同一运行摘要不变、`changed=false`；程序树/外部 cwd 只读时新建运行通过，程序树 5,232 条目不变；只读输出目录 exit 4/`IO_ERROR`、无写入、未回退系统 Python。
-- 同一最终包复制到 **Rocky Linux 8.10** 原生 ARM64 容器（`--network none`、`--read-only`、无系统 Python/pip/uv、glibc **2.28**），通过同一组 `bin/rtc` 流程：无效参数、核心/中文报告、迁移复用、只读程序树+cwd、只读输出失败；中文 HTML SHA-256 `3a28333b456c1a17ac66f13b25ee9cc933a7ce6779b9b77e97b34ddf0d935b03`。这实测了 glibc 2.28 产品支持底线与 OS 级断网（仅 ARM64 本次；x64 待 P5/P6 原生 runner）。
+- 干净候选包复制到 **Rocky Linux 8.10** 原生 ARM64 容器（`--network none`、`--read-only`、无系统 Python/pip/uv、glibc **2.28**），通过同一组 `bin/rtc` 流程：无效参数、核心/中文报告、迁移复用、只读程序树+cwd、只读输出失败；中文 HTML SHA-256 `267b018baf48fdfb7441bc1cabb2119298cde633abe86716b641fd04a933ad39`。这实测了 glibc 2.28 产品支持底线与 OS 级断网（仅 ARM64 本次；x64 待 P5/P6 原生 runner）。
 - 许可生成器真实输出 54 files / 254,567 B / 52 unique hashes；固定上游 25 文本入仓且逐字哈希验证，无格式化改写（其中两份原文本末尾空行由 git whitespace 检查排除，不改内容）。
-- P1 构建/许可/启动器/文档等聚焦测试均通过；全量最终结果在提交后重新执行记录。
+- 干净提交 `5187b8e` 的本地全量回归：**Ran 1567 tests in 330.706s，OK（skipped=1）**（跳过为 macOS 文件系统 NFC/NFD 归一化测试）；含 P0/P1/P2/P3 新增测试。
 
 ### 9.3 尚未完成（不得跳过）
 

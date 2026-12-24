@@ -63,6 +63,7 @@ class NativeProbePlanTests(unittest.TestCase):
         self.assertIn("target: linux-x64\n            os: ubuntu-24.04", text)
         self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", text)
         self.assertIn("if: always()", text)
+        self.assertIn("rtc-p0-native-probe/*-evidence.json", text)
         self.assertNotIn("id-token: write", text)
         self.assertNotIn("attestations: write", text)
         self.assertNotIn("secrets.", text)

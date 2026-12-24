@@ -261,7 +261,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--output must be outside the repository")
     output.mkdir(parents=True, exist_ok=True)
     evidence_path = output / f"{args.target}-evidence.json"
-    evidence: dict[str, Any] = {"target": args.target, "success": False, "checks": [], "host": summary["host"]}
+    evidence: dict[str, Any] = {
+        "target": args.target,
+        "success": False,
+        "checks": [],
+        "host": summary["host"],
+        "git_sha": os.environ.get("GITHUB_SHA"),
+        "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+        "github_run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+        "runner_name": os.environ.get("RUNNER_NAME"),
+    }
     scratch = output / "scratch"
     staged_program: Path | None = None
     if scratch.exists():

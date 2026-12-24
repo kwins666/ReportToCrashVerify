@@ -1,0 +1,61 @@
+name: Portable P0 native probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/v0.5.0-portable
+    paths:
+      - '.github/workflows/portable-p0-native-probe.yml'
+      - 'tools/portable_p0_native_probe.py'
+      - 'tools/probe_portable.py'
+      - 'packaging/platforms/targets.json'
+      - 'packaging/runtime/locks/*.txt'
+      - 'requirements.txt'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-p0-${{ matrix.target }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Portable P0 / ${{ matrix.target }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-x64
+            os: macos-15-intel
+          - target: linux-x64
+            os: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Verify locked input contract
+        run: |
+          python3 tools/check_portable_inputs.py --contract-only
+      - name: Run native P0 probe
+        env:
+          TARGET: ${{ matrix.target }}
+          EVIDENCE_DIR: ${{ runner.temp }}/rtc-p0-native-probe
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 tools/portable_p0_native_probe.py --target "$TARGET" --output "$EVIDENCE_DIR"
+      - name: Upload native P0 evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rtc-p0-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/rtc-p0-native-probe
+          if-no-files-found: warn
+          retention-days: 7

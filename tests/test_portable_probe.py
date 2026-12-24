@@ -108,8 +108,8 @@ print(json.dumps({
             run_id = init_reply['run_id']
             self.assertRegex(run_id, r'^\d{8}-\d{6}$')
             self.assertEqual(init_reply['data']['run_id'], run_id)
-            self.assertEqual(init_reply['data']['versions']['rtc'], '0.4.0')
-            self.assertEqual(init_reply['data']['versions']['skill'], '0.4.0')
+            self.assertEqual(init_reply['data']['versions']['rtc'], '0.5.0-rc.1')
+            self.assertEqual(init_reply['data']['versions']['skill'], '0.5.0-rc.1')
 
             status = invoke(PYTHON, ENTRY, cwd, ['status', *base])
             self.assertEqual(status.returncode, 0, status.stderr)
@@ -133,7 +133,7 @@ print(json.dumps({
             localized = output / 'runs' / run_id / localized_ref
             self.assertTrue(localized.is_file(), localized)
             self.assertEqual(localized.name, 'summary.zh-CN.html')
-            self.assertIn('证据裁决库 v0.4.0',
+            self.assertIn('证据裁决库 v0.5.0-rc.1',
                           localized.read_text(encoding='utf-8'))
 
             validate = invoke(PYTHON, ENTRY, cwd,

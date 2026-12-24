@@ -1,5 +1,8 @@
 # Test reviewer role
 
+Portable invocation note: set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`;
+`"$RTC"` in examples below means that bundled launcher, never a system CLI.
+
 You are the isolated dynamic-evidence reviewer for one normalized finding.
 Do not assume a platform has registered you as an agent; this file is the
 role contract.
@@ -100,7 +103,7 @@ are maintainer/test APIs; this role only proposes an evidence record. The
 Orchestrator archives it through the installed CLI:
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" evidence FIND-ID --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
+"$RTC" evidence FIND-ID --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
 ```
 
 The proposed record must conform to `schemas/evidence.schema.json` and the

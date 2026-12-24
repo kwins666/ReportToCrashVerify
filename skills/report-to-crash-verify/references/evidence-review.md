@@ -8,8 +8,9 @@ documented inputs (see `agents/`).
 
 ## Operate through the rtc CLI
 
-Locate the installed CLI from the manifest as in `SKILL.md`. Archive each
-reviewed record with `rtc evidence FIND-### --file RECORD.json
+Operate through this package's portable `bin/rtc` launcher as described in
+`SKILL.md`; legacy installed-manifest details are in `upgrade.md`. Archive
+each reviewed record with `rtc evidence FIND-### --file RECORD.json
 [--base-dir DIR]`; the module docstring of `cli_review.py` is the full
 contract. The CLI accepts **exactly one record per branch**: a `static`
 record, a `dynamic` record, a `limitation` record, or an

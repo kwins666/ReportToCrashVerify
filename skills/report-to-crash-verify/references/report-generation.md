@@ -2,7 +2,10 @@
 
 Load this reference after verdicts are recorded. Reports are deterministic,
 allowlisted views of recorded state—not a place to infer a new verdict. Use
-the `rtc` CLI located from the install manifest as described in `SKILL.md`.
+the portable launcher described in `SKILL.md`.
+
+In the examples below, set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`
+and invoke `"$RTC"`; do not use a system `rtc` or legacy install manifest.
 
 ## Run layout
 
@@ -43,12 +46,12 @@ and resets dependent stages/verdict/report.
 ## Lifecycle: validate, recover, fingerprint, report
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" validate --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" resume   --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" fingerprint show    --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" fingerprint bind    --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" fingerprint refresh --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" report   --project "$PROJECT" --run "$RUN" [--include-description]
+"$RTC" validate --project "$PROJECT" --run "$RUN"
+"$RTC" resume   --project "$PROJECT" --run "$RUN"
+"$RTC" fingerprint show    --project "$PROJECT" --run "$RUN"
+"$RTC" fingerprint bind    --project "$PROJECT" --run "$RUN"
+"$RTC" fingerprint refresh --project "$PROJECT" --run "$RUN"
+"$RTC" report   --project "$PROJECT" --run "$RUN" [--include-description]
 ```
 
 - **`validate`** is strictly read-only (no caches/writes). It returns
@@ -155,8 +158,9 @@ only agreeing `UNDETERMINED` opinions. `AGREED` and `ADJUDICATED` are in none
 of those buckets; an `ADJUDICATED` status exposes the explicit human
 `decision` as `current_owner` (possibly `UNDETERMINED`). A corrupt finding is
 isolated in `data.errors` while valid findings stay in `data.findings`.
-The [usage guide](../../../docs/usage.md#attribution-review-records-and-status)
-has `record`, `compare`, `adjudicate` and `status` command/draft examples.
+The [CLI reference](commands.md) and [configuration reference](configuration.md)
+describe `record`, `compare`, `adjudicate` and `status` usage; this package does
+not include repository-level user guides.
 
 When a finding has attribution storage, its public `attribution` row contains
 exactly `review_state`, `current_owner`, `confidence`, `public_basis`,

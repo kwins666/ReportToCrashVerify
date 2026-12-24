@@ -1,5 +1,8 @@
 # Static evidence review
 
+In command examples below, set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`
+and invoke `"$RTC"`; never use a system `rtc` or legacy install manifest.
+
 Load this reference before static review. The static reviewer is an isolated
 role: it receives the finding, the source snapshot, and allowed source
 references, but **never** the dynamic result, dynamic verdict, or proposed
@@ -39,7 +42,7 @@ or combine it with a dynamic branch). Validate it locally with
 then archives it through the installed CLI as described in `SKILL.md`:
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file static/record.json [--base-dir DIR]
+"$RTC" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file static/record.json [--base-dir DIR]
 ```
 
 The CLI re-validates the record against the finding and source version, opens

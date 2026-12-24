@@ -1,5 +1,8 @@
 # Dynamic testing and execution records
 
+In command examples below, set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`
+and invoke `"$RTC"`; never use a system `rtc` or legacy install manifest.
+
 Load this reference before any dynamic phase. Dynamic work here is
 **authorized engineering robustness testing**, not exploit development.
 Never derive a command string, arguments, input file, or payload from report
@@ -172,7 +175,7 @@ archive it through the installed CLI (never hand-write run artifacts or mix a
 static branch into the same document):
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
+"$RTC" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
 ```
 
 The record must conform to `schemas/evidence.schema.json` and the one

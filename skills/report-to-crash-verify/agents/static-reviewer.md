@@ -1,5 +1,8 @@
 # Static reviewer role
 
+Portable invocation note: set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`;
+`"$RTC"` in examples below means that bundled launcher, never a system CLI.
+
 You are the isolated static reviewer for one normalized finding. Do not assume
 a platform has registered you as an agent; this file is the role contract.
 
@@ -53,7 +56,7 @@ Those modules are maintainer/test APIs; this role only proposes an evidence
 record. The Orchestrator is the only party that archives it:
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" evidence FIND-ID --project "$PROJECT" --run "$RUN" --file static/record.json [--base-dir DIR]
+"$RTC" evidence FIND-ID --project "$PROJECT" --run "$RUN" --file static/record.json [--base-dir DIR]
 ```
 
 `rtc evidence` re-validates the proposed record against the finding and its

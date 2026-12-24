@@ -22,6 +22,12 @@ and impact; wait for explicit confirmation before downloading or installing.
 Prerelease candidates and stable releases are distinct: this Skill must not
 silently upgrade or downgrade between them.
 
+Maintainers with a trusted source checkout can use the separate repository
+tool `tools/portable_update.py` for read-only preflight. It is not bundled or
+required for this Skill. Only `--check` permits a GitHub query. Supply the
+legacy manifest explicitly if one exists; never infer exclusive ownership
+from the portable marker. An available update is not a verified download.
+
 ### Manual replacement with verification and rollback
 
 The normal update is a whole-directory replacement; it **does not migrate** or
@@ -36,7 +42,8 @@ also does not run implementation scripts from the downloaded archive.
    Release attestation and GitHub artifact attestation (for example
    `gh attestation verify` against the project repository/workflow and source
    digest, and `gh release verify-asset` once the release is immutable-enabled).
-   Then verify checksums (`sha256sum -c SHA256SUMS`) in a directory containing
+    Then verify checksums (`sha256sum --ignore-missing -c SHA256SUMS`, requiring
+    an explicit OK for the chosen archive) in a directory containing
    only the downloaded files. Never use a checksum file from an unverified
    separate source as identity proof.
 3. Extract into a temporary directory outside the live Skill directory and

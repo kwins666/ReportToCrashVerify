@@ -146,6 +146,16 @@ PROJECT="/absolute/path/to/project"
 
 ## 9. 升级、回滚与数据边界
 
+维护者可在可信源码仓库中使用可选预检工具（Python 3.11+，联网操作另需新版 GitHub CLI）。先停止所有写入，`SKILL` 指向当前便携目录。如有旧安装清单，每条命令都追加 `--legacy-manifest /绝对路径/install.json`；工具不会搜索 HOME。归属不清时停止。第一条仅离线比对本地文件与清单，不证明来源。第二条须经授权，`available` 不代表已验证。第三条须另获下载及验证授权，提前把匹配的归档和 `SHA256SUMS` 放在安装目录之外的同一目录，并独立确认正式发布的 40 位提交号。
+
+```sh
+python3 -B tools/portable_update.py "$SKILL"
+python3 -B tools/portable_update.py "$SKILL" --check
+python3 -B tools/portable_update.py "$SKILL" --check --archive "$ARCHIVE" --commit "$COMMIT"
+```
+
+只考虑更新的稳定版；验证要求不可变 Release、两个文件的 Release 与构建来源证明、摘要和归档结构全部通过。工具不下载程序包、不解压、不安装、不删除文件。失败时停止，不为候选包绕过检查。
+
 Skill 默认离线，没有内建 `upgrade`、`update`、`doctor` 或安装子命令。用户明确要求检查升级时，宿主才可在授权下读取官方 `kwins666/ReportToCrashVerify` GitHub Releases 元数据，与包内 `VERSION`/`portable.json` 比较。向用户展示当前/目标版本、匹配的 Linux 架构、来源与影响；新版本标签不等于下载或替换授权。不得在预发布版和稳定版之间静默切换。
 
 正常便携升级是手动整目录替换：先备份旧包；下载并用 attestation/Release 验证新归档，再校验 `SHA256SUMS`；解压到现有 Skill 之外的临时目录并核对目标平台、版本和成员；把旧目录改名为备份，把已验证的新目录移入；刷新/重启宿主；用现有运行做只读冒烟检查（如 `validate` 或 `status`）。若验证、解压、启动或冒烟失败，恢复旧目录并隔离失败副本。不得覆盖旧安装器拥有的目录，也不要删除未知文件。包自身从不更新或写自己的目录。

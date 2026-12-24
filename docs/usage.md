@@ -146,6 +146,16 @@ For a code outside the published catalog, use the `unknown` **fallback** from `m
 
 ## 9. Upgrade, rollback, and data boundaries
 
+Optional maintainer preflight from a trusted source checkout (Python 3.11+, recent GitHub CLI for online checks). Stop writers first. Set `SKILL` to the existing package directory. If a legacy manifest exists, add `--legacy-manifest /absolute/path/to/install.json` to each command; the helper does not search HOME. Stop on uncertain ownership. The first command checks local files against their manifest, not publisher identity. Only use the second command with permission; `available` is not verification. For the third, separately authorize the download and verification, place the matching archive and `SHA256SUMS` together outside the installation and confirm the 40-character release commit independently.
+
+```sh
+python3 -B tools/portable_update.py "$SKILL"
+python3 -B tools/portable_update.py "$SKILL" --check
+python3 -B tools/portable_update.py "$SKILL" --check --archive "$ARCHIVE" --commit "$COMMIT"
+```
+
+The helper only considers newer stable releases. Verification requires immutable Release and artifact attestations for both files, matching digests and archive structure. It does not download packages, extract, install, or remove files. A failure means stop; do not bypass it for a candidate build.
+
 The Skill is offline by default and has no built-in `upgrade`, `update`, `doctor`, or installation subcommand. When the user explicitly asks to check for an upgrade, the host may—with authorization—read the official `kwins666/ReportToCrashVerify` GitHub Releases metadata and compare it with the package `VERSION`/`portable.json`. Display current and target versions, matching Linux target, source, and impact; do not treat a newer tag as authorization to download or replace anything. Never silently switch between prerelease and stable.
 
 The normal portable update is a manual whole-directory replacement. Back up the old package; download and verify the new archive using attestation/Release checks and then `SHA256SUMS`; extract into a temporary directory outside the live Skill and confirm platform/version/members; move the old directory aside and move the verified directory into place; refresh/restart the host; run a harmless read-only check such as `validate` or `status` for an existing run. If verification, extraction, startup, or smoke check fails, restore the old directory and keep partial copies isolated. Do not mount a new package over a legacy-managed directory or delete unknown files. The package never updates itself or writes to its own directory.

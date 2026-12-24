@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Validate portable runtime inputs before any assembly or execution.
 
-This is a stdlib-only contract validator.  It checks the pinned runtime
+This is a stdlib-only contract validator for the two supported Linux targets
+(arm64/x64, product support floor glibc 2.28).  It checks the pinned runtime
 metadata, the complete per-target wheel closure, hashes, wheel tags, licence
 metadata, and the matching pip ``--require-hashes`` lock files.  It does not
 download artifacts, resolve versions, verify native execution, or replace the
@@ -20,10 +21,8 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 
-TARGET_IDS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64")
+TARGET_IDS = ("linux-arm64", "linux-x64")
 _PLATFORM = {
-    "darwin-arm64": ("darwin", "arm64", "aarch64-apple-darwin"),
-    "darwin-x64": ("darwin", "x64", "x86_64-apple-darwin"),
     "linux-arm64": ("linux", "arm64", "aarch64-unknown-linux-gnu"),
     "linux-x64": ("linux", "x64", "x86_64-unknown-linux-gnu"),
 }
@@ -47,16 +46,6 @@ EXPECTED_RUNTIME_SOURCE = {
     "repository_license": "MPL-2.0",
 }
 EXPECTED_RUNTIME_ASSETS = {
-    "darwin-arm64": {
-        "asset": "cpython-3.14.11+20261215-aarch64-apple-darwin-install_only.tar.gz",
-        "size": 24283713,
-        "sha256": "1484d8e95022ead98930a7adb668a33f318c23e99ac148b416d8b9c31f37fcd9",
-    },
-    "darwin-x64": {
-        "asset": "cpython-3.14.11+20261215-x86_64-apple-darwin-install_only.tar.gz",
-        "size": 24174851,
-        "sha256": "addf05290dabf0e21a07d7e623529e5beda6df65d1e7b8d3118a04e5862be4c4",
-    },
     "linux-arm64": {
         "asset": "cpython-3.14.11+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz",
         "size": 53047687,
@@ -69,52 +58,81 @@ EXPECTED_RUNTIME_ASSETS = {
     },
 }
 EXPECTED_RUNNERS = {
-    "darwin-arm64": "macos-15",
-    "darwin-x64": "macos-15-intel",
     "linux-arm64": "ubuntu-24.04-arm",
     "linux-x64": "ubuntu-24.04",
 }
+# Product support floor (glibc 2.28); static ELF inputs only require 2.17.
 EXPECTED_PLATFORM_FLOOR = {
-    "darwin-arm64": (11, 0),
-    "darwin-x64": (10, 15),
-    "linux-arm64": (2, 17),
-    "linux-x64": (2, 17),
+    "linux-arm64": (2, 28),
+    "linux-x64": (2, 28),
 }
 EXPECTED_RUNTIME_SPDX = {"PSF-2.0"}
 EXPECTED_REPO_SPDX = {"MPL-2.0"}
 EXPECTED_WHEEL_SPDX = {"MIT"}
 EXPECTED_WHEEL_ARTIFACTS = {
-    "darwin-arm64": {
-        "pyyaml": ("pyyaml-6.0.5-cp314-cp314-macosx_11_0_arm64.whl", 182530, "cc7d000b00dad317f2a7498e5a1dad502aab02e1e174e6bd209e9c7b4eaece4b"),
-        "attrs": ("attrs-26.1.0-py3-none-any.whl", 67548, "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"),
-        "jsonschema": ("jsonschema-4.26.0-py3-none-any.whl", 90630, "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"),
-        "jsonschema-specifications": ("jsonschema_specifications-2025.9.1-py3-none-any.whl", 18437, "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe"),
-        "referencing": ("referencing-0.37.0-py3-none-any.whl", 26766, "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"),
-        "rpds-py": ("rpds_py-2026.9.1-cp314-cp314-macosx_11_0_arm64.whl", 341878, "3f0e9ac28fc067d4d34b88ae43c48e9489455c97fee9633d851f7eeed5a05d35"),
-    },
-    "darwin-x64": {
-        "pyyaml": ("pyyaml-6.0.5-cp314-cp314-macosx_10_15_x86_64.whl", 190259, "3db641018e7a2de2f5c43c4130a9f6858ab7f1091c31bc9dab9fe8e5620ae39b"),
-        "attrs": ("attrs-26.1.0-py3-none-any.whl", 67548, "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"),
-        "jsonschema": ("jsonschema-4.26.0-py3-none-any.whl", 90630, "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"),
-        "jsonschema-specifications": ("jsonschema_specifications-2025.9.1-py3-none-any.whl", 18437, "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe"),
-        "referencing": ("referencing-0.37.0-py3-none-any.whl", 26766, "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"),
-        "rpds-py": ("rpds_py-2026.9.1-cp314-cp314-macosx_10_12_x86_64.whl", 347178, "c9d1aca01f49170fdcf5c92761b1fafe97f554b721ca4570c5949fff778f0d4b"),
-    },
     "linux-arm64": {
-        "pyyaml": ("pyyaml-6.0.5-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", 805128, "e89399a0b45571b040cc90c71e88749f99681a15f04e42b74a59181bfbbcd9aa"),
-        "attrs": ("attrs-26.1.0-py3-none-any.whl", 67548, "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"),
-        "jsonschema": ("jsonschema-4.26.0-py3-none-any.whl", 90630, "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"),
-        "jsonschema-specifications": ("jsonschema_specifications-2025.9.1-py3-none-any.whl", 18437, "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe"),
-        "referencing": ("referencing-0.37.0-py3-none-any.whl", 26766, "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"),
-        "rpds-py": ("rpds_py-2026.9.1-cp314-cp314-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", 373963, "07deecbfce94c78473018bc7d10b337cc651d12df87a1eb2cb3e4024bc9c33d0"),
+        "pyyaml": (
+            "pyyaml-6.0.5-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+            805128,
+            "e89399a0b45571b040cc90c71e88749f99681a15f04e42b74a59181bfbbcd9aa",
+        ),
+        "attrs": (
+            "attrs-26.1.0-py3-none-any.whl",
+            67548,
+            "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
+        ),
+        "jsonschema": (
+            "jsonschema-4.26.0-py3-none-any.whl",
+            90630,
+            "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce",
+        ),
+        "jsonschema-specifications": (
+            "jsonschema_specifications-2025.9.1-py3-none-any.whl",
+            18437,
+            "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe",
+        ),
+        "referencing": (
+            "referencing-0.37.0-py3-none-any.whl",
+            26766,
+            "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231",
+        ),
+        "rpds-py": (
+            "rpds_py-2026.9.1-cp314-cp314-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+            373963,
+            "07deecbfce94c78473018bc7d10b337cc651d12df87a1eb2cb3e4024bc9c33d0",
+        ),
     },
     "linux-x64": {
-        "pyyaml": ("pyyaml-6.0.5-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", 820452, "33a42822785818bfb7622680a044ac602ff6552c4fd42b126d6ffeee0829e041"),
-        "attrs": ("attrs-26.1.0-py3-none-any.whl", 67548, "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"),
-        "jsonschema": ("jsonschema-4.26.0-py3-none-any.whl", 90630, "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"),
-        "jsonschema-specifications": ("jsonschema_specifications-2025.9.1-py3-none-any.whl", 18437, "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe"),
-        "referencing": ("referencing-0.37.0-py3-none-any.whl", 26766, "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"),
-        "rpds-py": ("rpds_py-2026.9.1-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", 371623, "eac2f5dbafd585dfe31f86a23ebf0d3ba480a9d49ebc87947267b5608d4ea0cd"),
+        "pyyaml": (
+            "pyyaml-6.0.5-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl",
+            820452,
+            "33a42822785818bfb7622680a044ac602ff6552c4fd42b126d6ffeee0829e041",
+        ),
+        "attrs": (
+            "attrs-26.1.0-py3-none-any.whl",
+            67548,
+            "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309",
+        ),
+        "jsonschema": (
+            "jsonschema-4.26.0-py3-none-any.whl",
+            90630,
+            "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce",
+        ),
+        "jsonschema-specifications": (
+            "jsonschema_specifications-2025.9.1-py3-none-any.whl",
+            18437,
+            "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe",
+        ),
+        "referencing": (
+            "referencing-0.37.0-py3-none-any.whl",
+            26766,
+            "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231",
+        ),
+        "rpds-py": (
+            "rpds_py-2026.9.1-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+            371623,
+            "eac2f5dbafd585dfe31f86a23ebf0d3ba480a9d49ebc87947267b5608d4ea0cd",
+        ),
     },
 }
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -122,7 +140,6 @@ _SHA256_REF = re.compile(r"^sha256:([0-9a-f]{64})$")
 _VERSION = re.compile(r"^[0-9][0-9A-Za-z.+!_-]*$")
 _SPDX_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
 _SIGNING = {"VERIFIED", "BLOCKED", "NOT_RUN"}
-_MACOS_TAG = re.compile(r"^macosx_(\d+)_(\d+)_(arm64|x86_64)$")
 _MANYLINUX_TAG = re.compile(r"^(?:manylinux_2_(\d+)|manylinux2014)_(aarch64|x86_64)$")
 _DIRECT_PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;#]+)$")
 _LOCK_PIN = re.compile(
@@ -401,7 +418,7 @@ def validate_contract(
             _fail(f"targets[{index}]: duplicate target {target_id}")
         targets[target_id] = target
     if set(targets) != set(TARGET_IDS):
-        _fail("document.targets: must contain exactly the four chosen targets")
+        _fail("document.targets: must contain exactly the two chosen Linux targets")
 
     if not isinstance(locks, dict) or set(locks) != set(TARGET_IDS):
         _fail("locks: must supply one lock per exact target")
@@ -424,40 +441,24 @@ def validate_contract(
         minimum_os = target.get("minimum_os")
         minimum_glibc = target.get("minimum_glibc")
         floor_major, floor_minor = EXPECTED_PLATFORM_FLOOR[target_id]
-        if os_name == "darwin":
-            if not isinstance(minimum_os, str) or not re.fullmatch(r"\d+\.\d+", minimum_os):
-                _fail(f"{where}.minimum_os: expected macOS version")
-            if minimum_os != f"{floor_major}.{floor_minor}":
-                _fail(f"{where}.minimum_os: differs from the pinned platform floor")
-            if minimum_glibc is not None:
-                _fail(f"{where}.minimum_glibc: must be null on macOS")
-        else:
-            if not isinstance(minimum_glibc, str) or not re.fullmatch(r"\d+\.\d+", minimum_glibc):
-                _fail(f"{where}.minimum_glibc: expected glibc version")
-            if minimum_glibc != f"{floor_major}.{floor_minor}":
-                _fail(f"{where}.minimum_glibc: differs from the pinned platform floor")
-            if minimum_os is not None:
-                _fail(f"{where}.minimum_os: must be null on Linux")
+        if minimum_os is not None:
+            _fail(f"{where}.minimum_os: must be null on Linux")
+        if not isinstance(minimum_glibc, str) or not re.fullmatch(r"\d+\.\d+", minimum_glibc):
+            _fail(f"{where}.minimum_glibc: expected glibc version")
+        if minimum_glibc != f"{floor_major}.{floor_minor}":
+            _fail(f"{where}.minimum_glibc: differs from the pinned platform floor")
 
         allowed_tags = _list(target.get("wheel_platform_tags"), f"{where}.wheel_platform_tags")
         if len(set(allowed_tags)) != len(allowed_tags):
             _fail(f"{where}.wheel_platform_tags: duplicate tag")
         arch_tag = "aarch64" if arch == "arm64" else "x86_64"
-        darwin_arch_tag = "arm64" if arch == "arm64" else "x86_64"
         for raw_tag in allowed_tags:
             tag_value = _text(raw_tag, f"{where}.wheel_platform_tags")
-            if os_name == "darwin":
-                match = _MACOS_TAG.fullmatch(tag_value)
-                if match is None or match.group(3) != darwin_arch_tag:
-                    _fail(f"{where}.wheel_platform_tags: incompatible with {arch}/{os_name}")
-                tag_floor = (int(match.group(1)), int(match.group(2)))
-                platform_floor = (floor_major, floor_minor)
-            else:
-                match = _MANYLINUX_TAG.fullmatch(tag_value)
-                if match is None or match.group(2) != arch_tag:
-                    _fail(f"{where}.wheel_platform_tags: incompatible with {arch}/{os_name}")
-                tag_floor = (2, int(match.group(1))) if match.group(1) else (2, 17)
-                platform_floor = (floor_major, floor_minor)
+            match = _MANYLINUX_TAG.fullmatch(tag_value)
+            if match is None or match.group(2) != arch_tag:
+                _fail(f"{where}.wheel_platform_tags: incompatible with {arch}/{os_name}")
+            tag_floor = (2, int(match.group(1))) if match.group(1) else (2, 17)
+            platform_floor = (floor_major, floor_minor)
             if tag_floor > platform_floor:
                 _fail(f"{where}.wheel_platform_tags: {tag_value} requires a newer platform than the pinned floor")
 

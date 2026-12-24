@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 from contextlib import redirect_stdout
-import hashlib
 import io
 import json
 from pathlib import Path
@@ -25,26 +24,16 @@ from tools.check_portable_inputs import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET_IDS = ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64")
+TARGET_IDS = ("linux-arm64", "linux-x64")
 PLATFORMS = {
-    "darwin-arm64": (
-        ("darwin", "arm64", "aarch64-apple-darwin", "macos-15", "11.0", None,
-         ["macosx_11_0_arm64"]),
-        ("macosx_11_0_arm64", "macosx_11_0_arm64"),
-    ),
-    "darwin-x64": (
-        ("darwin", "x64", "x86_64-apple-darwin", "macos-15-intel", "10.15", None,
-         ["macosx_10_15_x86_64", "macosx_10_12_x86_64"]),
-        ("macosx_10_15_x86_64", "macosx_10_12_x86_64"),
-    ),
     "linux-arm64": (
-        ("linux", "arm64", "aarch64-unknown-linux-gnu", "ubuntu-24.04-arm", None, "2.17",
+        ("linux", "arm64", "aarch64-unknown-linux-gnu", "ubuntu-24.04-arm", None, "2.28",
          ["manylinux_2_17_aarch64", "manylinux2014_aarch64"]),
         ("manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64",
          "manylinux_2_17_aarch64.manylinux2014_aarch64"),
     ),
     "linux-x64": (
-        ("linux", "x64", "x86_64-unknown-linux-gnu", "ubuntu-24.04", None, "2.17",
+        ("linux", "x64", "x86_64-unknown-linux-gnu", "ubuntu-24.04", None, "2.28",
          ["manylinux_2_17_x86_64", "manylinux2014_x86_64"]),
         ("manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64",
          "manylinux_2_17_x86_64.manylinux2014_x86_64"),
@@ -61,14 +50,6 @@ PACKAGES = {
 DIRECT = {"jsonschema": "4.26.0", "pyyaml": "6.0.5"}
 REQUIREMENTS = "# Python >= 3.11\njsonschema==4.26.0\nPyYAML==6.0.5\n"
 RUNTIME_ASSETS = {
-    "darwin-arm64": (
-        "cpython-3.14.11+20261215-aarch64-apple-darwin-install_only.tar.gz",
-        24283713,
-        "1484d8e95022ead98930a7adb668a33f318c23e99ac148b416d8b9c31f37fcd9"),
-    "darwin-x64": (
-        "cpython-3.14.11+20261215-x86_64-apple-darwin-install_only.tar.gz",
-        24174851,
-        "addf05290dabf0e21a07d7e623529e5beda6df65d1e7b8d3118a04e5862be4c4"),
     "linux-arm64": (
         "cpython-3.14.11+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz",
         53047687,
@@ -79,22 +60,6 @@ RUNTIME_ASSETS = {
         "a4077fcbc4043af06bde0e6739bacc660dcbacb52d39d0f69287031f6113d018"),
 }
 WHEEL_ARTIFACTS = {
-    "darwin-arm64": {
-        "attrs": ("attrs-26.1.0-py3-none-any.whl", 67548, "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"),
-        "jsonschema": ("jsonschema-4.26.0-py3-none-any.whl", 90630, "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"),
-        "jsonschema-specifications": ("jsonschema_specifications-2025.9.1-py3-none-any.whl", 18437, "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe"),
-        "pyyaml": ("pyyaml-6.0.5-cp314-cp314-macosx_11_0_arm64.whl", 182530, "cc7d000b00dad317f2a7498e5a1dad502aab02e1e174e6bd209e9c7b4eaece4b"),
-        "referencing": ("referencing-0.37.0-py3-none-any.whl", 26766, "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"),
-        "rpds-py": ("rpds_py-2026.9.1-cp314-cp314-macosx_11_0_arm64.whl", 341878, "3f0e9ac28fc067d4d34b88ae43c48e9489455c97fee9633d851f7eeed5a05d35"),
-    },
-    "darwin-x64": {
-        "attrs": ("attrs-26.1.0-py3-none-any.whl", 67548, "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"),
-        "jsonschema": ("jsonschema-4.26.0-py3-none-any.whl", 90630, "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"),
-        "jsonschema-specifications": ("jsonschema_specifications-2025.9.1-py3-none-any.whl", 18437, "98802fee3a11ee76ecaca44429fda8a41bff98b00a0f2838151b113f210cc6fe"),
-        "pyyaml": ("pyyaml-6.0.5-cp314-cp314-macosx_10_15_x86_64.whl", 190259, "3db641018e7a2de2f5c43c4130a9f6858ab7f1091c31bc9dab9fe8e5620ae39b"),
-        "referencing": ("referencing-0.37.0-py3-none-any.whl", 26766, "381329a9f99628c9069361716891d34ad94af76e461dcb0335825aecc7692231"),
-        "rpds-py": ("rpds_py-2026.9.1-cp314-cp314-macosx_10_12_x86_64.whl", 347178, "c9d1aca01f49170fdcf5c92761b1fafe97f554b721ca4570c5949fff778f0d4b"),
-    },
     "linux-arm64": {
         "attrs": ("attrs-26.1.0-py3-none-any.whl", 67548, "c647aa4a12dfbad9333ca4e71fe62ddc36f4e63b2d260a37a8b83d2f043ac309"),
         "jsonschema": ("jsonschema-4.26.0-py3-none-any.whl", 90630, "d489f15263b8d200f8387e64b4c3a75f06629559fb73deb8fdfb525f2dab50ce"),
@@ -112,18 +77,6 @@ WHEEL_ARTIFACTS = {
         "rpds-py": ("rpds_py-2026.9.1-cp314-cp314-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", 371623, "eac2f5dbafd585dfe31f86a23ebf0d3ba480a9d49ebc87947267b5608d4ea0cd"),
     },
 }
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _filename(name: str, version: str, target: str) -> str:
-    if name == "pyyaml":
-        return f"pyyaml-{version}-cp314-cp314-{PLATFORMS[target][1][0]}.whl"
-    if name == "rpds-py":
-        return f"rpds_py-{version}-cp314-cp314-{PLATFORMS[target][1][1]}.whl"
-    return f"{name.replace('-', '_')}-{version}-py3-none-any.whl"
 
 
 def _lock_text(target: str, wheels: list[dict]) -> str:
@@ -253,7 +206,7 @@ class ValidatorTests(unittest.TestCase):
 
     def test_runtime_download_must_be_pinned(self):
         document, locks, _ = valid_contract()
-        self.target(document, "darwin-arm64")["runtime"]["url"] = (
+        self.target(document, "linux-arm64")["runtime"]["url"] = (
             "https://github.com/astral-sh/python-build-standalone/"
             "releases/latest/download/runtime.tar.gz")
         self.assert_invalid(document, locks)
@@ -270,7 +223,7 @@ class ValidatorTests(unittest.TestCase):
             for wheel in target["wheels"]:
                 if wheel["name"] == "jsonschema":
                     wheel["version"] = "4.25.0"
-                    wheel["filename"] = _filename("jsonschema", "4.25.0", target["id"])
+                    wheel["filename"] = "jsonschema-4.25.0-py3-none-any.whl"
             locks[target["id"]] = _lock_text(target["id"], target["wheels"])
         self.assert_invalid(document, locks)
 
@@ -290,30 +243,30 @@ class ValidatorTests(unittest.TestCase):
 
     def test_transitive_requirement_missing_from_target_is_rejected(self):
         document, locks, _ = valid_contract()
-        target = self.target(document, "darwin-x64")
+        target = self.target(document, "linux-x64")
         target["wheels"] = [w for w in target["wheels"] if w["name"] != "attrs"]
-        locks["darwin-x64"] = _lock_text("darwin-x64", target["wheels"])
+        locks["linux-x64"] = _lock_text("linux-x64", target["wheels"])
         self.assert_invalid(document, locks)
 
     def test_empty_lock_and_empty_wheels_are_rejected(self):
         document, locks, _ = valid_contract()
-        locks["darwin-arm64"] = "# target: darwin-arm64\n"
+        locks["linux-arm64"] = "# target: linux-arm64\n"
         self.assert_invalid(document, locks)
         document, locks, _ = valid_contract()
-        self.target(document, "darwin-arm64")["wheels"] = []
-        locks["darwin-arm64"] = "# target: darwin-arm64\n"
+        self.target(document, "linux-arm64")["wheels"] = []
+        locks["linux-arm64"] = "# target: linux-arm64\n"
         self.assert_invalid(document, locks)
 
     def test_incompatible_wheel_platform_is_rejected(self):
         document, locks, _ = valid_contract()
-        wheel = self.wheel(document, "darwin-arm64", "pyyaml")
-        wheel["filename"] = "pyyaml-6.0.5-cp314-cp314-macosx_10_15_x86_64.whl"
+        self.target(document, "linux-arm64")["wheel_platform_tags"] = [
+            "manylinux_2_17_x86_64",
+        ]
         self.assert_invalid(document, locks)
 
     def test_incompatible_cpython_abi_is_rejected(self):
         document, locks, _ = valid_contract()
-        wheel = self.wheel(document, "linux-arm64", "rpds-py")
-        wheel["filename"] = "rpds_py-2026.9.1-cp313-cp313-macosx_11_0_arm64.whl"
+        document["python"]["abi"] = "cp313"
         self.assert_invalid(document, locks)
 
     def test_wheel_hash_mismatch_with_lock_is_rejected(self):
@@ -323,13 +276,13 @@ class ValidatorTests(unittest.TestCase):
 
     def test_lock_header_target_mismatch_is_rejected(self):
         document, locks, _ = valid_contract()
-        locks["darwin-x64"] = locks["darwin-x64"].replace(
-            "# target: darwin-x64", "# target: darwin-arm64")
+        locks["linux-x64"] = locks["linux-x64"].replace(
+            "# target: linux-x64", "# target: linux-arm64")
         self.assert_invalid(document, locks)
 
     def test_cache_without_hash_is_rejected(self):
         document, locks, _ = valid_contract()
-        locks["darwin-arm64"] += "pip==26.3.1\n"
+        locks["linux-arm64"] += "pip==26.3.1\n"
         self.assert_invalid(document, locks)
 
     def test_license_metadata_is_required(self):
@@ -342,7 +295,7 @@ class ValidatorTests(unittest.TestCase):
 
     def test_non_native_runner_architecture_is_rejected(self):
         document, locks, _ = valid_contract()
-        self.target(document, "darwin-arm64")["runner"] = "macos-15-intel"
+        self.target(document, "linux-arm64")["runner"] = "ubuntu-24.04"
         self.assert_invalid(document, locks)
         document, locks, _ = valid_contract()
         self.target(document, "linux-x64")["runner"] = "ubuntu-24.04-arm"
@@ -350,10 +303,10 @@ class ValidatorTests(unittest.TestCase):
 
     def test_runtime_asset_swap_between_targets_is_rejected(self):
         document, locks, _ = valid_contract()
-        darwin = self.target(document, "darwin-arm64")
-        linux = self.target(document, "linux-x64")
-        darwin["runtime"], linux["runtime"] = (
-            copy.deepcopy(linux["runtime"]), copy.deepcopy(darwin["runtime"]))
+        arm64 = self.target(document, "linux-arm64")
+        x64 = self.target(document, "linux-x64")
+        arm64["runtime"], x64["runtime"] = (
+            copy.deepcopy(x64["runtime"]), copy.deepcopy(arm64["runtime"]))
         self.assert_invalid(document, locks)
 
     def test_runtime_python_version_rename_is_rejected(self):
@@ -435,27 +388,48 @@ class ValidatorTests(unittest.TestCase):
             locks[target["id"]] = _lock_text(target["id"], target["wheels"])
         self.assert_invalid(document, locks)
 
-    def test_minimum_os_is_consistent_with_runtime_floor_and_wheel_tags(self):
+    def test_extra_or_darwin_target_is_rejected(self):
         document, locks, _ = valid_contract()
-        self.target(document, "darwin-x64")["minimum_os"] = "10.12"
+        extra = copy.deepcopy(self.target(document, "linux-arm64"))
+        extra["id"] = "darwin-arm64"
+        document["targets"].append(extra)
+        locks["darwin-arm64"] = locks["linux-arm64"]
         self.assert_invalid(document, locks)
+
+    def test_macos_platform_metadata_is_rejected(self):
         document, locks, _ = valid_contract()
-        target = self.target(document, "darwin-arm64")
-        target["wheel_platform_tags"].append("macosx_12_0_arm64")
+        target = self.target(document, "linux-arm64")
+        target["id"] = "darwin-arm64"
+        target["os"] = "darwin"
+        target["triple"] = "aarch64-apple-darwin"
+        locks["darwin-arm64"] = locks.pop("linux-arm64")
         self.assert_invalid(document, locks)
 
     def test_minimum_glibc_is_consistent_with_runtime_floor_and_wheel_tags(self):
+        for minimum in ("2.16", "2.17", "2.27"):
+            with self.subTest(minimum=minimum):
+                document, locks, _ = valid_contract()
+                self.target(document, "linux-x64")["minimum_glibc"] = minimum
+                self.assert_invalid(document, locks)
         document, locks, _ = valid_contract()
-        self.target(document, "linux-x64")["minimum_glibc"] = "2.16"
+        target = self.target(document, "linux-arm64")
+        target["wheel_platform_tags"].append("manylinux_2_29_aarch64")
         self.assert_invalid(document, locks)
+
+    def test_manylinux_2_28_wheel_tag_is_allowed_at_support_floor(self):
         document, locks, _ = valid_contract()
         target = self.target(document, "linux-arm64")
         target["wheel_platform_tags"].append("manylinux_2_28_aarch64")
+        validate_contract(document, locks, REQUIREMENTS)
+
+    def test_linux_minimum_os_must_be_null(self):
+        document, locks, _ = valid_contract()
+        self.target(document, "linux-arm64")["minimum_os"] = "12.0"
         self.assert_invalid(document, locks)
 
     def test_runner_latest_aliases_and_unplanned_labels_are_rejected(self):
         for target_id, runner in (
-            ("darwin-arm64", "macos-latest"),
+            ("linux-arm64", "macos-15-intel"),
             ("linux-x64", "ubuntu-latest"),
             ("linux-arm64", "ubuntu-22.04-arm"),
         ):
@@ -466,7 +440,7 @@ class ValidatorTests(unittest.TestCase):
 
     def test_wheel_url_path_traversal_is_rejected(self):
         document, locks, _ = valid_contract()
-        wheel = self.wheel(document, "darwin-arm64", "attrs")
+        wheel = self.wheel(document, "linux-arm64", "attrs")
         filename = wheel["filename"]
         for bad in (
             f"https://files.pythonhosted.org/packages/../evil/{filename}",
@@ -476,7 +450,7 @@ class ValidatorTests(unittest.TestCase):
         ):
             with self.subTest(url=bad):
                 candidate = copy.deepcopy(document)
-                self.wheel(candidate, "darwin-arm64", "attrs")["url"] = bad
+                self.wheel(candidate, "linux-arm64", "attrs")["url"] = bad
                 self.assert_invalid(candidate, locks)
 
     def test_spdx_license_whitelist_is_enforced(self):
@@ -503,37 +477,37 @@ class ValidatorTests(unittest.TestCase):
 
     def test_wheel_artifact_fingerprint_is_pinned(self):
         document, locks, _ = valid_contract()
-        target = self.target(document, "darwin-arm64")
-        wheel = self.wheel(document, "darwin-arm64", "pyyaml")
+        target = self.target(document, "linux-arm64")
+        wheel = self.wheel(document, "linux-arm64", "pyyaml")
         wheel["size"] += 1
         wheel["sha256"] = "e" * 64
         wheel["url"] = (
             "https://files.pythonhosted.org/packages/forged/"
             + wheel["filename"])
-        locks["darwin-arm64"] = _lock_text("darwin-arm64", target["wheels"])
+        locks["linux-arm64"] = _lock_text("linux-arm64", target["wheels"])
         self.assert_invalid(document, locks)
 
     def test_pure_wheel_cannot_be_renamed_to_platform_wheel(self):
         document, locks, _ = valid_contract()
-        target = self.target(document, "darwin-arm64")
-        wheel = self.wheel(document, "darwin-arm64", "attrs")
-        wheel["filename"] = "attrs-26.1.0-cp314-cp314-macosx_11_0_arm64.whl"
+        target = self.target(document, "linux-arm64")
+        wheel = self.wheel(document, "linux-arm64", "attrs")
+        wheel["filename"] = "attrs-26.1.0-cp314-cp314-manylinux_2_17_aarch64.whl"
         wheel["url"] = (
             "https://files.pythonhosted.org/packages/synthetic/"
             + wheel["filename"])
-        locks["darwin-arm64"] = _lock_text("darwin-arm64", target["wheels"])
+        locks["linux-arm64"] = _lock_text("linux-arm64", target["wheels"])
         self.assert_invalid(document, locks)
 
-    def test_older_macos_arm64_tag_cannot_replace_native_wheel(self):
+    def test_manylinux_above_support_floor_cannot_replace_native_wheel(self):
         document, locks, _ = valid_contract()
-        target = self.target(document, "darwin-arm64")
-        target["wheel_platform_tags"].append("macosx_10_9_arm64")
-        wheel = self.wheel(document, "darwin-arm64", "pyyaml")
-        wheel["filename"] = "pyyaml-6.0.5-cp314-cp314-macosx_10_9_arm64.whl"
+        target = self.target(document, "linux-arm64")
+        target["wheel_platform_tags"].append("manylinux_2_29_aarch64")
+        wheel = self.wheel(document, "linux-arm64", "pyyaml")
+        wheel["filename"] = "pyyaml-6.0.5-cp314-cp314-manylinux_2_29_aarch64.whl"
         wheel["url"] = (
             "https://files.pythonhosted.org/packages/synthetic/"
             + wheel["filename"])
-        locks["darwin-arm64"] = _lock_text("darwin-arm64", target["wheels"])
+        locks["linux-arm64"] = _lock_text("linux-arm64", target["wheels"])
         self.assert_invalid(document, locks)
 
 

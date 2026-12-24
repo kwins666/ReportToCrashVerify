@@ -28,8 +28,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: darwin-x64
-            os: macos-15-intel
           - target: linux-x64
             os: ubuntu-24.04
     steps:

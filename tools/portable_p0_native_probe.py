@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the P0 portable-runtime probe on a native darwin/linux target.
+"""Run the opt-in P0 portable-runtime probe on a native Linux x64 target.
 
 The workflow/runner downloads only fixed, hash-pinned runtime and wheel inputs
 from packaging/platforms/targets.json into a scratch directory, installs the
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS_FILE = ROOT / "packaging/platforms/targets.json"
 LOCKS_DIR = ROOT / "packaging/runtime/locks"
 SKILL_SOURCE = ROOT / "skills/report-to-crash-verify"
-ALLOWED_TARGETS = ("darwin-x64", "linux-x64")
+ALLOWED_TARGETS = ("linux-x64",)
 SKILL_ENTRIES = (
     "SKILL.md", "LICENSE", "NOTICE", "agents", "config",
     "references", "schemas", "scripts", "templates",
@@ -57,6 +57,8 @@ def sha256_file(path: Path) -> str:
 
 
 def load_target_plan(target_id: str) -> dict[str, Any]:
+    if target_id not in ALLOWED_TARGETS:
+        raise ProbeError(f"target is not enabled for this native x64 probe: {target_id}")
     document = json.loads(TARGETS_FILE.read_text(encoding="utf-8"))
     if document.get("schema_version") != 1:
         raise ProbeError("unsupported targets document schema")

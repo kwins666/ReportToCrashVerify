@@ -97,6 +97,7 @@ def _copy_tree(src: Path, dest: Path, *, rel_base: Path) -> list[str]:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, target)
+            os.chmod(target, 0o644)
             copied.append(rel)
         else:
             raise BuildError(f"source contains a special file: {rel}")
@@ -129,6 +130,7 @@ def _stage_skill(source_root: Path, stage: Path) -> list[str]:
             copied.extend(_copy_tree(src, dest, rel_base=skill_source))
         elif src.is_file():
             shutil.copy2(src, dest)
+            os.chmod(dest, 0o644)
             copied.append(entry)
         else:
             raise BuildError(f"unsupported skill entry: {entry}")

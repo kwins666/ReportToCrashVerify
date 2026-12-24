@@ -126,6 +126,7 @@ class PortableBuildTests(unittest.TestCase):
                 if item["type"] == "file":
                     self.assertEqual(_sha(path.read_bytes()), item["sha256"], item["path"])
                     self.assertEqual(path.stat().st_size, item["size"])
+                    self.assertIn(item["mode"], {"0644", "0755"}, item["path"])
                 else:
                     self.assertTrue(path.is_symlink(), item["path"])
 

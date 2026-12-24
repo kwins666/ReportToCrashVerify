@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -26,6 +29,27 @@ class PortableReleaseWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW.read_text(encoding="utf-8")
         self.workflow = yaml.safe_load(self.text)
+
+    def test_probe_matches_source_version(self):
+        from tools import portable_p0_native_probe as probe
+        source = (probe.SKILL_SOURCE / 'scripts/run_store.py').read_text()
+        version = re.search(r'''^RTC_VERSION = ['"]([^'"]+)''', source, re.M)[1]
+        self.assertEqual(probe.MARKER, f'证据裁决库 v{version}')
+
+    def test_finalize_checks_exact_linux_pair(self):
+        steps = self.workflow['jobs']['finalize']['steps']
+        script = next(s['run'] for s in steps if 'sha256sum -c' in s.get('run', ''))
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / 'dist'
+            dist.mkdir()
+            for target in ('linux-arm64', 'linux-x64'):
+                (dist / f'rtc-0.5.0-rc.1-{target}.tar.gz').touch()
+            subprocess.run(['git', 'init', '-q'], cwd=tmp, check=True)
+            result = subprocess.run(['bash', '-c', 'python3() { echo "$@"; };\n' + script],
+                                    cwd=tmp, env={**os.environ, 'RTC_VERSION': '0.5.0-rc.1'}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for target in ('linux-arm64', 'linux-x64'):
+                self.assertIn(f'--target {target} --version 0.5.0-rc.1', result.stdout)
 
     def test_supported_linux_targets_only_and_no_macos_or_windows(self):
         matrix = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]

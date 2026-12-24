@@ -8,6 +8,7 @@ on:
         required: true
         type: string
   push:
+    branches: ['feature/v0.5.0-portable']
     tags:
       - 'v0.5.0-rc.*'
       - 'v0.5.0'
@@ -21,6 +22,9 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[portable-rc.1]')
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     name: Portable build / ${{ matrix.target }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
@@ -44,20 +48,19 @@ jobs:
         with:
           python-version: '3.12'
       - name: Validate version and clean source
+        id: version
         env:
-          RTC_VERSION_INPUT: ${{ github.event.inputs.version || github.ref_name }}
+          RTC_VERSION_INPUT: ${{ github.event.inputs.version || (github.ref_type == 'tag' && github.ref_name) || '0.5.0-rc.1' }}
         run: |
           set -euo pipefail
           VERSION="${RTC_VERSION_INPUT#v}"
-          case "$VERSION" in
-            0.5.0|0.5.0-rc.*) ;;
-            *) echo "unsupported portable release version: $VERSION"; exit 1 ;;
-          esac
+          [[ "$VERSION" =~ ^0\.5\.0(-rc\.[1-9][0-9]*)?$ ]]
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             test "v$VERSION" = "$GITHUB_REF_NAME"
           fi
           test -z "$(git status --porcelain)"
           echo "RTC_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Fetch and verify pinned Linux inputs
         env:
           TARGET: ${{ matrix.target }}
@@ -116,22 +119,20 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Create and verify final SHA256SUMS
+        env:
+          RTC_VERSION: ${{ needs.build.outputs.version }}
         run: |
           set -euo pipefail
-          test -z "$(git status --porcelain)"
-          test "$(find dist -maxdepth 1 -name 'rtc-*.tar.gz' -type f | wc -l)" -eq 2
+          test -z "$(git status --porcelain -- . ':!dist')"
+          test "$(find dist -mindepth 1 | wc -l)" -eq 2
+          for target in linux-arm64 linux-x64; do
+            archive="dist/rtc-${RTC_VERSION}-${target}.tar.gz"
+            test -f "$archive" && ! test -L "$archive" || exit 1
+            python3 tools/check_portable_archive.py \
+              --archive "$archive" --target "$target" --version "$RTC_VERSION"
+          done
           (cd dist && LC_ALL=C sha256sum rtc-*.tar.gz > SHA256SUMS)
           (cd dist && sha256sum -c SHA256SUMS)
-          for archive in dist/rtc-*.tar.gz; do
-            base=$(basename "$archive" .tar.gz)
-            target=${base##*-}
-            version=${base#rtc-}
-            version=${version%-"$target"}
-            python3 tools/check_portable_archive.py \
-              --archive "$archive" \
-              --target "$target" \
-              --version "$version"
-          done
       - name: Generate SLSA provenance for final assets
         id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -139,6 +140,7 @@ jobs:
           subject-path: dist/*
       - name: Verify repository, workflow, commit, and hosted-runner binding
         env:
+          GH_TOKEN: ${{ github.token }}
           XDG_CACHE_HOME: ${{ runner.temp }}/gh-cache
         run: |
           set -euo pipefail

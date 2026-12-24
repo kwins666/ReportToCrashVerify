@@ -37,7 +37,8 @@ SKILL_ENTRIES = (
     "SKILL.md", "LICENSE", "NOTICE", "agents", "config",
     "references", "schemas", "scripts", "templates",
 )
-MARKER = "证据裁决库 v0.4.0"
+EXPECTED_VERSION = "0.5.0-rc.1"
+MARKER = f"证据裁决库 v{EXPECTED_VERSION}"
 
 
 class ProbeError(RuntimeError):
@@ -375,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         base = ["--project", str(project), "--output", str(out_dir)]
         init = call("init", ["init", *base])
         run_id = init["run_id"]
-        if not run_id or not init["data"].get("versions", {}).get("rtc") == "0.4.0":
+        if not run_id or init["data"].get("versions", {}).get("rtc") != EXPECTED_VERSION:
             raise ProbeError("init did not record expected versions/run_id")
         status = call("status", ["status", *base, "--run", run_id])
         if status["run_id"] != run_id:

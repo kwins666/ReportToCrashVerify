@@ -2,7 +2,7 @@
 
 2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 范围：实施计划 Task 1 与 Task 2 的 P0 试验，不改产品代码。
 
-**P0 总判定：`BLOCKED`，尚未通过。** 四个目标的运行时与依赖输入锁定已实测；纯数据契约校验经过独立复核和加固。原生/容器探针已在 **`darwin-arm64`** 和 **`linux-arm64`** 上以一次性暂存树完成（探测通过，Linux ARM64 在 `--network none` 容器内），**`darwin-x64`、`linux-x64` 尚未原生执行**；按正式锁安装的 macOS ARM64 与 Linux ARM64 探索性暂存树通过核心流程，但不是最终发行包。四个上游 runtime 的 provenance/Release 关联已实测通过，但本项目最终制品证明、immutable release、macOS 签名/公证、完整第三方告知、真实宿主验收仍不满足。**不得据此进入 P1、称 P0 已完成或准备正式发布。**
+**P0 总判定：`BLOCKED`，尚未通过。** 四个目标的运行时与依赖输入锁定已实测；纯数据契约校验经过独立复核和加固。补充原生 runner 后，四个目标均已有一次性暂存树的原生探针通过记录：`darwin-arm64`（本机探索性）、`linux-arm64`（`--network none` 容器）、`darwin-x64`（GitHub `macos-15-intel`）、`linux-x64`（GitHub `ubuntu-24.04`，§8.3）。它们都不等于最终允许清单发行包或真实宿主验收；最低 macOS/glibc 环境、x64 的 OS 级断网、最终包/`bin/rtc`、真实宿主发现仍未完成。四个上游 runtime 的 provenance/Release 关联已实测通过；本项目最终制品证明、immutable release、macOS 签名/公证、完整第三方告知仍不满足。**不得据此进入 P1、称 P0 已完成或准备正式发布。**
 
 ## 1. 固定运行时来源与摘要
 
@@ -55,7 +55,7 @@
 
 `typing-extensions` 的 marker 为 `python_version < '3.13'`，在目标 3.14 下不生效；未启用 `jsonschema[format]` 等 extras。四目标完整文件名、URL、大小、摘要与许可字段均在 `targets.json` 和锁文件中。
 
-每份锁是 pip requirements 文本：`# target: <id>` 加六行精确 `name==version --hash=sha256:...`，没有未哈希/未固定行，不含 pip。已对四目标分别做隔离 `pip install --dry-run --ignore-installed --no-index --require-hashes --find-links <wheel-dir> --platform <tag> --python-version 3.14 --implementation cp --abi cp314 --target <temp> -r <lock>`，均只解析出上述六包；将 `linux-x64` 锁中 `attrs` 哈希改一位后 pip 退出 1 并报 `THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENT FILE`。这只证明锁定/解析和哈希约束，不代表三目标原生运行时已安装或加载。
+每份锁是 pip requirements 文本：`# target: <id>` 加六行精确 `name==version --hash=sha256:...`，没有未哈希/未固定行，不含 pip。已对四目标分别做隔离 `pip install --dry-run --ignore-installed --no-index --require-hashes --find-links <wheel-dir> --platform <tag> --python-version 3.14 --implementation cp --abi cp314 --target <temp> -r <lock>`，均只解析出上述六包；将 `linux-x64` 锁中 `attrs` 哈希改一位后 pip 退出 1 并报 `THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENT FILE`。这只证明锁定/解析和哈希约束，不代表最终包或真实宿主已安装/加载；四目标的一次性原生/容器探针见 §8。
 
 **真实 `darwin-arm64` 按锁安装（本轮新增）：** 在一次性暂存树中，用真实包内解释器的 pip 执行 `--no-index --only-binary=:all: --require-hashes --no-compile --find-links <arm64-wheel-dir> --target runtime/python/lib/python3.14/site-packages -r packaging/runtime/locks/darwin-arm64.txt`，成功安装上述六包；包内解释器导入 `jsonschema`、`yaml`、`rpds` 成功（3.14.11 arm64）。随后用探针跑无效参数（exit 2 / `BAD_ARGUMENTS`）、`init`、`status`、两次中文 `report`（第二次 `changed=false`）、`validate`（valid，无错误），stderr 为空、外部 cwd 未被写入。产物位于外部 `/tmp` 研究区，未进入仓库；不是最终发行包，也不是三回路的替代证据。
 
@@ -91,7 +91,7 @@
 - 模块来源探测：30 个应用脚本模块中 29 个可从独立树导入；`scripts/execution_jobs.py` 因无条件 `from tools.controller...` 报 `ModuleNotFoundError: No module named 'tools'`。它不在正常 CLI 路径中，但被测试和 `tools/controller/local_runtime.py:320` 使用；P1 必须明确排除控制器/开发模块或改为受控可选导入。不能声称全部 30 个脚本独立可用。
 - 马赫-O 审计：72 个 Mach-O 全部 ad-hoc/linker-signed，无 Developer ID/TeamIdentifier；`codesign --verify --strict` 与 deep 校验通过；`spctl -a` 拒绝。除 `_tkinter` 使用包内 `@rpath` 的 tcl 库外，无外部非系统动态库；实际 quarantine 首启为 `NOT_RUN`。
 - **系统级断网：** macOS 的 `sandbox-exec` 不可用（rc 71），所以 Task 2 的 `darwin-arm64` 探针未证明 OS 级断网，属于 `BLOCKED`；补充的 `linux-arm64` 容器采用 `--network none` 并实测 socket `Network is unreachable`（见 §8）。
-- Task 2 当时只有 `darwin-arm64` 执行；`linux-arm64` 已随后在原生 aarch64 容器补证（§8），`darwin-x64`、`linux-x64` 仍为 **NOT_RUN**。未生成允许清单发行包、`bin/rtc`、校验和或 Release 资产，未做真实宿主 Skill 发现或完整业务流程。
+- Task 2 当时只有 `darwin-arm64` 执行；`linux-arm64` 已随后在原生 aarch64 容器补证（§8），`darwin-x64`、`linux-x64` 又经 GitHub 托管原生 runner 补证（§8.3）。四目标均已有一次性暂存探针证据，但未生成允许清单发行包、`bin/rtc`、校验和或 Release 资产，未做真实宿主 Skill 发现或完整业务流程。
 - 本轮最终本地全量回归：**1484 项，1483 通过、1 跳过（macOS 文件系统 NFC/NFD 归一化）、0 失败**（1439 项基线 + 新增 45 项：37 项输入契约 + 8 项探针）。全量回归覆盖代码，但不替代上面逐目标原生/宿主验收。
 
 ## 6. 许可、签名与证明缺口
@@ -105,13 +105,13 @@
 | 目标 | 输入锁定/静态审计 | 原生探针（探索性） | 按锁安装 | 原生 runner | 签名/证明 | P0 |
 |---|---|---|---|---|---|---|
 | `darwin-arm64` | **PASS** | **PASS**（Task 2 探索性；无 OS 级断网证明） | **PASS**（按锁安装到暂存运行时） | NOT_RUN | 上游 provenance **PASS**；当前产物 Gatekeeper **FAIL**（`spctl` rc 3）；发布签名/最终制品证明 **BLOCKED** | **BLOCKED** |
-| `darwin-x64` | **PASS**（静态/跨平台解析） | **NOT_RUN**（无原生 x64 环境） | **NOT_RUN** | NOT_RUN | 上游 provenance **PASS**；未签名/无公证，最终制品证明 **BLOCKED** | **BLOCKED** |
+| `darwin-x64` | **PASS**（静态/跨平台解析） | **PASS**（§8.3：GitHub `macos-15-intel` 原生 x86_64；OS 级断网未施加） | **PASS**（GitHub runner 内按锁离线安装） | **PASS（仅 GitHub runner 标签）** | 上游 provenance **PASS**；未签名/无公证，最终制品证明 **BLOCKED** | **BLOCKED** |
 | `linux-arm64` | **PASS**（静态/跨平台解析） | **PASS**（§8：原生 aarch64、glibc 2.36 容器，`--network none`） | **PASS**（容器内按锁离线安装） | NOT_RUN | 上游 provenance **PASS**；最终制品证明 **BLOCKED** | **BLOCKED** |
-| `linux-x64` | **PASS**（静态/跨平台解析） | **NOT_RUN**（无原生 x64 环境） | **NOT_RUN** | NOT_RUN | 上游 provenance **PASS**；最终制品证明 **BLOCKED** | **BLOCKED** |
+| `linux-x64` | **PASS**（静态/跨平台解析） | **PASS**（§8.3：GitHub `ubuntu-24.04` 原生 x86_64；OS 级断网未施加） | **PASS**（GitHub runner 内按锁离线安装） | **PASS（仅 GitHub runner 标签）** | 上游 provenance **PASS**；最终制品证明 **BLOCKED** | **BLOCKED** |
 
-**Task 1 输入契约与锁已交付并通过复核/加固；Task 2 补证后 `darwin-arm64`、`linux-arm64` 探索性通过，两个 x64 目标仍 NOT_RUN，P0 必须保持 BLOCKED。** 进入 P1 前还需：
+**Task 1 输入契约与锁已交付并通过复核/加固；四目标均已有一次性原生/容器探针通过记录（环境、隔离级别与限制见 §8），P0 仍须保持 BLOCKED。** 进入 P1 前还需：
 
-1. 在 `darwin-x64`、`linux-x64` 原生环境（或经批准的 GitHub 托管原生 runner 工作流，需单独推送/运行授权）补做按锁安装、探针与核心流程；另验证最低 macOS 10.15/11.0 与 glibc 2.17 环境，而非只在当前较高版本 OS 测试。
+1. 在最低 macOS 10.15/11.0 与 glibc 2.17 环境验证；当前 `macos-15-intel`、`ubuntu-24.04` 与容器 Debian 12 均高于最低版本。并补 x64 的 OS 级断网证据（当前仅 Linux ARM64 容器有 `--network none`）。
 2. 完成最终允许清单构建与 `bin/rtc`；处理 `execution_jobs` 控制器模块边界与跨平台大小写归档审计；在四目标上验证实际 runner 与真实宿主。
 3. 按 [发布信任方案](portable-release-trust-v0.5.md) 决定并落实 macOS 正式分发格式与 Developer ID 签名/公证/Gatekeeper 验收；取得 Apple 凭证前 macOS 正式发布保持 BLOCKED。决定 PyYAML provenance 缺口、启用/验证 immutable release，并在最终资产上生成/验证 attestation 与 `SHA256SUMS`。
 4. 按 [许可方案](portable-licensing-v0.5.md) 在 P1 构建中实现许可生成器、补入固定上游 25 份文本并完成生成/对账；正式发布前由负责人/法律顾问复核。不要用 `metadata_ready` 代替真实 P0 门禁。
@@ -128,10 +128,23 @@
 - OS 级断网：尝试连接 `1.1.1.1:443` 与 `192.0.2.1:9`，均为 `OSError: [Errno 101] Network is unreachable`。
 - 探针：无效参数 exit 2 / `BAD_ARGUMENTS`；run `20261224-062352` 的 `init/status/report --locale zh-CN/validate` 全成功，`versions.rtc == versions.skill == "0.4.0"`、27 项 `validate` 检查通过、无错误；中文 HTML 1,659 B，SHA-256 `d6f5717b47c3a737899e67ae5c29896117eb9acf03b612637b3ab88637a0ed55`，再次 `report` 返回 `changed=false`。
 - 整树迁移到含中文/空格路径后读取同一运行成功；`validate` 与产物摘要不变。程序树和外部 cwd 只读时新建 run `20261224-062353` 成功，程序树 5,774 条目前后完全一致、未新增缓存；只读输出 `init` 返回 exit 4 / `IO_ERROR`、无写入、未回退系统 Python。
-- 状态：`linux-arm64` 容器原生探针 **PASS（仅此环境）**；最终发行包、`bin/rtc`、原生 runner、glibc 2.17、真实宿主均为 `NOT_RUN`。`darwin-x64`、`linux-x64` 因本机无可用原生 x64 环境（`arch -x86_64` 报 `Bad CPU type in executable`，容器 VM 为 aarch64）保持 `NOT_RUN`，未使用 Rosetta/QEMU 模拟结果冒充原生。
+- 状态：`linux-arm64` 容器原生探针 **PASS（仅此环境）**；最终发行包、`bin/rtc`、原生 GitHub runner、glibc 2.17、真实宿主均为 `NOT_RUN`。本机当时无可用原生 x64 环境（`arch -x86_64` 报 `Bad CPU type in executable`，容器 VM 为 aarch64），未使用 Rosetta/QEMU 模拟结果冒充原生；随后经授权用 GitHub 托管原生 x64 runner 补证，见 §8.3。
 
 ### 8.2 方案落盘与仍待决定
 
 - 发布信任：上游 provenance/Release 关联已实测；macOS 推荐 Developer ID + 签名/公证/装订 DMG 路线，需用户批准格式变化并提供 Apple 凭证；最终制品 attestation、immutable release、PyYAML 4 wheel 无 provenance 的取舍仍待处理和验收。详见 [portable-release-trust-v0.5.md](portable-release-trust-v0.5.md)。
 - 第三方许可：完成固定上游 25 份文本与归档/pip/wheel 许可盘点；推荐 54 文件镜像和构建时生成/对账方案，需负责人/法律顾问复核且在 P1 中实现。详见 [portable-licensing-v0.5.md](portable-licensing-v0.5.md)。
-- **复审结论：仍是 BLOCKED。** 主要剩余为：两个 x64 目标原生运行；最小 OS/glibc 环境；最终允许清单包、`bin/rtc` 与真实宿主验收；Apple 签名/公证路线与凭证；最终 artifact/Release attestation 与 immutable release；许可生成器与法务复核。不得提前进入 P1。
+- **复审结论：仍是 BLOCKED。** §8.3 补证后四目标均已有原生/容器探针证据；主要剩余为：最低 macOS/glibc 环境与 x64 的 OS 级断网；最终允许清单包、`bin/rtc` 与真实宿主验收；Apple 签名/公证路线与凭证；最终 artifact/Release attestation 与 immutable release；完整第三方告知与法务复核。不得提前进入 P1。
+
+### 8.3 原生 x64 GitHub runner 补证（2026-12-24）
+
+用户授权临时推送 `feature/v0.5.0-portable` 与工作流后，GitHub Actions 运行 [51530442021](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51530442021) 于提交 `b9c77c322b6edf3d99f45235eab62e0f2a562ba9`；两个 GitHub 托管原生任务均成功：
+
+| 目标 | GitHub runner | 实际主机 / 运行时 | 原生探针结果 | 证据摘要 |
+|---|---|---|---|---|
+| `darwin-x64` | `macos-15-intel` | `darwin/x86_64`；包内 CPython 3.14.11 x86_64；`yaml_with_libyaml=true` | 运行时/六 wheel 下载校验 → 按锁安装 rc=0/stderr 空 → `--invalid-portable-probe` rc=2 → `init/status/report zh-CN/validate`（27 项）→ 迁移后复用 → 只读程序树+cwd 新运行 → 只读输出 exit 4/`IO_ERROR`，均通过 | run `20261224-065219`，中文 HTML 1,659 B，SHA-256 `7c7bca73…85dc1e`；只读新 run `20261224-065233`，程序树 2,225 条不变；evidence JSON SHA-256 `d75179f1113bf684ddc2f03f4ebca85cb40afc6f16b46457e8f2b4c93cde3bad` |
+| `linux-x64` | `ubuntu-24.04` | `linux/x86_64`；包内 CPython 3.14.11 x86_64；`yaml_with_libyaml=true` | 同类下载校验、按锁离线安装、无效参数、完整流程、迁移、只读与失败路径全部通过 | run `20261224-065206`，中文 HTML 1,659 B，SHA-256 `170e17cf…fc8947b`；只读新 run `20261224-065210`，程序树 5,142 条不变；evidence JSON SHA-256 `40db61acb9c360d765d0332c63f7a3895c65ca224643e719f219eb3a7cd53774` |
+
+实现与工作流：[portable_p0_native_probe.py](../tools/portable_p0_native_probe.py)、[portable-p0-native-probe.yml](../.github/workflows/portable-p0-native-probe.yml)；该 workflow 仅 `contents: read`、不写标签/Release、不使用 secrets，输入全部从 `targets.json` 固定 URL/sha256 下载并校验。本案取证工具可重复使用；`b9c77c3` 的 GitHub 托管 runner 结果不是最终发行包的原生证明。
+
+仍未被 x64 CI 覆盖：OS 强制网络隔离（工作流需联网下载固定输入，探针阶段未启用 `network none`/系统沙箱）、最低 macOS 10.15/11.0 或 glibc 2.17；真实宿主 Skill 发现也仍为 NOT_RUN。

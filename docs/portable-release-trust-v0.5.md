@@ -4,6 +4,8 @@
 
 本文区分已经实测的结果、需要用户凭据/授权的事项和尚未执行的步骤。它不修改 P0 当前 `BLOCKED` 结论，也不授权打标签、发布或访问真实钥匙串。
 
+**决策记录（2026-12-24）：** Q3=A — 接受四个 PyYAML cp314 wheel 缺少 PyPI provenance 的缺口，以固定锁哈希、我方最终包 artifact attestation 和最终 `SHA256SUMS`/Release 验证约束，并在发布说明明确记录，不声称 PyYAML provenance 已验证。Q2 尚未确认付费与提供凭证；Apple Developer Program 未购买、未申请证书。原生 x64 环境补证与 P0 总体状态见 [P0 可行性记录 §8.3](portable-feasibility-v0.5.md#83-原生-x64-github-runner-补证2026-12-24)。
+
 ## 1. 已实测：上游运行时 provenance 可以验证
 
 此前 `gh attestation verify` 失败是因为受限环境不能在默认 `~/.cache/gh` 创建 TUF 缓存，不是证明无效。把 `XDG_CACHE_HOME` 指向可写临时目录后，四个固定运行时归档（tag `20261215`、提交 `e71e6429170678ded6b7c5033cb9a71254df6260`）均通过：
@@ -26,7 +28,7 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 ### 1.1 其他来源依赖
 
 - **PyPI wheel provenance：** 2026-12-24 查询 PyPI Integrity API，24 个锁定 wheel 中 **20 个**返回 200（每文件 1 个 provenance bundle）；四个 `PyYAML 6.0.5` cp314 wheel（`darwin-arm64`、`darwin-x64`、`linux-arm64`、`linux-x64`）返回 404，无 provenance。本次仅确认可得性，未做密码学验证（本机无 cosign/sigstore 等工具，未安装）。
-- **待决定：** 接受“锁哈希 + 我方最终包 attestation + 记录 PyYAML 上游 provenance 缺口”，或改从源码构建 PyYAML 并重新锁定/测试。
+- **已决定（Q3=A）：** 接受“锁哈希 + 我方最终包 attestation + 记录 PyYAML 上游 provenance 缺口”；最终发布说明须明确记录，不把 20/24 可得或缺失的 4 个写成已验证。若未来变更该决定，可改从源码构建 PyYAML 并重新锁定/测试。
 - **我方可发布物尚未生成：** 没有最终发行包、`bin/rtc`、`SHA256SUMS` 或本项目 artifact attestation；`v0.4.0` 的 Release `immutable=false` 且 `gh release verify v0.4.0` 失败。v0.5.0 若承诺 Release attestation，须先由管理员启用/确认 immutable releases 并对测试 Release 实测。
 
 ## 2. macOS：签名、公证与 Gatekeeper
@@ -59,6 +61,7 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 - 是否批准 macOS 正式 artifacts 从 tar.gz 改为签名/公证 DMG。
 - Apple Developer Program 账号/Team ID、Developer ID Application 证书与私钥、公证凭证（App Store Connect API key 或 Apple ID app-specific password），通过安全通道提供给受控发布环境，不进入仓库/日志。
 - 或明确选择暂停 macOS 正式发行 / 仅发布未签名预览。
+- **费用（尚未支付/申请）：** Apple Developer Program 为年度收费会员；官方说明为 **US$99/年**，中国大陆 Apple Developer App 页面显示 **¥688/年**（自动续期，按当地币种结算；非营利、合资格教育机构或政府组织可申请费用豁免，个人项目通常不适用）。费用和续期由项目负责人自行决定与购买；本报告不代办。参考 [Apple 注册帮助](https://developer.apple.com/help/account/membership/program-enrollment) 与 [Apple 中国帮助](https://developer.apple.com/cn/help/account/membership/enrolling-in-the-app)。
 
 ## 3. Linux、校验和与推荐发布门禁
 

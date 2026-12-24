@@ -2,7 +2,7 @@
 
 2026-12-24 · 设计评审稿，基线 `v0.4.0`（`3950a82`）。版本方向已确认；本文和[实施计划](plans/2026-12-24-v0.5.0-portable.md)不是实现、联网、安装或发布授权。下文描述目标，不是兼容性声明。
 
-**发布格式待批准（2026-12-24 补证）：** [发布信任方案](portable-release-trust-v0.5.md) 实测 tar.gz 不能被 macOS 公证或 staple（`stapler` rc 66），当前 ad-hoc 运行时被 Gatekeeper `spctl` 拒绝。若保留 macOS 正式“复制即用”承诺，建议批准将 macOS 正式发行格式从 tar.gz 改为 Developer ID 签名、公证并装订的 DMG；该变更需要 Apple Developer 凭证并修改下列设计与 P5/P6 计划。批准前本文仍以 tar.gz 为基线，macOS 正式发布为 BLOCKED。
+**发布格式待批准（2026-12-24 补证）：** [发布信任方案](portable-release-trust-v0.5.md) 实测 tar.gz 不能被 macOS 公证或 staple（`stapler` rc 66），当前 ad-hoc 运行时被 Gatekeeper `spctl` 拒绝。若保留 macOS 正式“复制即用”承诺，建议批准将 macOS 正式发行格式从 tar.gz 改为 Developer ID 签名、公证并装订的 DMG；该变更需要 Apple Developer 凭证及年费（US$99/年；中国大陆官方帮助列 ¥688/年）并修改下列设计与 P5/P6 计划。用户已询问费用，尚未确认付费/提供凭证；批准前本文仍以 tar.gz 为基线，macOS 正式发布为 BLOCKED。原 54 文件许可镜像方案已由用户暂不采用（Q4=B）。
 
 ## 1. 用户承诺与范围
 

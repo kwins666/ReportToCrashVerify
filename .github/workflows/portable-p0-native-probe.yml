@@ -16,15 +16,14 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: portable-p0-${{ matrix.target }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   probe:
     name: Portable P0 / ${{ matrix.target }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    concurrency:
+      group: portable-p0-${{ matrix.target }}-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

@@ -2,7 +2,7 @@
 
 2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 范围：实施计划 Task 1 与 Task 2 的 P0 试验，不改产品代码。
 
-**P0 总判定：`BLOCKED`，尚未通过。** 四个目标的运行时与依赖输入锁定已实测；纯数据契约校验经过独立复核和加固。原生探针目前只在 **`darwin-arm64`** 上以一次性暂存树完成（探测通过），其余三个目标未原生执行；按正式锁安装的 macOS ARM64 探索性暂存树也通过核心流程，但不是最终发行包。签名/公证、来源证明、完整第三方告知、四目标原生运行和真实宿主验收仍不满足。**不得据此进入 P1、称 P0 已完成或准备正式发布。**
+**P0 总判定：`BLOCKED`，尚未通过。** 四个目标的运行时与依赖输入锁定已实测；纯数据契约校验经过独立复核和加固。原生/容器探针已在 **`darwin-arm64`** 和 **`linux-arm64`** 上以一次性暂存树完成（探测通过，Linux ARM64 在 `--network none` 容器内），**`darwin-x64`、`linux-x64` 尚未原生执行**；按正式锁安装的 macOS ARM64 与 Linux ARM64 探索性暂存树通过核心流程，但不是最终发行包。四个上游 runtime 的 provenance/Release 关联已实测通过，但本项目最终制品证明、immutable release、macOS 签名/公证、完整第三方告知、真实宿主验收仍不满足。**不得据此进入 P1、称 P0 已完成或准备正式发布。**
 
 ## 1. 固定运行时来源与摘要
 
@@ -90,29 +90,48 @@
 - 程序树整体只读且外部 cwd 只读时，已有运行可校验，新建运行仍可完成 `init/status/report zh/validate`；程序树 2,225 条目前后无变化、未新增 `__pycache__`（原始归档自带缓存条目，保留未变）。只读输出目录的 `init` 返回 exit 4、`IO_ERROR / filesystem operation failed`、空 stderr、无写入、无回退系统 Python。这些验证只证明当前用户下的只读行为，不是对抗性隔离证明。
 - 模块来源探测：30 个应用脚本模块中 29 个可从独立树导入；`scripts/execution_jobs.py` 因无条件 `from tools.controller...` 报 `ModuleNotFoundError: No module named 'tools'`。它不在正常 CLI 路径中，但被测试和 `tools/controller/local_runtime.py:320` 使用；P1 必须明确排除控制器/开发模块或改为受控可选导入。不能声称全部 30 个脚本独立可用。
 - 马赫-O 审计：72 个 Mach-O 全部 ad-hoc/linker-signed，无 Developer ID/TeamIdentifier；`codesign --verify --strict` 与 deep 校验通过；`spctl -a` 拒绝。除 `_tkinter` 使用包内 `@rpath` 的 tcl 库外，无外部非系统动态库；实际 quarantine 首启为 `NOT_RUN`。
-- **系统级断网未验证（BLOCKED）：** `/usr/bin/sandbox-exec` 返回 `sandbox_apply: Operation not permitted`（rc 71）；空 PATH/无外网依赖的本地运行不能替代网络隔离证明。未做网络系统调用级审计。
-- 只有 `darwin-arm64` 执行；`darwin-x64`、`linux-arm64`、`linux-x64` 原生探针均为 **NOT_RUN**。未生成允许清单发行包、`bin/rtc`、校验和或 Release 资产，未做真实宿主 Skill 发现或完整业务流程。
+- **系统级断网：** macOS 的 `sandbox-exec` 不可用（rc 71），所以 Task 2 的 `darwin-arm64` 探针未证明 OS 级断网，属于 `BLOCKED`；补充的 `linux-arm64` 容器采用 `--network none` 并实测 socket `Network is unreachable`（见 §8）。
+- Task 2 当时只有 `darwin-arm64` 执行；`linux-arm64` 已随后在原生 aarch64 容器补证（§8），`darwin-x64`、`linux-x64` 仍为 **NOT_RUN**。未生成允许清单发行包、`bin/rtc`、校验和或 Release 资产，未做真实宿主 Skill 发现或完整业务流程。
 - 本轮最终本地全量回归：**1484 项，1483 通过、1 跳过（macOS 文件系统 NFC/NFD 归一化）、0 失败**（1439 项基线 + 新增 45 项：37 项输入契约 + 8 项探针）。全量回归覆盖代码，但不替代上面逐目标原生/宿主验收。
 
 ## 6. 许可、签名与证明缺口
 
-- **第三方告知未完成：** 原始归档按 basename 匹配有 43 个许可/署名类文件（含 4 个 `LICENSE.APACHE`/`LICENSE.BSD` 变体与 1 个 `AUTHORS.txt`，纯 `LICENSE`/`LICENSE.txt`/`LICENSE.md`/`COPYING` 为 38 个）；最终暂存运行时按排除 AUTHORS 的口径有 48 个许可类文件（1 个 CPython 标准库 + 47 个 site-packages；确切 basename 标准集为 44 个，另有 4 个变体）。早期“44 个”口径已纠正为不同统计集合，不能作为完整许可清单。`third_party_notices_complete` 四目标均为 `false`；需要从固定上游提交与 wheel 组装发行告知，移除 pip 时还要重新核对。
-- **macOS 签名/公证：** 当前运行时 ad-hoc/未签名，`spctl` 拒绝；项目需决定使用何种 Developer ID/公证策略或明确用户操作流程，并实测 quarantine 首启。不得宣称已签名/公证或已通过 Gatekeeper。
-- **来源证明：** GitHub API 对四个 runtime digest 各列 2 条 attestation；`gh attestation verify ...` 因 `no valid Sigstore verifiers could be initialized` 未能完成密码学验证。wheel 仅核对 PyPI JSON 的哈希/大小/许可元数据，未另行验证发布者证明。最终构建必须重新获取并验证。
+- **第三方告知未完成（方案见 [许可方案](portable-licensing-v0.5.md)）：** 原始归档按 basename 匹配有 43 个许可/署名类文件（42 个许可文本 + `AUTHORS.txt`；精确 basename 许可 38 个，另有 4 个 `LICENSE.APACHE`/`LICENSE.BSD` 变体）；`darwin-arm64` 按锁安装后的暂存运行时实测为 49 个（48 许可文本 + `AUTHORS.txt`；精确 basename 44 个）。固定上游提交另有 **25 个根 `LICENSE*`、158,924 B，归档未包含**，需补入。推荐镜像 54 文件 / 254,567 B；`third_party_notices_complete` 仍为 `false`，Berkeley DB、MPL-2.0、CPython 两份不同文本、pip 裁剪等需负责人/法务复核，非法律保证。
+- **macOS 签名/公证（方案见 [发布信任方案](portable-release-trust-v0.5.md)）：** 当前运行时 ad-hoc/未签名，`spctl` 拒绝；本机 0 个签名身份。tar.gz 不能被公证或 staple；推荐正式方案为 Developer ID 签名全部 Mach-O + 公证/装订 DMG + 真实浏览器 quarantine 首启验收，但需要 Apple Developer 凭证并批准将 macOS 正式发行格式从 tar.gz 改为 DMG。当前 macOS 正式发布 **BLOCKED**；未签名/未公证预览不得称为正式稳定包。
+- **来源证明（详见 [发布信任方案](portable-release-trust-v0.5.md)）：** 之前 `gh attestation verify` 失败是受限缓存目录不可写；将 `XDG_CACHE_HOME` 指向可写临时目录后，四个上游 runtime 的 SLSA provenance 与 `gh release verify-asset` 均 **PASS（4/4）**；上游证明含 `self-hosted` runner 属性，不能把 `--deny-self-hosted-runners` 套给上游。PyPI Integrity API 查询 24 个 wheel 中 20 个有 provenance 可得、4 个 PyYAML cp314 wheel 为 404（未做密码学验证）。本项目最终资产的 attestation、immutable release（v0.4.0 当前 `immutable=false`）和最终 `SHA256SUMS` 尚未生成，仍 **BLOCKED**。
 
 ## 7. P0 状态总表与下一步
 
 | 目标 | 输入锁定/静态审计 | 原生探针（探索性） | 按锁安装 | 原生 runner | 签名/证明 | P0 |
 |---|---|---|---|---|---|---|
-| `darwin-arm64` | **PASS** | **PASS**（暂存副本，在线临时依赖 + 按锁安装各一轮） | **PASS**（仅按锁安装到暂存运行时） | NOT_RUN | 当前产物 Gatekeeper **FAIL**（`spctl` rc 3）；发布签名/证明 **BLOCKED** | **BLOCKED** |
-| `darwin-x64` | **PASS**（静态/跨平台解析） | **NOT_RUN** | **NOT_RUN** | NOT_RUN | **BLOCKED**（未签名/无公证） | **BLOCKED** |
-| `linux-arm64` | **PASS**（静态/跨平台解析） | **NOT_RUN** | **NOT_RUN** | NOT_RUN | **BLOCKED**（证明未验证） | **BLOCKED** |
-| `linux-x64` | **PASS**（静态/跨平台解析） | **NOT_RUN** | **NOT_RUN** | NOT_RUN | **BLOCKED**（证明未验证） | **BLOCKED** |
+| `darwin-arm64` | **PASS** | **PASS**（Task 2 探索性；无 OS 级断网证明） | **PASS**（按锁安装到暂存运行时） | NOT_RUN | 上游 provenance **PASS**；当前产物 Gatekeeper **FAIL**（`spctl` rc 3）；发布签名/最终制品证明 **BLOCKED** | **BLOCKED** |
+| `darwin-x64` | **PASS**（静态/跨平台解析） | **NOT_RUN**（无原生 x64 环境） | **NOT_RUN** | NOT_RUN | 上游 provenance **PASS**；未签名/无公证，最终制品证明 **BLOCKED** | **BLOCKED** |
+| `linux-arm64` | **PASS**（静态/跨平台解析） | **PASS**（§8：原生 aarch64、glibc 2.36 容器，`--network none`） | **PASS**（容器内按锁离线安装） | NOT_RUN | 上游 provenance **PASS**；最终制品证明 **BLOCKED** | **BLOCKED** |
+| `linux-x64` | **PASS**（静态/跨平台解析） | **NOT_RUN**（无原生 x64 环境） | **NOT_RUN** | NOT_RUN | 上游 provenance **PASS**；最终制品证明 **BLOCKED** | **BLOCKED** |
 
-**Task 1 输入契约与锁已交付并通过复核/加固；Task 2 仅 `darwin-arm64` 探索性通过，P0 必须保持 BLOCKED。** 进入 P1 前还需：
+**Task 1 输入契约与锁已交付并通过复核/加固；Task 2 补证后 `darwin-arm64`、`linux-arm64` 探索性通过，两个 x64 目标仍 NOT_RUN，P0 必须保持 BLOCKED。** 进入 P1 前还需：
 
-1. 在全部四个原生目标上（或经批准的可信原生环境）用最终暂存构建、按锁安装并执行探针/核心流程；记录真实 OS/架构、最低版本、失败与未测项。
+1. 在 `darwin-x64`、`linux-x64` 原生环境（或经批准的 GitHub 托管原生 runner 工作流，需单独推送/运行授权）补做按锁安装、探针与核心流程；另验证最低 macOS 10.15/11.0 与 glibc 2.17 环境，而非只在当前较高版本 OS 测试。
 2. 完成最终允许清单构建与 `bin/rtc`；处理 `execution_jobs` 控制器模块边界与跨平台大小写归档审计；在四目标上验证实际 runner 与真实宿主。
-3. 决定并落实 macOS 签名/公证与 Gatekeeper 用户流程；完成来源证明的密码学校验和第三方许可告知；不要用 `metadata_ready` 代替真实 P0 门禁。
+3. 按 [发布信任方案](portable-release-trust-v0.5.md) 决定并落实 macOS 正式分发格式与 Developer ID 签名/公证/Gatekeeper 验收；取得 Apple 凭证前 macOS 正式发布保持 BLOCKED。决定 PyYAML provenance 缺口、启用/验证 immutable release，并在最终资产上生成/验证 attestation 与 `SHA256SUMS`。
+4. 按 [许可方案](portable-licensing-v0.5.md) 在 P1 构建中实现许可生成器、补入固定上游 25 份文本并完成生成/对账；正式发布前由负责人/法律顾问复核。不要用 `metadata_ready` 代替真实 P0 门禁。
 
 在这些完成前，不得将 P0 标为通过、进入 P1 或对外宣称 `v0.5.0` 可移植运行已证实。
+
+## 8. P0 补证（2026-12-24 晚）：Linux ARM64 原生容器与方案评审
+
+### 8.1 `linux-arm64` 原生容器实测（一次性暂存，不是最终发行包）
+
+- 环境：macOS 26.4 ARM64 宿主上的 Colima aarch64 VM，Docker 29.5.2，Linux 内核 6.8.0-117-generic；固定镜像 `debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c`（arm64）。Debian 12、glibc **2.36**；容器内无系统 Python/pip/uv/curl/wget。
+- 容器：`--platform linux/arm64 --network none --read-only --user 501:20`，仅 tmpfs `/work`、`/tmp`；不挂载真实 HOME、仓库或 Docker socket。这不是最低 glibc 2.17 环境或真实 GitHub runner 的验证。
+- 输入：固定 runtime 归档 sha256 `5426f31a…1805c`、Skill 源副本、`linux-arm64.txt` 锁和六个 wheel；用包内 pip 以 `--no-index --only-binary=:all: --require-hashes --no-compile --find-links ... --target ... -r lock` 安装，**rc=0，stderr 0 B**。导入 `jsonschema`、`yaml`、`rpds` 成功，`yaml.__with_libyaml__ == True`；原生扩展为 AArch64 ELF，仅链接系统 glibc 基础库。
+- OS 级断网：尝试连接 `1.1.1.1:443` 与 `192.0.2.1:9`，均为 `OSError: [Errno 101] Network is unreachable`。
+- 探针：无效参数 exit 2 / `BAD_ARGUMENTS`；run `20261224-062352` 的 `init/status/report --locale zh-CN/validate` 全成功，`versions.rtc == versions.skill == "0.4.0"`、27 项 `validate` 检查通过、无错误；中文 HTML 1,659 B，SHA-256 `d6f5717b47c3a737899e67ae5c29896117eb9acf03b612637b3ab88637a0ed55`，再次 `report` 返回 `changed=false`。
+- 整树迁移到含中文/空格路径后读取同一运行成功；`validate` 与产物摘要不变。程序树和外部 cwd 只读时新建 run `20261224-062353` 成功，程序树 5,774 条目前后完全一致、未新增缓存；只读输出 `init` 返回 exit 4 / `IO_ERROR`、无写入、未回退系统 Python。
+- 状态：`linux-arm64` 容器原生探针 **PASS（仅此环境）**；最终发行包、`bin/rtc`、原生 runner、glibc 2.17、真实宿主均为 `NOT_RUN`。`darwin-x64`、`linux-x64` 因本机无可用原生 x64 环境（`arch -x86_64` 报 `Bad CPU type in executable`，容器 VM 为 aarch64）保持 `NOT_RUN`，未使用 Rosetta/QEMU 模拟结果冒充原生。
+
+### 8.2 方案落盘与仍待决定
+
+- 发布信任：上游 provenance/Release 关联已实测；macOS 推荐 Developer ID + 签名/公证/装订 DMG 路线，需用户批准格式变化并提供 Apple 凭证；最终制品 attestation、immutable release、PyYAML 4 wheel 无 provenance 的取舍仍待处理和验收。详见 [portable-release-trust-v0.5.md](portable-release-trust-v0.5.md)。
+- 第三方许可：完成固定上游 25 份文本与归档/pip/wheel 许可盘点；推荐 54 文件镜像和构建时生成/对账方案，需负责人/法律顾问复核且在 P1 中实现。详见 [portable-licensing-v0.5.md](portable-licensing-v0.5.md)。
+- **复审结论：仍是 BLOCKED。** 主要剩余为：两个 x64 目标原生运行；最小 OS/glibc 环境；最终允许清单包、`bin/rtc` 与真实宿主验收；Apple 签名/公证路线与凭证；最终 artifact/Release attestation 与 immutable release；许可生成器与法务复核。不得提前进入 P1。

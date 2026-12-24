@@ -4,6 +4,18 @@
 
 The v0.3 and v0.4 headings group changes since `v0.2.0` by development milestone.
 
+## v0.5.0-rc.1 — Unreleased
+
+- Linux ARM64 and x64 portable archives target glibc 2.28 or newer. Each
+  ships a relocatable launcher, CPython 3.14.11, locked packages and notices.
+  No macOS prebuilt archive, Windows or musl support in this candidate.
+- Shorter Skill entry, bilingual guides and error explanations. New runs
+  record `0.5.0-rc.1`; existing run versions and legacy ownership are preserved.
+- Offline by default. The optional source-side preflight can query stable
+  releases on request; it never installs or replaces a package.
+- See [candidate notes](docs/release-v0.5.md) for test scope, pending host
+  acceptance, verification requirements and the PyYAML provenance gap.
+
 ## v0.4.0 — 2026-12-23
 
 ### Version compatibility

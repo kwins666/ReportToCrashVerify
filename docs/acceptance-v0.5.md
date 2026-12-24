@@ -1,6 +1,6 @@
 # v0.5.0-rc.1 本地阶段验收与未完成门禁
 
-2026-12-24 · 分支 `feature/v0.5.0-portable` · 状态：**§1–3 为历史本地记录，§4 为 Gate 2 分支实测；尚未发布。**
+2026-12-24 · 分支 `feature/v0.5.0-portable` · 状态：**§1–3 为历史本地记录，§4–6 为 Gate 2 分支实测；DSH 对话尚未通过，尚未发布。**
 
 本文记录本地可复验结果，不替代 GitHub 托管原生 runner 的最终构建、attestation、immutable Release、DSH 真实宿主或项目负责人/法务对许可告知的复核。
 
@@ -50,17 +50,37 @@
 
 用新 [实包验收脚本](../tools/portable_smoke.py) 在原生 ARM64 对上述下载包复验：Rocky 8 镜像索引 `sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732`，内核 `6.8.0-117-generic`，glibc 2.28，无系统 Python/pip/uv，禁网、只读根、非 root。16 次调用全部符合预期，包含迁移、中文报告、只读树与失败路径。改用 `pipefail` 和排序 tar（忽略 mtime）比较非空快照，程序树 `2a25502a…75cf9`、输出树 `12475360…262ba` 前后一致。两架构解包后均通过离线更新预检；这不代表执行了 x64 包。新增 CI 实包步骤尚未在远端执行。
 
-## 5. 尚未满足的发布门禁
+## 5. Gate 2：原生双架构实包（`66591585d95dd4f6e236affe2acbbc42398ad995`）
+
+[构建与实包验收](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51575079425)在 ARM64 与 x64 托管 runner 分别运行同一固定 Rocky 8 镜像索引。两端均为内核 `7.0.0-1020-azure`、glibc 2.28，非 root、禁网、只读根，无系统 Python/pip/uv。每端 16 次 CLI 调用均符合预期，包含 27 项校验、中文报告幂等、移动后数据不变、只读程序树新运行与只读输出 `IO_ERROR`。两端的程序树和输出树快照均非空且比对通过。
+
+| 目标 / 实测机器 | 字节 | SHA-256 |
+|---|---:|---|
+| linux-arm64 / aarch64 | 53,777,513 | `a0509934a0d5680e2f064aac9081666e025bc7299442a003b39e6cb9cd44a4d4` |
+| linux-x64 / x86_64 | 68,981,013 | `ea795a8104650b93544b2d6c1502bd6d623dea67c2f4f5a08af6a92727eeb48b` |
+
+[离线回归](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51575079465)：Ubuntu Python 3.11 与 3.14 各 1,579 项，均通过，分别跳过 2 项。下载 Actions 制品 `17764390484` 后复核了两包摘要和[两包及 SHA256SUMS 的 SLSA 证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86325155)。不等同于已发布资产。
+
+## 6. 隔离 Linux DSH：发现与移动通过，对话阻塞
+
+使用 §5 的 ARM64 下载包。官方 npm `@deepseek-ai/dsh@0.3.0-rc.5`，Node 24.24.0，Linux ARM64 Debian bookworm。安装时禁用 npm 生命周期脚本，测试时使用独立容器、普通用户、只读根、断网、临时 HOME 与 DSH_HOME，不挂载个人配置。真实 `sdk` profile 通过 `runProfile` 启动，使用 `ctx.skills.snapshot` 和 `ctx.skills.get`；保持 SDK 输入通道打开至每次取证结束，各次正常退出。不是模拟注册表。
+
+1. 解包至用户 Skills 目录后，仅一个 `filesystem / user-dsh` 命中，用户和模型调用标志均为 true。取得的正文包含 `bin/rtc`。
+2. 测试驱动从注册表返回的 `resourceBase.path` **直接**调用 `bin/rtc`，并非模型调度。空白项目 `init/status/report --locale zh-CN/validate` 通过，运行 `20261224-120136`，校验 27 项。
+3. 移动整个目录到项目 `.dsh/skills`，重新启动 profile，唯一命中变为 `project-dsh`，正文 SHA-256 仍为 `922e31988c2a610a3eb884f24efe3afe6719cc9f312fa5b3491d6a5830605e7e`。复用运行、重复报告 `changed=false`、27 项校验通过。
+4. 将便携目录移出全部扫描根，重启后完整目录中命中数为零。迁移前、迁移后及移出后，输出树排序 tar（忽略 mtime）SHA-256 均为 `395115e3d5b4b5bb47f93d149ac54fbecf8947fabde548e6286ca7fd27d55bc5`。仅证明整目录移除保留外部数据，不代表跨版本升级或热重载通过。
+5. 真实 `headless --json` 中英文状态查询说明请求均退出 1，`MISSING_CREDENTIAL`，未获得模型回答。未接入个人凭证或模拟模型。需单独授权的模型环境，补中英文请求、明确命令和真实模型调度验收；本轮未验证跨版本替换。完整宿主门禁仍阻塞。
+
+## 7. 尚未满足的发布门禁
 
 | 门禁 | 状态 |
 |---|---|
-| `linux-x64` 原生运行（含 glibc 2.28） | **NOT_RUN**（本地无原生 x64；待 P5 runner/P6 验收） |
 | 最终提交的 Linux 双架构构建与独立验证 | 分支通过；正式发布提交须重跑 |
 | 最终资产 SLSA attestation + `SHA256SUMS` 验证 | 分支通过；不得沿用分支摘要作为正式发布摘要 |
 | 启用并验证 immutable releases / `gh release verify` | **BLOCKED**（需仓库管理员启用并 Gate 3 实测） |
-| DSH 真实宿主发现/使用/移动/卸载 | **NOT_RUN**（须隔离 DSH profile/HOME；容器与单元测试不替代） |
+| DSH 真实宿主 | **部分通过**：发现、加载、移动、移出后数据保留通过；模型对话受阻，跨版本升级未测 |
 | Claude Code / Codex 实测 | **NOT_RUN**（仅兼容目标，不称已支持） |
 | 第三方许可告知负责人/法务复核 | **待复核**（生成器/镜像通过不等于法务确认；`third_party_notices_complete=false`） |
 | RC 预发布与 `v0.5.0` 稳定版 | **未创建**（先 rc 后稳定，Gate 2/3 单独确认） |
 
-下一步：经授权推送新增实包验收步骤，补原生 x64 和隔离 Linux DSH 宿主验收。当前 Docker 引擎为 aarch64，本机 macOS 桌面会话不替代 Linux 宿主。PR、合并和发布均须另行授权。
+下一步：完成隔离 Linux DSH 宿主验收及许可复核。当前 Docker 引擎为 aarch64，本机 macOS 桌面会话不替代 Linux 宿主。PR、合并和发布均须另行授权。

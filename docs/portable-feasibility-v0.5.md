@@ -1,8 +1,8 @@
-# v0.5.0 P0 可行性记录：四平台运行时、依赖锁与隔离探针
+# v0.5.0 P0/P1 可行性与 Linux 便携构建记录
 
-2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 范围：实施计划 Task 1 与 Task 2 的 P0 试验，不改产品代码。
+2026-12-24 · 基线 `v0.4.0`（`3950a82`）· §1–§8 为 P0 实测历史（当时四目标范围）；**最终定稿范围已收窄为 Linux ARM64/x64、glibc ≥ 2.28、无 macOS 预构建包，见 §9 与[设计](design-v0.5.md)**。
 
-**P0 总判定：`BLOCKED`，尚未通过。** 四个目标的运行时与依赖输入锁定已实测；纯数据契约校验经过独立复核和加固。补充原生 runner 后，四个目标均已有一次性暂存树的原生探针通过记录：`darwin-arm64`（本机探索性）、`linux-arm64`（`--network none` 容器）、`darwin-x64`（GitHub `macos-15-intel`）、`linux-x64`（GitHub `ubuntu-24.04`，§8.3）。它们都不等于最终允许清单发行包或真实宿主验收；最低 macOS/glibc 环境、x64 的 OS 级断网、最终包/`bin/rtc`、真实宿主发现仍未完成。四个上游 runtime 的 provenance/Release 关联已实测通过；本项目最终制品证明、immutable release、macOS 签名/公证、完整第三方告知仍不满足。**不得据此进入 P1、称 P0 已完成或准备正式发布。**
+**P0 历史结论（当时范围）：`BLOCKED`，尚未通过。** 四个目标的运行时与依赖输入锁定已实测；原生/容器与 GitHub x64 临时探针证据见 §8。该记录保留用于追溯；最终范围缩减后，darwin 的构建输入、签名/公证与预构建主张均退出 v0.5.0。P1 本地实现进展与最新验收状态见 §9；真实宿主验收、最终 attestation/immutable release 等仍在 P5/P6 前保持未完成，不能宣称正式发布就绪。
 
 ## 1. 固定运行时来源与摘要
 
@@ -148,3 +148,38 @@
 实现与工作流：[portable_p0_native_probe.py](../tools/portable_p0_native_probe.py)、[portable-p0-native-probe.yml](../.github/workflows/portable-p0-native-probe.yml)；该 workflow 仅 `contents: read`、不写标签/Release、不使用 secrets，输入全部从 `targets.json` 固定 URL/sha256 下载并校验。本案取证工具可重复使用；`b9c77c3` 的 GitHub 托管 runner 结果不是最终发行包的原生证明。
 
 仍未被 x64 CI 覆盖：OS 强制网络隔离（工作流需联网下载固定输入，探针阶段未启用 `network none`/系统沙箱）、最低 macOS 10.15/11.0 或 glibc 2.17；真实宿主 Skill 发现也仍为 NOT_RUN。
+
+## 9. 最终范围与 P1 Linux 便携构建验收（2026-12-24）
+
+### 9.1 最终决定
+
+- 正式支持仅 `linux-arm64` / `linux-x64`，glibc ≥ **2.28**，不支持 musl/Alpine、Windows；macOS v0.5.0 暂停正式发行（不提供预构建包，仅开发者源码说明，未来可另审恢复）。
+- 发行包每个 Linux 架构一个 `rtc-v0.5.0-rc.1-<target>.tar.gz`，唯一顶层 `report-to-crash-verify/`，内含内置 Python 3.14.11、完整标准库与 pip、锁定六包、`bin/rtc`、精简 SKILL、按需参考页、完整 54 文件许可镜像（254,567 B）与 `portable.json`。
+- 先 `v0.5.0-rc.1` 候选再 `v0.5.0`；最终制品 attestation + immutable release + `SHA256SUMS`；DSH 真实宿主验收为稳定门槛，Claude Code/Codex 未测只作兼容目标。
+- P0 四目标输入中 Darwin 条目/锁已移除（Task 1）；旧 darwin 探针证据只作历史记录，不代表当前支持。
+
+### 9.2 本地构建与原生验收
+
+本地 macOS 默认 APFS 对 Linux terminfo 的大小写冲突无法直接解包，故在原生 Linux ARM64 Docker 容器内运行纯标准库构建器（Python 3.11.2），源码挂载只读、固定 runtime/wheels 经校验后只写入容器临时文件系统：
+
+| 目标 | 本地产物 | 结果 |
+|---|---|---|
+| `linux-arm64` | `rtc-0.5.0-rc.1-linux-arm64.tar.gz`，53,777,326 B，sha256 `29131280625a52824bd3da15633e3a616fb9e7e86cfbf00138420b2f7826591d`（dirty 工作树临时构建，source_clean=false） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；后续同版本真实最终包测试见下 |
+| `linux-x64` | `rtc-0.5.0-rc.1-linux-x64.tar.gz`，68,980,460 B，sha256 `489eb570795a4aaa703e00b5b4dc99c37cdac549b8250a1f04e7017d2fb6aee6`（dirty 工作树临时构建，source_clean=false） | 归档成员 4,944；许可 54/254,567 B；独立归档检查器通过；本机无原生 x64，未在原生环境运行 |
+
+上述为未提交工作树临时构建，仅作 P1 工程验证；最终发布必须从 clean commit 重新构建并由 P5/P6 验收，不能将上述摘要当作最终 Release 摘要。
+
+**ARM64 真实最终包（暂存树）验证：**
+
+- 在 Debian 12 bookworm（glibc 2.36）容器内直接用最终 `bin/rtc`：无效参数 exit 2/`BAD_ARGUMENTS`；`init/status/report --locale zh-CN/validate` 通过（27 项）；中文 HTML 含 `证据裁决库 v0.5.0-rc.1`；整树迁移至中文/空格路径后同一运行摘要不变、`changed=false`；程序树/外部 cwd 只读时新建运行通过，程序树 5,232 条目不变；只读输出目录 exit 4/`IO_ERROR`、无写入、未回退系统 Python。
+- 同一最终包复制到 **Rocky Linux 8.10** 原生 ARM64 容器（`--network none`、`--read-only`、无系统 Python/pip/uv、glibc **2.28**），通过同一组 `bin/rtc` 流程：无效参数、核心/中文报告、迁移复用、只读程序树+cwd、只读输出失败；中文 HTML SHA-256 `3a28333b456c1a17ac66f13b25ee9cc933a7ce6779b9b77e97b34ddf0d935b03`。这实测了 glibc 2.28 产品支持底线与 OS 级断网（仅 ARM64 本次；x64 待 P5/P6 原生 runner）。
+- 许可生成器真实输出 54 files / 254,567 B / 52 unique hashes；固定上游 25 文本入仓且逐字哈希验证，无格式化改写（其中两份原文本末尾空行由 git whitespace 检查排除，不改内容）。
+- P1 构建/许可/启动器/文档等聚焦测试均通过；全量最终结果在提交后重新执行记录。
+
+### 9.3 尚未完成（不得跳过）
+
+1. P5 `release-build.yml` 实际在 Linux ARM64/x64 GitHub 托管 runner 上构建、独立归档检查、生成/验证 attestation 与最终 `SHA256SUMS`（workflow 已写但未推送执行）。
+2. P6 干净提交的最终两架构归档；`linux-x64` 原生实包验收（含 glibc 2.28 环境）与 ARM64 最终包复验；DSH 隔离 profile 真实宿主发现/使用/卸载验收。
+3. 启用/确认 immutable releases 并验证最终 `gh release verify`/`verify-asset`；用户 Gate 2/Gate 3 独立授权。
+4. 最终第三方告知由负责人/法律顾问复核（当前 `third_party_notices_complete=false`）；这是发布前责任事项，不由生成器通过替代。
+5. 任何上述失败/未测保持未通过，不能用本地临时构建或既有 P0 探针替代。

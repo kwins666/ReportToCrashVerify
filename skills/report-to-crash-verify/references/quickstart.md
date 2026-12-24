@@ -76,6 +76,16 @@ copy the skill directory read-only for normal use.
   flow, follow `SKILL.md` and the phase references it names. Common first
   commands are `rtc import`, `rtc list`, `rtc show`, and `rtc status`.
 
+## Language and error explanations
+
+Reply in the user's conversational language. Keep the Skill instructions,
+JSON fields, identifiers, status names, error codes, and exit codes unchanged.
+For fixed human-readable explanations in English or `zh-CN`, including every
+`rtc.ERROR_EXIT_CODES` code and an unknown-code fallback, consult
+[`messages.json`](messages.json). A bare Skill name gets a short adaptive
+guide; an explicit request proceeds without a menu. The catalog never grants
+permission to execute anything.
+
 ## A developer source checkout (not a portable package)
 
 If `bin/rtc` is absent, the directory is source code only: **it is not

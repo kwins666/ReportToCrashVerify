@@ -1509,20 +1509,31 @@ class SkillDocumentationTests(unittest.TestCase):
         self.assertIn('NOT_RUN', pilot_readme)
         self.assertIn('not real execution', pilot_readme.lower())
 
-    def test_readme_and_usage_record_v02_status_and_acceptance_gaps(self):
+    def test_readme_and_usage_record_rc_scope_and_preserved_legacy_gaps(self):
         readme = self.read('README.md')
         usage = self.read('docs/usage.md')
-        for text, label in ((readme, 'README'), (usage, 'usage')):
+        usage_zh = self.read('docs/usage.zh-CN.md')
+        for text, label in ((readme, 'README'), (usage, 'usage'),
+                            (usage_zh, 'usage.zh-CN')):
             for token in (
-                    '0.3.0-rc.4', '--include-description', 'fingerprint bind',
-                    'NOT_RUN', 'uv', 'venv + pip', '8/8', '4/4',
-                    '--platform-dir', '--doctor', 'uninstall.sh',
-                    'no live', 'SARIF', 'blind', 'manual browser'):
+                    '0.5.0-rc.1', '--include-description', 'fingerprint bind',
+                    'NOT_RUN', 'no live', 'SARIF', 'blind', 'manual browser',
+                    'log blob', 'messages.json', 'SHA256SUMS', 'attestation',
+                    'immutable release', 'THIRD_PARTY_NOTICES',
+                    'licenses/INDEX.json', '54'):
                 self.assertIn(token, text, (label, token))
             for stale in (
                     'There is no CLI', 'no general CLI',
                     'There is **no CLI'):
                 self.assertNotIn(stale, text, (label, stale))
+        # Legacy compatibility remains documented, but only as a separate
+        # path from the portable package's primary workflow.
+        for label, text in (('usage', usage), ('usage.zh-CN', usage_zh)):
+            for legacy_token in (
+                    '0.3.0-rc.4', 'uv', 'venv + pip', '8/8', '4/4',
+                    '--platform-dir', '--doctor', 'uninstall.sh',
+                    'install.json', 'not_verified'):
+                self.assertIn(legacy_token, text, (label, legacy_token))
         pilot_readme = self.read('tests/pilot/README.md')
         for token in ('8/8', '4/4', 'NOT_RUN', 'independent blind-agent',
                       'do not copy', 'SARIF'):

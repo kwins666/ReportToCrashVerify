@@ -1,14 +1,17 @@
-# v0.5.0 发布信任方案：来源证明、macOS 签名/公证与发布门禁
+# v0.5.0 发布信任方案：Linux 制品、来源证明与发布门禁
 
-2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 状态：**方案草案，待项目负责人确认；发布信任门禁 BLOCKED。**
+2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 状态：**方案已定；构建 workflow 已实现但未运行 attestation，immutable release 尚未启用/验证，正式候选仍待 P5/P6 验收。**
 
-本文区分已经实测的结果、需要用户凭据/授权的事项和尚未执行的步骤。它不修改 P0 当前 `BLOCKED` 结论，也不授权打标签、发布或访问真实钥匙串。
+## 1. 决定与适用范围
 
-**决策记录（2026-12-24）：** Q3=A — 接受四个 PyYAML cp314 wheel 缺少 PyPI provenance 的缺口，以固定锁哈希、我方最终包 artifact attestation 和最终 `SHA256SUMS`/Release 验证约束，并在发布说明明确记录，不声称 PyYAML provenance 已验证。Q2 尚未确认付费与提供凭证；Apple Developer Program 未购买、未申请证书。原生 x64 环境补证与 P0 总体状态见 [P0 可行性记录 §8.3](portable-feasibility-v0.5.md#83-原生-x64-github-runner-补证2026-12-24)。
+- 正式支持为 Linux ARM64/x64、glibc ≥ 2.28；不发布 macOS 预构建包（见 [设计](design-v0.5.md) 与实施计划）。macOS 签名/公证不再阻断 v0.5.0 Linux 发行；若未来恢复 macOS 交付，须另开版本并满足 Apple Developer ID/公证条件。
+- 采用完整发布门禁（Q7=A）：最终归档与 `SHA256SUMS` 生成 GitHub artifact attestation（SLSA provenance）；启用并实测 GitHub **immutable releases**，发布后验证 `gh release verify` / `gh release verify-asset`；最终摘要由 attestation 覆盖。
+- 接受 PyYAML 4 个 cp314 wheel 无 PyPI provenance 的缺口（Q3=A）：用固定锁哈希、我方最终包 attestation、Release 验证与 `SHA256SUMS` 约束，发布说明明确披露；不声称 wheel provenance 全部验证。
+- 发布节奏：先 `v0.5.0-rc.1` 预发布，验收后 `v0.5.0`；当前不创建标签、Release 或启用仓库设置，须到 Gate 3 单独授权。
 
-## 1. 已实测：上游运行时 provenance 可以验证
+## 2. 已实测的上游运行时来源
 
-此前 `gh attestation verify` 失败是因为受限环境不能在默认 `~/.cache/gh` 创建 TUF 缓存，不是证明无效。把 `XDG_CACHE_HOME` 指向可写临时目录后，四个固定运行时归档（tag `20261215`、提交 `e71e6429170678ded6b7c5033cb9a71254df6260`）均通过：
+`gh attestation verify` 早先报 `no valid Sigstore verifiers could be initialized` 的原因不是证明无效，而是受限环境不能创建默认 `~/.cache/gh/.sigstore`。将 `XDG_CACHE_HOME` 指向可写临时目录后实测通过：
 
 ```sh
 export XDG_CACHE_HOME="$(mktemp -d)"
@@ -20,75 +23,35 @@ gh attestation verify "$ASSET" \
 gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 ```
 
-- 四个运行时各通过 1 条 SLSA provenance 验证；签名身份来自 GitHub OIDC、发布工作流 `release.yml@refs/heads/main`、固定源提交和 Rekor 时间戳。
-- 四个运行时同时通过 Release 资产关联验证（`gh release verify-asset`）；`gh release verify 20261215` 也通过。SLSA provenance 与“资产属于该 Release”是不同声明，应分别验证。
-- 负例（篡改文件、错误 signer workflow）验证失败。上游运行时证明中的 `runnerEnvironment=self-hosted` 是上游实际属性；不能把 `--deny-self-hosted-runners` 套在上游运行时上。若我方使用 GitHub 托管 runner 构建，可对我方最终制品施加该约束。
-- 证明只说明构建来源和字节绑定，不说明源码无漏洞或原生运行通过。上游自行托管 runner 是需接受的上游信任假设。
+- 四个固定 runtime（release `20261215`，commit `e71e642…`）均通过 SLSA provenance 与 Release 资产关联验证；负例（改文件、错 signer）按预期失败。
+- 上游证明中的 `runnerEnvironment=self-hosted` 是上游事实；`--deny-self-hosted-runners` 不能套在上游运行时上，只适用于我方由 GitHub 托管 runner 构建的最终制品。
+- 证明只表明构建来源/字节绑定，不表明无漏洞或运行验收。最终构建会重新校验固定输入。
 
-### 1.1 其他来源依赖
+## 3. 本项目最终制品的 attestation 与 Release 门禁
 
-- **PyPI wheel provenance：** 2026-12-24 查询 PyPI Integrity API，24 个锁定 wheel 中 **20 个**返回 200（每文件 1 个 provenance bundle）；四个 `PyYAML 6.0.5` cp314 wheel（`darwin-arm64`、`darwin-x64`、`linux-arm64`、`linux-x64`）返回 404，无 provenance。本次仅确认可得性，未做密码学验证（本机无 cosign/sigstore 等工具，未安装）。
-- **已决定（Q3=A）：** 接受“锁哈希 + 我方最终包 attestation + 记录 PyYAML 上游 provenance 缺口”；最终发布说明须明确记录，不把 20/24 可得或缺失的 4 个写成已验证。若未来变更该决定，可改从源码构建 PyYAML 并重新锁定/测试。
-- **我方可发布物尚未生成：** 没有最终发行包、`bin/rtc`、`SHA256SUMS` 或本项目 artifact attestation；`v0.4.0` 的 Release `immutable=false` 且 `gh release verify v0.4.0` 失败。v0.5.0 若承诺 Release attestation，须先由管理员启用/确认 immutable releases 并对测试 Release 实测。
+[`release-build.yml`](../.github/workflows/release-build.yml) 已实现（尚未推送执行）：
 
-## 2. macOS：签名、公证与 Gatekeeper
+1. **Build job（仅 `contents: read`）**：原生 `ubuntu-24.04-arm` / `ubuntu-24.04` 矩阵；`fetch_portable_inputs.py` 校验固定 runtime/wheels；`build_portable.py --source-commit "$GITHUB_SHA" --source-clean` 从干净工作树构建；`check_portable_archive.py` 独立检查；上传候选归档。
+2. **Finalize job（仅该 job 有 `id-token: write`、`attestations: write`）**：下载两架构归档；从最终字节排序生成 `SHA256SUMS` 并 `sha256sum -c`；逐包复查；`actions/attest`（固定 commit `1e69…`）对 `dist/*` 生成 SLSA provenance；用 `gh attestation verify --repo kwins666/ReportToCrashVerify --signer-workflow .../release-build.yml --source-digest <SHA> --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners` 验证；上传最终资产。
+3. workflow **不执行**标签、Release 或仓库设置；发布动作在 Gate 3 单独确认后执行。正式发布前必须确认仓库已启用 immutable releases（`v0.4.0` 当前 `immutable=false` 且 `gh release verify v0.4.0` 失败），并对最终 Release 逐资产实测 `gh release verify` / `verify-asset`。未启用/未验证时只能宣称 artifact attestation，不能宣称 immutable release/release attestation。
+4. `SHA256SUMS` 在最终字节确定后生成并被 attest；它是完整性校验，不是发布者身份。安装/升级文档要求先验证来源 attestation/Release，再校验摘要。
 
-### 2.1 当前实测事实
+## 4. 其余来源与完整性事项
 
-- 本机 `security find-identity -v -p codesigning`：**0 valid identities**。
-- 当前 `darwin-arm64` 运行时 72 个 Mach-O 均为 ad-hoc/linker-signed；`codesign --verify --strict` 通过只证明 ad-hoc 完整性，不是可信发布身份。
-- `spctl -a -vvv -t execute` 对 `python3`/`python3.14` **rejected（rc 3）**；`spctl -a -t open --context context:primary-signature` 对 tar.gz 也 rejected。
-- 下载的归档仅有 `com.apple.provenance`、无 `com.apple.quarantine`；真实浏览器下载后的带 quarantine 首启仍为 `NOT_RUN`。
-- `xcrun stapler validate/staple` 对 tar.gz 或独立 Mach-O 均为 rc 66：tar.gz 不能被公证或装订；独立可执行文件也不被 stapler 支持。
-- Apple 公证接受 UDIF 磁盘映像（DMG）、已签名 flat installer 包或 ZIP；stapler 支持 DMG、已签名可执行 bundle、signed flat installer package，不支持 tar.gz/ZIP/独立 Mach-O。参见 [Apple notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution) 与 [customizing workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)。
+- **PyPI provenance：** 2026-12-24 查询 24 个锁定 wheel：20 个 Integrity API 返回 200（仅可得性，未做密码学验证），4 个 PyYAML cp314 wheel 返回 404。Q3=A 决定已记录；最终发布说明必须披露，不称所有 wheel provenance 已验证。
+- **wheel 完整性：** 24 个 wheel 的文件名/平台标签/size/sha256 已固定在输入契约和锁定副本，实际下载重算一致；构建时再次验证后提取。
+- **本机工具：** 无 cosign/sigstore CLI；未安装。GitHub CLI 自带 attestation 验证可用；不要求额外付费工具。
+- **不可伪证：** 未运行 release workflow、未生成我方可验证的最终 attestation/Release。所有状态以实际运行和回读为准；失败或缺少可信根时停止发布，不跳过门禁。
 
-### 2.2 推荐路线（需要用户批准并准备凭证）
-
-1. **格式：** 将 macOS 正式发行从 `.tar.gz` 改为 **已签名、公证、staple 的 `.dmg`**（或经评审的 signed flat `.pkg`）。这是对已确认的四平台发行格式的设计变更，须明确批准后写入设计与构建计划。
-2. **签名：** 申请 Apple Developer Program，并使用 **Developer ID Application** 证书对最终发行树内所有 Mach-O（Python 解释器、dylib、原生扩展等）逐一签名并加安全时间戳；若启用 Hardened Runtime，须验证 `_yaml`、`rpds` 等扩展加载与最小 entitlement。
-3. **公证/装订：** 构建 UDIF DMG，先用 Developer ID 签 DMG，再 `xcrun notarytool submit --wait`；成功后 `xcrun stapler staple` 与 `validate`。
-4. **真机验收：** 在干净 macOS 用户环境用真实浏览器下载（带 quarantine），复制/安装后分别在有网与断网状态执行 `rtc`，记录 Gatekeeper 提示、`spctl` 结果、首次启动与恢复；不能只测未带 quarantine 的本地目录。
-5. **校验和顺序：** 所有最终签名字节（含 DMG 与内部文件）确定后才生成 `SHA256SUMS`，再对最终资产做 attestation/Release 验证。
-
-### 2.3 无凭据时不得越过的边界
-
-- 当前没有签名身份与公证凭证，因此无法执行上述签名/公证；macOS 正式发布保持 **BLOCKED**。
-- 不得宣称 ad-hoc、自签证书或 `SHA256SUMS` 能让 Gatekeeper 信任；不得要求用户全局关闭 Gatekeeper；不得把 tar.gz 写成已公证或已 staple。
-- 清晰标注的降级选项仅有：暂停 macOS 正式发行（需要更改已确认范围）或提供明确标为 **unsigned / notarized NOT_RUN** 的开发者预览包（不满足“复制即用”的稳定承诺）。两者均需用户重新确认。
-
-### 2.4 需要的用户输入
-
-- 是否批准 macOS 正式 artifacts 从 tar.gz 改为签名/公证 DMG。
-- Apple Developer Program 账号/Team ID、Developer ID Application 证书与私钥、公证凭证（App Store Connect API key 或 Apple ID app-specific password），通过安全通道提供给受控发布环境，不进入仓库/日志。
-- 或明确选择暂停 macOS 正式发行 / 仅发布未签名预览。
-- **费用（尚未支付/申请）：** Apple Developer Program 为年度收费会员；官方说明为 **US$99/年**，中国大陆 Apple Developer App 页面显示 **¥688/年**（自动续期，按当地币种结算；非营利、合资格教育机构或政府组织可申请费用豁免，个人项目通常不适用）。费用和续期由项目负责人自行决定与购买；本报告不代办。参考 [Apple 注册帮助](https://developer.apple.com/help/account/membership/program-enrollment) 与 [Apple 中国帮助](https://developer.apple.com/cn/help/account/membership/enrolling-in-the-app)。
-
-## 3. Linux、校验和与推荐发布门禁
-
-`SHA256SUMS` 证明下载字节与摘要一致，不是独立发布者身份；GitHub artifact attestation 在验证后绑定摘要到仓库、工作流和提交；Release attestation/immutable release 验证资产集合与不可变性；它们都不替代原生测试、代码审查或 Apple 公证。
-
-门禁顺序（在 P5/P6 实现后执行，当前仅为方案）：
-
-1. **T0 构建：** 仅从受审提交与固定摘要输入，在 GitHub 托管 runner 上生成最终资产；不使用长期凭据。
-2. **T1 最终制品 attestation：** 对最终 `.tar.gz`/`.dmg`/`SHA256SUMS` 按固定 commit SHA 生成 SLSA provenance；对本项目使用 `gh attestation verify --repo kwins666/ReportToCrashVerify --signer-workflow ... --source-digest <SHA> --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners`。
-3. **T2 Release 验证：** 启用并测试 immutable releases 后，执行 `gh release verify` 与逐资产 `gh release verify-asset`；未启用前只能承诺 artifact attestation。
-4. **T3 macOS：** 完成签名/公证/staple 与真实 Gatekeeper 验收；此前 macOS 不满足正式发布门禁。
-5. **T4 校验和：** 在签名字节最终确定后生成 `SHA256SUMS` 并随包 attest；用户先验证来源/attestation，再校验摘要。
-6. **T5 wheel provenance：** 对 PyYAML 4 个缺失 provenance 的 wheel 作出明确决策并记录；其余 20 个的 PyPI provenance 若声称验证，须补做密码学验证。
-7. **T6 失败关闭：** 任何验证失败、可信根不可获取、所需的签名/凭据缺失时停止发布，不跳过门禁。
-
-## 4. 状态汇总
+## 5. 状态清单
 
 | 项目 | 状态 |
 |---|---|
-| 四平台上游运行时 SLSA provenance | **PASS（实测 4/4）** |
-| 上游运行时 Release 资产关联（`gh release verify-asset`） | **PASS（实测 4/4）** |
-| 本机 Developer ID 身份 | **BLOCKED（0 identities）** |
-| 当前 macOS runtime 的 Gatekeeper 接受 | **FAIL（`spctl` 拒绝）** |
-| macOS 签名/公证/装订与 quarantine 首启 | **BLOCKED / NOT_RUN** |
-| PyPI wheel provenance 可得性 | **20/24 可下载；PyYAML 4 个 404；未做密码学验证** |
-| 本项目 v0.5.0 最终资产的 artifact attestation | **BLOCKED（最终包与工作流未实现）** |
-| 本项目 immutable release / release attestation | **BLOCKED（v0.4.0 未启用；需管理员决定）** |
-| 最终 `SHA256SUMS` | **NOT_RUN（无最终资产）** |
+| 上游四固定 runtime SLSA + Release 验证 | **PASS（实测）** |
+| 本机 Apple Developer 身份/公证 | 不适用（Q1 不付费；v0.5.0 暂停 macOS 预构建） |
+| 本机 artifact attestation / 最终制品 | **BLOCKED（未运行 workflow / 尚无最终干净构建）** |
+| immutable release / `gh release verify` | **BLOCKED（未启用/未实测；需 Gate 3）** |
+| 最终 `SHA256SUMS` | **NOT_RUN（等待最终资产）** |
+| Linux 最终归档结构/许可/原生 smoke | ARM64 临时构建已在 glibc 2.28/2.36 通过；clean 最终构建与 x64 原生验收仍待 P5/P6 |
 
-详细命令、负例与外部证据索引保存在仓库外研究记录 `rtc-p0-trust-policy/RELEASE_TRUST.md`（未提交）；本文件是可审计的仓库内方案摘要。
+详细实测记录保存在仓库外研究证据（`rtc-p0-trust-policy/`、`rtc-p0-native/`、`rtc-v050-*`）；未提交临时二进制或私有路径。

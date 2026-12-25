@@ -29,7 +29,14 @@ service.
 For the explicit host-side fuzz-driver workflow, `scripts/run_fuzz_driver.py`
 is a separate helper: it requires `--authorized`, calls
 `policy.execution_gate` with explicit host authorization, runs one prepared
-driver in an isolated Docker container, and captures logs/coverage/artifacts.
+driver either in an isolated Docker container (default) or, only with
+explicit `--backend local`, as the local invoking user, and captures
+logs/coverage/artifacts. The local backend has no container, namespace,
+network or filesystem isolation and never auto-falls back from Docker. Its
+`run.json` records `backend: "local"`, `isolation.verified: false`,
+`local_options` and `limitations`; dynamic records made from it must preserve
+the host-local limitation and must not describe the run as Docker-isolated or
+verified isolation.
 It never derives commands, arguments or seeds from report prose. Do not
 describe a fuzz campaign or test run as done because a design document or
 report says so. If the driver, environment or authorization is missing, report

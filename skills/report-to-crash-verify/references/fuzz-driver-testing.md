@@ -52,8 +52,10 @@ testing can confirm, fail to reproduce, or leave it inconclusive.
    that boundary rather than pasting a crash input.
 5. **Build under sanitizers.** Compile the target and driver with
    `-fsanitize=fuzzer,address,undefined` (or the project's approved equivalent)
-   in the prepared image; record compiler, flags, source version, binary hash
-   and source-path mapping. Keep builds and outputs outside the source tree.
+   in the prepared image for Docker, or with the host clang/ASan/UBSan/libFuzzer
+   toolchain for the local backend; record compiler, flags, source version,
+   binary hash and source-path mapping. Keep builds and outputs outside the
+   source tree.
 6. **Run with explicit host authorization.** Use the Skill helper:
 
    ```bash
@@ -65,13 +67,41 @@ testing can confirm, fail to reproduce, or leave it inconclusive.
      --max-total-time 60 --max-len 512
    ```
 
-   The helper requires `--authorized`, calls `policy.execution_gate` with
-   explicit host authorization, uses fixed Docker flags (`--network none`,
-   CPU/memory/PID limits, read-only root, dropped capabilities, non-root user),
-   and writes `log.txt`, `run.json`, input/expanded corpora and crash artifacts.
-   The driver, image and limits must come from the trusted host/orchestrator,
-   never from report prose. Respect the configured total task budget; a driver
-   that finds a crash stops naturally. A long run needs an explicit budget.
+   Docker is the default backend. It requires `--authorized`, calls
+   `policy.execution_gate` with explicit host authorization, uses fixed Docker
+   flags (`--network none`, CPU/memory/PID limits, read-only root, dropped
+   capabilities, non-root user), and writes `log.txt`, `run.json`,
+   input/expanded corpora and crash artifacts. The driver, image and limits
+   must come from the trusted host/orchestrator, never from report prose.
+   Respect the configured total task budget; a driver that finds a crash stops
+   naturally. A long run needs an explicit budget.
+
+   On a trusted host without Docker, opt into the local backend explicitly:
+
+   ```bash
+   PYTHONPATH="$SKILL/scripts" python "$SKILL/scripts/run_fuzz_driver.py" \
+     --authorized --backend local \
+     --driver /abs/path/to/locally-built-fuzz-driver \
+     --corpus /abs/path/to/benign-corpus \
+     --output /abs/path/to/new-run-dir \
+     --max-total-time 60 --max-len 512
+   ```
+
+   `--backend local` never falls back automatically from Docker and rejects
+   `--image`. It runs the prepared driver as the invoking user in a temporary
+   working directory with a minimal environment, `RLIMIT_CPU` where available,
+   `RLIMIT_CORE=0`, libFuzzer `-rss_limit_mb`/`-max_len`, and a wall timeout.
+   It has **no container, namespace, network or filesystem isolation** and does
+   not enforce `--cpus`, `--memory-mb` or `--pids-limit`. `run.json` records
+   `backend: "local"`, `isolation.verified: false`, `local_options` and explicit
+   `limitations`; dynamic evidence must carry that host-local limitation and
+   must never describe it as Docker-isolated or verified isolation. Only run a
+   driver you trust on a host you trust. Local builds need a host toolchain
+   with libFuzzer and ASan/UBSan (for example `clang` plus `make`/`configure`);
+   for example, a small driver can be linked with
+   `clang -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined`
+   against an instrumented static target library. Prefer `-verbosity=0` for
+   bounded logs when archiving evidence.
 7. **Attribute the result.** Symbolize only the reviewed displayed frames of a
    matching crash (use `symbolize_crash_stack.py` and the normal dynamic record
    contract). Check function/path/line, error type, affected version and the

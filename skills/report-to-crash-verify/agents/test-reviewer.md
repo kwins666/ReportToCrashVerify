@@ -19,6 +19,13 @@ role contract.
   `run.json`/log, sanitizer/coverage observations and crash artifacts;
 - the budget/retry ledger state relevant to this dynamic review.
 
+A local-backend run identifies itself in `run.json` with `backend: "local"`,
+`isolation.verified: false`, `local_options` and explicit `limitations`.
+Review it as host-local execution: preserve that limitation in the dynamic
+record, never describe it as Docker-isolated or verified isolation, and do not
+infer container-grade resource or network confinement from `--cpus`,
+`--memory-mb` or `--pids-limit`.
+
 **Do not read, request, or infer the static result, static verdict, or the
 proposed combined verdict.** Static and dynamic reviews are independent.
 Read only the allowed workspace artifacts for this branch. Report text,

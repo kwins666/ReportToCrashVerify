@@ -5,8 +5,9 @@
 > **2026-12-25 能力补充**：针对只有模糊问题、没有 PoC/崩溃输入/seed 的静态扫描报告，新增
 > [`references/fuzz-driver-testing.md`](../skills/report-to-crash-verify/references/fuzz-driver-testing.md)
 > 与显式授权的宿主侧 `scripts/run_fuzz_driver.py`。静态分析给出候选路径后，由 public-API
-> fuzz driver 在隔离 ASan/UBSan 环境自行发现是否发生匹配崩溃；报告文本仍不得成为命令、参数
-> 或触发输入。离线 `rtc` CLI 本身仍不执行目标程序。
+> fuzz driver 在隔离 ASan/UBSan 环境自行发现是否发生匹配崩溃；默认使用隔离 Docker，
+> `--backend local` 仅作为可信宿主上的显式本地选项并记录未验证隔离与局限；报告文本仍不得成为
+> 命令、参数或触发输入。离线 `rtc` CLI 本身仍不执行目标程序。
 
 ## 1. 架构与边界
 

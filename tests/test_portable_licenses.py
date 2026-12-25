@@ -223,5 +223,25 @@ class LicenseMirrorTests(unittest.TestCase):
                 self.build(root, fixture)
 
 
+class ReviewRecordTests(unittest.TestCase):
+    def test_engineering_and_legal_reviews_remain_separate_and_unfilled(self):
+        record = (Path(__file__).resolve().parents[1] /
+                  'docs/license-review-record-v0.5.md').read_text(encoding='utf-8')
+        for token in (
+            '工程复核 `engineering_review` | **PENDING — 未签核**',
+            '法律复核 `legal_review` | **NOT_OBTAINED — 未取得**',
+            '`third_party_notices_complete` | **false**',
+            '工程复核通过不能填成“法律复核通过”',
+            '不能由工程测试、AI 或普通发布负责人代签',
+            '该记录**不是法律复核结果**',
+            '法律复核已闭合 | **否**（当前 NOT_OBTAINED）',
+        ):
+            self.assertIn(token, record)
+        self.assertNotIn('- [x]', record.lower())
+        self.assertNotIn('[x] approved', record.lower())
+        for targets in Path(__file__).resolve().parents[1].glob('packaging/platforms/targets.json'):
+            self.assertIn('"third_party_notices_complete": false', targets.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

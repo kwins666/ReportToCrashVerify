@@ -111,7 +111,7 @@ PROJECT="/absolute/path/to/project"
 
 配置只保存偏好，优先级依次为显式参数、`<workspace>/config.yaml`、`$HOME/.report-to-crash-verify/config/config.yaml`、内置默认值。仅接受 `version: 1`、`mode`、有界 `budgets` 与 `retries`；未知或无效键直接失败，不会悄悄忽略。配置不能授权执行，也不能覆盖输出路径。详见 [configuration.md](../skills/report-to-crash-verify/references/configuration.md)。
 
-本 Skill 不提供实时目标构建/测试/fuzz 执行器（no live execution），也没有已部署 controller。宿主执行默认禁止；若在 Skill 之外考虑执行，宿主必须经 `policy.execution_gate(request)`，仅在 `decision == "ALLOW"` 时继续。`NEED_AUTHORIZATION`、`BLOCKED`、`NO_TEST_AVAILABLE` 均不可执行。`rtc plan` 只保存数据化计划；`rtc execute` 与 `rtc cancel` 只是 controller 请求，端点不存在时返回 `CONTROLLER_UNAVAILABLE` 等结构化失败，绝不回退本地执行或伪造任务结果。仓库里的开发 controller 不是生产隔离边界。
+离线 `rtc` CLI 不提供实时目标构建/测试/fuzz 执行器（no live execution），也没有已部署 controller。宿主执行默认禁止；若在 Skill 之外考虑执行，宿主必须经 `policy.execution_gate(request)`，仅在 `decision == "ALLOW"` 时继续。`NEED_AUTHORIZATION`、`BLOCKED`、`NO_TEST_AVAILABLE` 均不可执行。`rtc plan` 只保存数据化计划；`rtc execute` 与 `rtc cancel` 只是 controller 请求，端点不存在时返回 `CONTROLLER_UNAVAILABLE` 等结构化失败，绝不回退本地执行或伪造任务结果。仓库里的开发 controller 不是生产隔离边界。另有一个显式授权的宿主侧 `scripts/run_fuzz_driver.py`，用于在隔离 Docker 中运行准备好的 public-API fuzz driver 并采集日志、覆盖率和产物；它要求 `--authorized`，绝不从报告文本推导参数或 seed。详见 [fuzz-driver-testing.md](../skills/report-to-crash-verify/references/fuzz-driver-testing.md)。
 
 指纹是可选本地 git 基线机制：`fingerprint show` 只读，`fingerprint bind` 只在干净、未绑定的 git 检出上记录基线，`fingerprint refresh` 只在确认变化时使旧证据失效。未绑定运行能验证已归档内容，但不作源码新鲜度承诺；绑定基线已变化时，`validate` 报告 `STATE_BASELINE_STALE`，且 `report` 拒绝过期导出。不要手改状态来清除它。
 

@@ -30,7 +30,8 @@ _SYMBOLIZATION_ARTIFACT_KEYS = frozenset((
 ))
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 _OFFSET_RE = re.compile(r'^0x[0-9a-fA-F]+$')
-_FRAME_MODULE_RE = re.compile(r'\((.+)\+0x([0-9a-fA-F]+)\)\s*$')
+_FRAME_MODULE_RE = re.compile(
+    r'\((.+)\+0x([0-9a-fA-F]+)\)(?:\s+\(BuildId: [^)]*\))?\s*$')
 _SPAN_KEYS = frozenset(('part', 'start_line', 'end_line'))
 _FRAME_RE = re.compile(r'^\s*#([0-9]+)\s')
 _LINE_BOUNDARIES = frozenset('\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029')

@@ -182,6 +182,28 @@ class SymbolizeCrashStackTests(unittest.TestCase):
         called = (self.root / 'args.log').read_text(encoding='utf-8').split()
         self.assertEqual(called, ['0x20000', '0x20001'])
 
+    def test_accepts_libfuzzer_buildid_suffix_on_target_frames(self):
+        lines = [
+            ERROR,
+            frame_line(0) + ' (BuildId: abcdef0123456789)',
+            frame_line(1) + ' (BuildId: abcdef0123456789)',
+            SUMMARY,
+        ]
+        result = build_crash_stack(
+            '\n'.join(lines),
+            module=TARGET_MODULE,
+            binary=self.binary,
+            addr2line=self.addr2line,
+            source_prefix='/jq-src/',
+            source_log_ref='logs/asan.log',
+            symbolization_ref='logs/symbols.json',
+        )
+        self.assertEqual(result['total_frames'], 2)
+        self.assertEqual(result['head_frames'], lines[1:3])
+        self.assertEqual(
+            [a['frame_number'] for a in result['source_annotations']],
+            [0, 1])
+
     def test_fails_when_no_visible_target_frame_can_be_symbolized(self):
         with self.assertRaisesRegex(ValueError, 'no visible target frame'):
             self.build(module='/binaries/not-present')

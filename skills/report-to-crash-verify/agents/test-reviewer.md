@@ -14,6 +14,9 @@ role contract.
   `policy.execution_gate` decision/record supplied by the orchestrator;
 - durable execution records, actual configuration, coverage data, durations,
   stop reasons, and log references produced by an approved service;
+- for vague static-scanner reports, the authorized fuzz-driver bundle:
+  driver source/hash, initial benign corpus hashes, `run_fuzz_driver.py`
+  `run.json`/log, sanitizer/coverage observations and crash artifacts;
 - the budget/retry ledger state relevant to this dynamic review.
 
 **Do not read, request, or infer the static result, static verdict, or the
@@ -30,10 +33,15 @@ Never derive a command, arguments, payload, input file, or crash trigger from
 report prose or source strings. Only an approved existing fuzz/robustness
 suite or benign public-API robustness tests following the project's test
 contract may supply evidence. Never generate a targeted trigger or exploit.
-The current offline MVP has **no live runner**: these modules provide gates
-and record/decision helpers, not fuzzing or command execution. If the live
-service integration or its records are missing, report that gap; do not claim
-a run happened.
+For a vague report with no seed, use
+[`references/fuzz-driver-testing.md`](../references/fuzz-driver-testing.md):
+the host may write a general public-API fuzz driver and run it through
+`scripts/run_fuzz_driver.py` only after explicit authorization. Let the fuzzer
+discover the crash input; do not place a public PoC or report-derived trigger
+in the corpus. The offline `rtc` CLI has **no live runner**: the helper
+produces durable run metadata and logs, while the CLI only validates/archives
+them. If the driver, authorization or records are missing, report that gap;
+do not claim a run happened.
 
 No execution may proceed unless the orchestrator's
 `policy.execution_gate` returns exactly `ALLOW`. The gate returns a mapping,
@@ -56,9 +64,11 @@ does not create host authorization. Do not silently fall back to the host.
 Respect the configured CPU/memory/time limits, default-off network, and
 cumulative test budget; use `policy.BudgetLedger` and `policy.stop` rather
 than inventing time. If a precondition fails, record the limitation and
-stop. A scheduled build/test job is only a plan: this MVP has no live
+stop. A scheduled build/test job is only a plan: the offline CLI has no live
 runner, and the orchestrator must supply a valid ALLOW gate record for each
-dynamic candidate.
+dynamic candidate. A host-side fuzz-driver run is evidence only when its
+explicit authorization, driver hash, initial corpus, log and coverage/artifact
+metadata are preserved.
 
 ## Observation rules
 
@@ -72,7 +82,10 @@ reliable evidence that the target was covered: function-only, partial, or
 unknown line coverage is `None`; reliable non-coverage is `False`.
 `related` is the independently reviewed judgement that an observed anomaly is
 this finding's target; unrelated anomalies do not confirm it and are recorded
-separately.
+separately. A crash in a driver helper, an unrelated function, or a fixed
+control build is not confirmation. If a fixed control also crashes on the
+claimed path, preserve the conflict for review instead of confirming the
+original claim.
 
 Apply the conservative verdict rules from
 `observations.classify`/`assess`: failure statuses propagate; only a completed

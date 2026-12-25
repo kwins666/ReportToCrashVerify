@@ -21,7 +21,8 @@ import sys
 from crash_stack import HEAD10_TAIL10_LAYOUT, frame_layout
 
 _FRAME_RE = re.compile(r'^\s*#([0-9]+)\s')
-_FRAME_ADDRESS_RE = re.compile(r'\((.+)\+0x([0-9a-fA-F]+)\)\s*$')
+_FRAME_ADDRESS_RE = re.compile(
+    r'\((.+)\+0x([0-9a-fA-F]+)\)(?:\s+\(BuildId: [^)]*\))?\s*$')
 _SANITIZER_FAMILIES = (
     'AddressSanitizer',
     'DataFlowSanitizer',

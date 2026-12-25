@@ -468,6 +468,25 @@ class V2ExcerptTests(unittest.TestCase):
         self.assertIsNone(validate_record_crash_stack(
             {'dynamic': dynamic}, artifacts))
 
+    def test_valid_v2_frames_may_have_libfuzzer_buildid_suffix(self):
+        crash_stack, dynamic, artifacts = valid_v2_case(25)
+        lines = artifacts[SOURCE_REF].decode('utf-8').splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith('    #'):
+                lines[index] = line + ' (BuildId: abcdef0123456789)'
+        crash_stack['head_frames'] = [
+            frame + ' (BuildId: abcdef0123456789)'
+            for frame in crash_stack['head_frames']
+        ]
+        crash_stack['tail_frames'] = [
+            frame + ' (BuildId: abcdef0123456789)'
+            for frame in crash_stack['tail_frames']
+        ]
+        artifacts[SOURCE_REF] = (
+            '\n'.join(lines) + '\n').encode('utf-8')
+        self.assertIsNone(validate_record_crash_stack(
+            {'dynamic': dynamic}, artifacts))
+
     def _assert_rejected(self, dynamic, artifacts):
         with self.assertRaisesRegex(
                 ValueError, 'crash_stack provenance'):

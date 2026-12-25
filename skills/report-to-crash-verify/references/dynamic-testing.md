@@ -11,17 +11,31 @@ existing fuzz/robustness suite or benign public-API robustness tests whose
 selection follows the public API contract and project test rules. Any
 execution must be authorized and use recorded evidence.
 
+When the report is a vague static-scanner claim and there is no PoC, crash
+input or seed, start with
+[`fuzz-driver-testing.md`](fuzz-driver-testing.md): locate a candidate through
+static review, write a general public-API fuzz driver, and let the fuzzer
+discover whether a matching crash exists. A known trigger seed is not a
+substitute for that validation.
+
 ## Current implementation boundary
 
-The offline MVP has **no live runner, fuzzing engine, sandbox controller, or
-general command-execution interface**. `policy`, `observations`, `state`, and
-`scheduler` provide gates, budget accounting, record shapes, status rules, and
-ORCHESTRATION ONLY. They do not run a build, test, fuzz target, or service.
-Do not describe a fuzz campaign or test run as done because a design document
-or report says so. If the approved service integration is missing, report that
-gap and leave the dynamic result as a limitation; do not simulate logs or
+The offline `rtc` CLI itself has **no live runner, fuzzing engine, sandbox
+controller, or general command-execution interface**. `policy`, `observations`,
+`state`, and `scheduler` provide gates, budget accounting, record shapes, status
+rules, and ORCHESTRATION ONLY. They do not run a build, test, fuzz target, or
+service.
+
+For the explicit host-side fuzz-driver workflow, `scripts/run_fuzz_driver.py`
+is a separate helper: it requires `--authorized`, calls
+`policy.execution_gate` with explicit host authorization, runs one prepared
+driver in an isolated Docker container, and captures logs/coverage/artifacts.
+It never derives commands, arguments or seeds from report prose. Do not
+describe a fuzz campaign or test run as done because a design document or
+report says so. If the driver, environment or authorization is missing, report
+that gap and leave the dynamic result as a limitation; do not simulate logs or
 execution. Live running requires a separately confirmed environment and
-service contract.
+authorization.
 
 ## Authorization and environment gate
 
@@ -125,8 +139,9 @@ Missing or valid non-ALLOW records (including `NEED_AUTHORIZATION`, `BLOCKED`,
 `NO_TEST_AVAILABLE`) withhold build/test; static/judge/report still plan
 without a gate. Strings, booleans, unknown keys, unknown findings or other
 malformed records raise `ValueError`. `schedule` never calls the gate and
-never executes; it only plans. The offline MVP has no live runner, so a
-planned job is not an execution claim.
+never executes; it only plans. The offline `rtc` CLI has no live runner, so a
+planned job is not an execution claim; a fuzz-driver run is claimed only from
+the helper's durable log/run metadata and the normal dynamic record contract.
 
 Defaults cap 4 agent jobs (static/test/judge), 3 active findings, 1 build, 1
 test, and 2 judges; platform/global limits can only lower these. Zero caps

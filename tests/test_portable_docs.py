@@ -21,6 +21,7 @@ NEW_REFERENCES = (
 EXISTING_REFERENCES = (
     "report-parsing.md",
     "static-review.md",
+    "fuzz-driver-testing.md",
     "dynamic-testing.md",
     "evidence-review.md",
     "verdict-rules.md",

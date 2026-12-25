@@ -102,7 +102,7 @@ Release 另附可选的 `rtc-0.5.0-rc.1-source-kit.tar.gz` 及其 `.sha256`，�
 
 ## 安全、证据与诚实结果
 
-- **离线复核不含实时目标执行。** 没有已部署 controller、Agent 启动器、LLM 调用或网络适配器。`plan` 只保存数据化计划；`execute`/`cancel` 只向可信 controller 端点发送请求，端点不可达时返回 `CONTROLLER_UNAVAILABLE` 等结构化错误，绝不回退本地执行。仓库里的开发 controller 不是生产隔离边界，也不作为便携 Skill 的生产能力分发。
+- **离线复核不含实时目标执行。** 没有已部署 controller、Agent 启动器、LLM 调用或网络适配器。`plan` 只保存数据化计划；`execute`/`cancel` 只向可信 controller 端点发送请求，端点不可达时返回 `CONTROLLER_UNAVAILABLE` 等结构化错误，绝不回退本地执行。仓库里的开发 controller 不是生产隔离边界，也不作为便携 Skill 的生产能力分发。另有显式授权的宿主侧 `scripts/run_fuzz_driver.py`，用于在隔离 Docker 中运行准备好的 public-API fuzz driver 并采集日志、覆盖率和产物；它要求 `--authorized`，绝不从报告文本推导参数或 seed，详见 [fuzz-driver-testing.md](skills/report-to-crash-verify/references/fuzz-driver-testing.md)。
 - **宿主授权：** 默认离线复核，默认禁止宿主执行；如确需考虑额外执行，必须经 `policy.execution_gate(request)` 且仅 `decision == "ALLOW"` 才可继续。`NEED_AUTHORIZATION`、`BLOCKED`、`NO_TEST_AVAILABLE` 都表示不可执行。
 - **单写者与只追加证据：** 不手改归档、清单、状态、裁决或报告。`validate` 检查完整性；`resume` 是显式恢复；`fingerprint bind` 是可选本地 git 基线操作。未绑定运行不作源码新鲜度承诺；过期基线以 `STATE_BASELINE_STALE` 报告，不能强行刷新掩盖。
 - **报告是投影：** 默认使用 allowlist，省略原始报告、日志、证据正文和快照；仅对当前可信最终 `CONFIRMED` 行可包含有界 `crash_stack` 摘录，缺少它不代表否定裁决。输出转义不是脱敏；标题、路径、位置、描述和摘录能否公开由调用方决定。

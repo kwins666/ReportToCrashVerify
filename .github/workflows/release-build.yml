@@ -103,9 +103,53 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  source-kit:
+    name: Source backup kit
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify pinned source backup inputs
+        run: python3 -B tools/fetch_portable_inputs.py --sources-dest source-build-inputs
+      - name: Build and independently check source backup kit
+        env:
+          RTC_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p source-dist
+          python3 -B tools/source_kit.py build \
+            --inputs-dir source-build-inputs \
+            --out-dir source-dist \
+            --version "$RTC_VERSION" \
+            --source-commit "$GITHUB_SHA"
+          KIT="source-dist/rtc-${RTC_VERSION}-source-kit.tar.gz"
+          test -f "$KIT"
+          test "$(wc -l < "${KIT}.sha256")" -eq 1
+          python3 -B tools/source_kit.py check "$KIT" \
+            --version "$RTC_VERSION" \
+            --source-commit "$GITHUB_SHA" \
+            --sha256 "$(cut -d' ' -f1 "${KIT}.sha256")"
+      - name: Upload source backup kit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rtc-source-kit
+          path: |
+            source-dist/rtc-*-source-kit.tar.gz
+            source-dist/rtc-*-source-kit.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
   finalize:
     name: Checksums and build provenance
-    needs: build
+    needs: [build, source-kit]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -118,7 +162,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: rtc-candidate-*
+          pattern: rtc-*
           path: dist
           merge-multiple: true
       - name: Create and verify final SHA256SUMS
@@ -127,14 +171,25 @@ jobs:
         run: |
           set -euo pipefail
           test -z "$(git status --porcelain -- . ':!dist')"
-          test "$(find dist -mindepth 1 | wc -l)" -eq 2
+          test "$(find dist -mindepth 1 | wc -l)" -eq 4
           for target in linux-arm64 linux-x64; do
             archive="dist/rtc-${RTC_VERSION}-${target}.tar.gz"
             test -f "$archive" && ! test -L "$archive" || exit 1
             python3 tools/check_portable_archive.py \
               --archive "$archive" --target "$target" --version "$RTC_VERSION"
           done
-          (cd dist && LC_ALL=C sha256sum rtc-*.tar.gz > SHA256SUMS)
+          KIT="dist/rtc-${RTC_VERSION}-source-kit.tar.gz"
+          test -f "$KIT" && ! test -L "$KIT"
+          test -f "${KIT}.sha256" && ! test -L "${KIT}.sha256"
+          test "$(wc -l < "${KIT}.sha256")" -eq 1
+          (cd dist && sha256sum -c "$(basename "${KIT}.sha256")")
+          python3 -B tools/source_kit.py check "$KIT" \
+            --version "$RTC_VERSION" \
+            --source-commit "$GITHUB_SHA" \
+            --sha256 "$(cut -d' ' -f1 "${KIT}.sha256")"
+          (cd dist && LC_ALL=C sha256sum \
+            "rtc-${RTC_VERSION}-linux-arm64.tar.gz" \
+            "rtc-${RTC_VERSION}-linux-x64.tar.gz" > SHA256SUMS)
           (cd dist && sha256sum -c SHA256SUMS)
       - name: Generate SLSA provenance for final assets
         id: attest
@@ -147,7 +202,11 @@ jobs:
           XDG_CACHE_HOME: ${{ runner.temp }}/gh-cache
         run: |
           set -euo pipefail
-          for asset in dist/rtc-*.tar.gz dist/SHA256SUMS; do
+          KIT="dist/rtc-${RTC_VERSION}-source-kit.tar.gz"
+          for asset in \
+            dist/rtc-${RTC_VERSION}-linux-arm64.tar.gz \
+            dist/rtc-${RTC_VERSION}-linux-x64.tar.gz \
+            "$KIT" "${KIT}.sha256" dist/SHA256SUMS; do
             gh attestation verify "$asset" \
               --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-build.yml" \

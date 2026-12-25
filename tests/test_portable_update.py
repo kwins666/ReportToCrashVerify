@@ -27,10 +27,16 @@ class UpdateTests(unittest.TestCase):
         self.archive = Path(product['archive'])
         self.sums = self.archive.parent / 'SHA256SUMS'
         self.sums.write_text(Path(product['sidecar']).read_text())
+        self.kit_name = 'rtc-0.5.0-source-kit.tar.gz'
+        self.kit = self.root / self.kit_name
+        self.kit.write_bytes(b'fixture source kit')
+        self.kit_sums = self.root / (self.kit_name + '.sha256')
+        self.kit_sums.write_text(
+            f'{hashlib.sha256(self.kit.read_bytes()).hexdigest()}  {self.kit_name}\n')
         self.release = dict(tag_name='v0.5.0', draft=False, prerelease=False, immutable=True,
                             assets=[dict(name=p.name, size=p.stat().st_size,
                                          digest='sha256:' + hashlib.sha256(p.read_bytes()).hexdigest())
-                                    for p in (self.archive, self.sums)])
+                                    for p in (self.archive, self.sums, self.kit, self.kit_sums)])
         self.gh = self.enterContext(patch.object(update, 'gh', return_value=json.dumps(self.release)))
 
     def test_offline_by_default(self):
@@ -135,3 +141,17 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify()
             p.write_bytes(data)
+
+    def test_verification_requires_source_backup_assets_and_sidecar_shape(self):
+        complete = json.loads(json.dumps(self.release))
+        for asset in (self.kit, self.kit_sums):
+            missing = [item for item in complete['assets'] if item['name'] != asset.name]
+            self.gh.return_value = json.dumps(complete | dict(assets=missing))
+            with self.assertRaisesRegex(ValueError, 'source-kit'):
+                self.verify()
+        wrong_size = json.loads(json.dumps(complete))
+        sidecar = next(item for item in wrong_size['assets'] if item['name'] == self.kit_sums.name)
+        sidecar['size'] += 1
+        self.gh.return_value = json.dumps(wrong_size)
+        with self.assertRaisesRegex(ValueError, 'source-kit sidecar'):
+            self.verify()

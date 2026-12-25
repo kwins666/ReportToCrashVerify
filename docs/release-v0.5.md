@@ -25,8 +25,12 @@ installation or upgrade use the matching legacy checkout, not portable source.
 
 ## Verification and limits
 
-The release must supply `rtc-0.5.0-rc.1-linux-arm64.tar.gz`,
-`rtc-0.5.0-rc.1-linux-x64.tar.gz` and `SHA256SUMS`. Verify the immutable
+The release supplies `rtc-0.5.0-rc.1-linux-arm64.tar.gz`,
+`rtc-0.5.0-rc.1-linux-x64.tar.gz`, `SHA256SUMS`,
+`rtc-0.5.0-rc.1-source-kit.tar.gz` and
+`rtc-0.5.0-rc.1-source-kit.tar.gz.sha256`. `SHA256SUMS` covers only the two
+installable archives; the optional source backup kit has its own sidecar and
+is not needed for installation. Verify the immutable
 Release, each downloaded asset's release association and the build attestations
 against the intended repository, workflow and independently confirmed commit
 before checking the hashes. Stop if any check is unavailable or fails. The
@@ -42,7 +46,7 @@ The package includes `THIRD_PARTY_NOTICES` and 54 license/credit files;
 [license review](portable-licensing-v0.5.md) is pending, not certified.
 Both Linux `_dbm` extensions contain Berkeley DB 6.0.19. New builds include
 the RTC commit link and [source retrieval instructions](portable-source-access-v0.5.md)
-in section 5 of `THIRD_PARTY_NOTICES`, with five optional downloads and
+in section 5 of `THIRD_PARTY_NOTICES`, with an optional backup kit and
 SHA-256 checks. Both downloaded archives passed these source checks.
 Distribution remains blocked pending review of source coverage, availability
 and the final packages. No source download is required to use the Skill.

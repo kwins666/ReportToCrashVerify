@@ -31,10 +31,11 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 
 [`release-build.yml`](../.github/workflows/release-build.yml) 已在 `bb6cb17` [运行通过](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490)，两个原生 runner 都在下载前运行 `check_portable_inputs.py --contract-only`，并完成 Rocky 8 实包验收。契约通过不表示许可已签核。
 
-1. **Build job（仅 `contents: read`）**：原生 `ubuntu-24.04-arm` / `ubuntu-24.04` 矩阵；`fetch_portable_inputs.py` 校验固定 runtime/wheels；`build_portable.py --source-commit "$GITHUB_SHA" --source-clean` 从干净工作树构建；`check_portable_archive.py` 独立检查；上传候选归档。
-2. **Finalize job（仅该 job 有 `id-token: write`、`attestations: write`）**：下载两架构归档；从最终字节排序生成 `SHA256SUMS` 并 `sha256sum -c`；逐包复查；`actions/attest`（固定 commit `1e69…`）对 `dist/*` 生成 SLSA provenance；用 `gh attestation verify --repo kwins666/ReportToCrashVerify --signer-workflow .../release-build.yml --source-digest <SHA> --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners` 验证；上传最终资产。
-3. workflow **不执行**标签、Release 或仓库设置；发布动作在 Gate 3 单独确认后执行。正式发布前必须确认仓库已启用 immutable releases（`v0.4.0` 当前 `immutable=false` 且 `gh release verify v0.4.0` 失败），并对最终 Release 逐资产实测 `gh release verify` / `verify-asset`。未启用/未验证时只能宣称 artifact attestation，不能宣称 immutable release/release attestation。
-4. `SHA256SUMS` 在最终字节确定后生成并被 attest；它是完整性校验，不是发布者身份。安装/升级文档要求先验证来源 attestation/Release，再校验摘要。
+1. **Build job（仅 `contents: read`）**：原生 `ubuntu-24.04-arm` / `ubuntu-24.04` 矩阵；`fetch_portable_inputs.py` 校验固定 runtime/wheels；`build_portable.py --source-commit "$GITHUB_SHA" --source-clean` 从干净工作树构建；`check_portable_archive.py` 独立检查并运行 Rocky 8 离线 smoke；上传候选归档。
+2. **Source backup job（仅 `contents: read`）**：在 `ubuntu-24.04` 上以 `fetch_portable_inputs.py --sources-dest` 获取六个固定上游源码输入；`source_kit.py build` 绑定 `$GITHUB_SHA` 与版本生成确定性源码包及 sidecar；`source_kit.py check` 独立检查后上传 `rtc-source-kit` 制品。源码包的 `review_status` 固定为 `pending`，不表示验收通过。
+3. **Finalize job（仅该 job 有 `id-token: write`、`attestations: write`）**：下载候选归档及源码包共四个文件；核对计数、两包结构及源码包；源码包检查器校验外层摘要、成员、清单、固定源码摘要和 gzip 完整性，sidecar 通过 `sha256sum -c`；生成仅含两个便携归档的 `SHA256SUMS` 并验证；`actions/attest`（固定 commit `1e69…`）对 `dist/*` 五个最终资产生成 SLSA provenance；用 `gh attestation verify --repo kwins666/ReportToCrashVerify --signer-workflow .../release-build.yml --source-digest <SHA> --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners` 逐项验证；上传最终资产。
+4. workflow **不执行**标签、Release 或仓库设置；发布动作在 Gate 3 单独确认后执行。正式发布前必须确认仓库已启用 immutable releases（`v0.4.0` 当前 `immutable=false` 且 `gh release verify v0.4.0` 失败），并对最终 Release 逐资产实测 `gh release verify` / `verify-asset`。未启用/未验证时只能宣称 artifact attestation，不能宣称 immutable release/release attestation。
+5. `SHA256SUMS` 在最终字节确定后生成并被 attest，仅列两架构归档；它是完整性校验，不是发布者身份。源码包及其 `.sha256` 是独立资产，也由声明覆盖但不列入 `SHA256SUMS`，安装用户无需下载。安装/升级文档要求先验证来源 attestation/Release，再校验相关摘要。
 
 ## 4. 其余来源与完整性事项
 
@@ -49,7 +50,7 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 |---|---|
 | 上游四固定 runtime SLSA + Release 验证 | **PASS（实测）** |
 | 本机 Apple Developer 身份/公证 | 不适用（Q1 不付费；v0.5.0 暂停 macOS 预构建） |
-| 本机 artifact attestation / 最终制品 | 分支三个文件下载后验证通过；正式发布制品待验证 |
+| 本机 artifact attestation / 最终制品 | 旧三资产分支通过；五资产新契约及最终制品待本轮原生运行验证 |
 | immutable release / `gh release verify` | **BLOCKED（未启用/未实测；需 Gate 3）** |
 | 最终 `SHA256SUMS` | 分支通过；正式发布须重新生成和验证 |
 | Linux 最终归档结构/许可/原生 smoke | 分支双包结构与原生 glibc 2.28 流程通过，见[验收记录](acceptance-v0.5.md)；不替代许可复核 |

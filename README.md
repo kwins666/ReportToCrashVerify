@@ -86,6 +86,8 @@ The default workspace is `<project>/.report-to-crash-verify`; `--output DIR` sel
 
 Development or source checkout is not a portable package. For deliberate developer work, use Python ≥3.11, the pinned dependencies in `requirements.txt`, and `skills/report-to-crash-verify/scripts/rtc.py` explicitly after installing dependencies in an isolated environment; do not confuse that with the `bin/rtc` package. Historical installer-managed `0.2.0`, `0.4.0-rc.1`, and `0.4.0` installations remain separate compatibility paths; see the [upgrade guide](skills/report-to-crash-verify/references/upgrade.md). The old installer is not required for and does not manage portable packages.
 
+The Release also includes an optional `rtc-0.5.0-rc.1-source-kit.tar.gz` and its `.sha256` sidecar for offline third-party source review. The sidecar is separate from `SHA256SUMS`; installation needs neither the kit nor its download. Source availability does not complete legal or owner sign-off.
+
 ## First conversation and first review
 
 If the user only names the Skill or asks what it can do, the host gives a **short adaptive guide** and asks which existing report to review. If there is an explicit request, it proceeds directly with **no menu**; it asks only for missing report, source root, required source version, or explicit authorization. Never answer an unclear or partial-evidence case with confirmation or a false positive.

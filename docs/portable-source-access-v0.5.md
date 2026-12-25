@@ -54,3 +54,15 @@ regenerate compressed source archives even for a fixed commit; do not ignore
 a changed hash. Obtain the reviewed copy from the distributor or request a
 new review against the pinned tree. These hashes describe source inputs,
 not the binary packages or a reproducibility guarantee.
+
+## Optional backup download
+
+The same Release also supplies `rtc-<version>-source-kit.tar.gz` and its
+`.sha256` sidecar. The kit backs up the five archives above and adds the
+[certifi 2026.10.23 tag archive](https://github.com/certifi/python-certifi/archive/refs/tags/2026.10.23.tar.gz)
+(136,235 B, SHA-256 `2780dc8e8ee06a835e0f0285d9e234edc56dbabdfbc0ec2195b9ee93dc0f8ff8`),
+which retains the Makefile and `strip-non-ascii` tooling for certificate-source
+review. It is optional, not required to install the Skill, and its sidecar is
+separate from `SHA256SUMS`. After verifying the kit asset's release
+attestation, verify its sidecar and the documented source contents. The kit
+manifest marks review as pending; backup availability is not a legal sign-off.

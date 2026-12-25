@@ -24,6 +24,8 @@
 
 请把两个架构归档和 `SHA256SUMS` 下载到同一个空目录，以便校验文件覆盖全部资产；只使用与 `uname -m` 匹配的归档（`aarch64` → `linux-arm64`，`x86_64` → `linux-x64`）。
 
+Release 另附可选的第三方源码备用包及独立 `.sha256`；它不列入 `SHA256SUMS`，安装无需下载。使用前须验证其 Release 来源证明及 sidecar，参见[源码备用包说明](portable-source-kit-v0.5.md)。
+
 **按以下顺序验证：**
 
 1. **先验构建来源和 Release 归属。** 确认准确发布提交与工作流。先用 `gh release verify` 验证 `immutable release`，再对每个资产执行 `gh release verify-asset` 和 `gh attestation verify`，将 SLSA 来源证明绑定到本仓库、构建工作流、源提交与 GitHub 托管 runner。任一检查不可用即停止。

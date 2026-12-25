@@ -24,6 +24,8 @@ Official Release assets for this candidate use the names:
 
 Download both architecture archives and `SHA256SUMS` into one empty directory so the checksum file can verify every listed asset; use only the archive matching `uname -m` (`aarch64` → `linux-arm64`, `x86_64` → `linux-x64`).
 
+The Release also carries an optional portable-source backup kit and its separate `.sha256` sidecar. It is not listed in `SHA256SUMS` and is not needed to install. Verify its release attestation and sidecar before using it; see [source backup notes](portable-source-kit-v0.5.md).
+
 **Verify in this order:**
 
 1. **Build provenance and Release membership.** Confirm the exact release commit and workflow. Require `immutable release` verification (`gh release verify`), then `gh release verify-asset` and `gh attestation verify` for each asset. Bind SLSA provenance to this repository, build workflow, source digest and GitHub-hosted runners. If any check is unavailable, stop.

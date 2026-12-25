@@ -74,10 +74,10 @@ SOURCE_PINS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "certifi-2026.10.23-source.tar.gz",
-        "size": 136463,
-        "sha256": "7691cf400878ed62ba28459f70968901eedbbd7451b6402e2cf197b3b422f821",
-        "origin": "https://github.com/certifi/python-certifi/tree/b60466c9f2882d9cf088943c650b0faac06c080c",
-        "purpose": "certifi tag 2026.10.23 source archive (tree 57dea1bac39c956953b2ce1991cb3d9f90feebfb), retaining LICENSE, certifi/cacert.pem, Makefile, strip-non-ascii and .github files (not Git history).",
+        "size": 136235,
+        "sha256": "2780dc8e8ee06a835e0f0285d9e234edc56dbabdfbc0ec2195b9ee93dc0f8ff8",
+        "origin": "https://github.com/certifi/python-certifi/archive/refs/tags/2026.10.23.tar.gz",
+        "purpose": "certifi tag 2026.10.23 archive from commit b60466c9f2882d9cf088943c650b0faac06c080c (tree 57dea1bac39c956953b2ce1991cb3d9f90feebfb), retaining LICENSE, certifi/cacert.pem, Makefile, strip-non-ascii and .github files (not Git history).",
         "license_notice": "MPL-2.0 LICENSE and source headers/tooling are retained from pinned tag 2026.10.23.",
     },
 )

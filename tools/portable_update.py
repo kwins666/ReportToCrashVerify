@@ -99,6 +99,12 @@ def asset(release, name):
 def verify(release, archive, commit, target, latest, package):
     if release.get('immutable') is not True or archive.name != package['name']:
         raise ValueError('immutable release and exact target filename required')
+    kit_name = f'rtc-{latest}-source-kit.tar.gz'
+    kit = asset(release, kit_name)
+    sidecar = asset(release, kit_name + '.sha256')
+    expected_sidecar_size = len(f"{kit['digest'][7:]}  {kit_name}\n")
+    if sidecar['size'] != expected_sidecar_size:
+        raise ValueError('source-kit sidecar size mismatch')
     tag = release['tag_name']
     sums = archive.with_name('SHA256SUMS')
     gh('release', 'verify', tag, '-R', REPO)

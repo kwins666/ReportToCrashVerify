@@ -45,6 +45,8 @@ class PortableBuildTests(unittest.TestCase):
             self.assertIn('local changes are not represented', text)
             self.assertNotIn('66591585d95dd4f6e236affe2acbbc42398ad995', text)
             self.assertIn('Review pending', text)
+            self.assertIn('## Optional backup download', text)
+            self.assertIn('rtc-<version>-source-kit.tar.gz', text)
             checks = text.split("<<'SHA256'\n")[1].split('\nSHA256\n')[0].splitlines()
             self.assertEqual(len(checks), 5)
             for line, name in zip(checks, ['db-6.0.19.tar.gz', 'Python-3.14.11.tar.xz',

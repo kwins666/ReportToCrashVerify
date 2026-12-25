@@ -36,7 +36,7 @@ TARGET_TRIPLE = {
 PINNED_PYTHON = "3.14.11"
 PINNED_GLIBC = "2.28"
 # Independent of the builder, source checkout and archive-supplied digests.
-PINNED_SOURCE_ACCESS = "92e85e0793ba9ec35c99bfb663167748d66cf8c0dcebaa1b4ad4a230475fc8cc"
+PINNED_SOURCE_ACCESS = "efd452ae83c04086d828740e84281f0dbfafa45636a233e9bd6f52940c343a00"
 PINNED_UPSTREAM = {
     "repository": "astral-sh/python-build-standalone",
     "release_tag": "20261215",

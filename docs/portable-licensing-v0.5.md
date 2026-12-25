@@ -94,6 +94,6 @@ report-to-crash-verify/
 
 ## 7. 源码备用包与负责人记录准备（2026-12-25）
 
-[`tools/source_kit.py`](../tools/source_kit.py) 可从已核验的六个上游归档构造确定性 `rtc-<version>-source-kit.tar.gz`，独立检查外层摘要、固定清单及源码字节；加入 certifi Git 标签快照后六项合计 63,419,293 B。方案、调用方法与发布渠道约束见[源码备用包方案](portable-source-kit-v0.5.md)。工具不下载、不上传；本提交没有变更发布资产契约（仍为两包与 `SHA256SUMS`）、没有发布或启用托管。
+[`tools/source_kit.py`](../tools/source_kit.py) 可从已核验的六个上游归档构造确定性 `rtc-<version>-source-kit.tar.gz`，独立检查外层摘要、固定清单及源码字节；加入 certifi 官方 GitHub 标签归档后六项合计 63,419,065 B。方案、调用方法与发布渠道约束见[源码备用包方案](portable-source-kit-v0.5.md)。发布工作流现按五资产契约集成源码包及独立 sidecar，并对其生成/验证来源证明；未执行正式发布或启用托管。
 
 可填写的复核记录见[负责人签核记录模板](license-review-record-v0.5.md)，当前 `PENDING`。工程侧已补充可验证事实，但签核人、日期、最终发布提交、制品摘要、决定和适用范围必须由获授权人员填写；未完成前 `third_party_notices_complete=false`。

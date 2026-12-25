@@ -1,6 +1,6 @@
 # v0.5.0-rc.1 分支验收与未完成门禁
 
-2026-12-25 · `feature/v0.5.0-portable` · **最新双架构验收见 §8.2：`bb6cb17` 四项修复已通过远端回归，尚未合并或发布。** 不同提交的证据分别记录，后续文档提交不改变已验证的制品身份。
+2026-12-25 · `feature/v0.5.0-portable` · **最新五资产候选验收见 §8.4：`99e46c9` 构建、源码备份包及五项来源证明通过；许可签核仍为 PENDING，尚未合并或发布。** 不同提交的证据分别记录，后续文档提交不改变已验证的制品身份。
 
 分支制品不替代正式发布提交的重建、attestation、immutable Release、DSH 真实宿主或负责人对许可告知的复核。另见 [PR 草稿及审查清单](pr-draft-v0.5.md)。
 
@@ -124,22 +124,43 @@
 - 首次下载中断后重新下载，外层 ZIP 摘要与 GitHub 元数据一致。三份资产分别通过[来源证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86604068)核验，绑定本仓库、构建工作流、上述提交、托管 runner 和本次运行。两包摘要与原生测试日志、校验清单及证明一致，独立归档检查通过，均为 `source_clean=true`、54 份许可镜像。每包第 5 节所列五份源码均与本地留存输入匹配；提交树及告知正文可匿名访问。
 - 以上结果覆盖 §8.1 的修复，不替代 §6 的真实宿主验收、正式升级测试或 §9 发布门禁。后续 PR 的文档提交及其检查结果须按各自提交识别。
 
-## 9. 尚未满足的发布门禁
-
-| 门禁 | 状态 |
-|---|---|
-| 最终提交的 Linux 双架构构建与独立验证 | 分支通过；正式发布提交须重跑 |
-| 最终资产 SLSA attestation + `SHA256SUMS` 验证 | 分支通过；不得沿用分支摘要作为正式发布摘要 |
-| 启用并验证 immutable releases / `gh release verify` | **BLOCKED**（需仓库管理员启用并 Gate 3 实测） |
-| DSH 真实宿主 | **部分通过**：发现、加载、移动、移出后数据保留通过；模型对话暂缓，§7 不代替真实宿主升级 |
-| Claude Code / Codex 实测 | **NOT_RUN**（仅兼容目标，不称已支持） |
-| 第三方许可告知负责人/法务复核 | **待复核**：取得说明已随包，Berkeley DB 覆盖范围、certifi 源形式及长期备用渠道待确认，见[复核清单](portable-licensing-v0.5.md)；`third_party_notices_complete=false` |
-| RC 预发布与 `v0.5.0` 稳定版 | **未创建**（先 rc 后稳定，Gate 2/3 单独确认） |
-
-### 8.3 PR 后续检查与源码备用包
+### 8.3 PR 后续检查与源码备份工具（历史证据）
 
 - [PR #5](https://github.com/kwins666/ReportToCrashVerify/pull/5) 的文档提交 `80e0cd2` 触发两轮离线测试，四个环境任务（Python 3.11/3.14）均成功；对应构建流水线 `51716636334` 按预期跳过（文档提交不含候选构建标记）。该提交不修改已验收的 `bb6cb17` 包字节。提交 `2faaf9c` 的[离线运行 51742989547](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51742989547)与[另一轮离线运行 51742993540](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51742993540)两组 Python 环境均成功；对应构建同样按预期跳过。
 - 本地新增离线备份工具 `tools/source_kit.py` 与 10 项测试，把 certifi Git 标签首选形式补入第三方源码备用包；校验加固提交 `60107b1` 后完整离线回归 `Ran 1602 tests in 345.747s`，`OK (skipped=1)`。本地演示包 63,240,300 B、SHA-256 `e0a38552d2d33bb39764974c6905a3f6fa4b7a225e1b2fc621a798871d5caf97`，复建字节一致，断网 Linux 检查、包内八文件哈希、篡改及截断拒绝通过。未发布该包或改动 Release 资产契约。
 - 许可签核记录仍为 `PENDING`；已提供[certifi 来源证据](portable-licensing-v0.5.md)和[可填写签核模板](license-review-record-v0.5.md)，须由获授权负责人填写最终提交、制品摘要、决定、条件及是否更新 `third_party_notices_complete`。
 
-下一步：在 Draft PR 中审阅变更，完成隔离 Linux DSH 宿主验收及负责人许可复核；决定是否授权把源码备用包加入发布资产。合并、仓库设置变更、打标签及发布均须另行授权。
+### 8.4 五资产发布契约验收（2026-12-25，最新候选 `99e46c9`）
+
+- 审查/交付提交 `99e46c9bbbdd592ecf1b888d4bc225ba420fb760`。[双架构构建 51748800955](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51748800955)成功：两个原生 runner 各在 Rocky 8、glibc 2.28、内核 `7.0.0-1020-azure` 完成 16 次调用及预期失败路径；`source-kit` 任务 33 秒；最终汇总/证明 40 秒。源码输入获取日志显示 6 个文件、63,419,065 B。
+- [完整离线测试 51748800903](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51748800903)：Python 3.11 与 3.14 各 `Ran 1609 tests`，均 `OK (skipped=2)`（384.560/534.157 秒）。本地同代码完整回归 `Ran 1609 tests in 339.166s`，`OK (skipped=1)`；包含 10 项源码备份测试与五资产契约测试。
+- 首次五资产尝试 `51748338260`（`b75ef0d`）中两架构构建、源码包任务均成功，但在 finalize 的证明核验步骤因缺少 `RTC_VERSION` 环境变量失败（`unbound variable`）。修复提交 `99e46c9` 为该步骤显式提供 `needs.build.outputs.version` 并加入回归测试；**失败运行未产出可验收的最终包，未沿用其资产或结果。**
+- 最终契约：`build` 仍只构建各架构归档；`source-kit` 获取固定六项源码、构建/检查源码包并上传；`finalize` 在四个原始文件就绪后生成仅含两架构归档的 `SHA256SUMS`（最终五个文件），核验源码包及其 sidecar，对 `dist/*` 五文件生成和验证 SLSA 证明。源码包与 sidecar 不进入 `SHA256SUMS`，安装步骤不要求下载源码。升级工具要求 Release 具备对应源码包及 sidecar 资产元数据，但不下载它们。
+
+[Actions 制品 17834636107](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51748800955/artifacts/17834636107)（外层 ZIP 184,989,508 B，SHA-256 `35defba33158e15d0e3f3fad9b45b7c0e1cfc8fd4e1c966cb0daffeaecb4540e`）包含以下五个文件，均匹配[公开 SLSA 证明 86665855](https://github.com/kwins666/ReportToCrashVerify/attestations/86665855)的五个 subject：
+
+| 文件 | 字节 | SHA-256 |
+|---|---:|---|
+| `rtc-0.5.0-rc.1-linux-arm64.tar.gz` | 53,781,556 | `7fe96aef5932a2e0b2e75e4a43ea3c4c054afbce872b0fb9687f7adbc2ece990` |
+| `rtc-0.5.0-rc.1-linux-x64.tar.gz` | 68,988,338 | `9c76c3e3975cc82e03db1e75b720a5a0f8d90061b65e2edf0a375df18efa3133` |
+| `rtc-0.5.0-rc.1-source-kit.tar.gz` | 63,240,124 | `452da1fa2252e715852925834e4d2f8b3dc6b7aa6277fe3809f9acdb2772972e` |
+| `rtc-0.5.0-rc.1-source-kit.tar.gz.sha256` | 99 | `31552af3f4e1bc0221a56e929bbd7f109c2494ebb2d37d95bdda5a89961bbd48` |
+| `SHA256SUMS` | 198 | `1515c14f6b583e077404b0cb3d854f09f883bce75cba510c0bb432c43b61be64` |
+
+- **核验方式说明：** 本轮 Actions bundle 下载过慢，取消后未以其下载内容作本地比对。改按 `99e46c9` 从本地已核验输入和干净源码重建五个文件，大小与摘要均与证明页和两架构 smoke 日志的 `archive_sha256` 一致；对重建的五个文件逐一执行 `gh attestation verify`，全部成功并记录 `51748800955/attempts/1`、仓库、工作流、提交、托管 runner 及各自 subject。
+- 两架构归档独立检查通过（`source_clean=true`、54 份许可镜像、4943 成员）；源码包 `source_kit check` 通过（6 项源码、63,419,065 B、`review_status=pending`）。断网只读 Linux ARM64 容器复验外层 sidecar、源码包检查、包内 8 个校验文件、两归档 `SHA256SUMS`；翻转一字节返回 `SHA256_MISMATCH`，截断最后 8 字节返回 `ARCHIVE_INVALID`。
+- 新便携包第 5 节的源码告知含可选备份下载说明并更新固定摘要；新源码包包含 certifi 官方标签归档（`2780dc8e…`）。这些是工程/来源证据，不解除[许可复核 PENDING](license-review-record-v0.5.md) 或 `third_party_notices_complete=false`。
+
+下一步：在 Draft PR 中审阅，完成隔离 Linux DSH 真实宿主验收及负责人许可复核；正式合并、仓库设置、标签、不可变 Release 及源码包发布须另行授权。
+
+## 9. 尚未满足的发布门禁
+
+| 门禁 | 状态 |
+|---|---|
+| 最终提交的 Linux 双架构构建与独立验证 | 分支五资产候选通过；正式发布提交须重跑 |
+| 最终资产 SLSA attestation + `SHA256SUMS` 验证 | 分支五文件证明通过；不得沿用分支摘要作为正式发布摘要 |
+| 启用并验证 immutable releases / `gh release verify` | **BLOCKED**（需仓库管理员启用并 Gate 3 实测） |
+| DSH 真实宿主 | **部分通过**：发现、加载、移动、移出后数据保留通过；模型对话暂缓，§7 不代替真实宿主升级 |
+| Claude Code / Codex 实测 | **NOT_RUN**（仅兼容目标，不称已支持） |
+| 第三方许可告知负责人/法务复核 | **待复核**：源码取得说明和同 Release 源码包已备，最终范围、正式渠道可用性由负责人确认，见[复核清单](portable-licensing-v0.5.md)；`third_party_notices_complete=false` |
+| RC 预发布与 `v0.5.0` 稳定版 | **未创建**（先 rc 后稳定，Gate 2/3 单独确认） |

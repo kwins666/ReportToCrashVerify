@@ -34,10 +34,10 @@ is not needed for installation. Verify the immutable
 Release, each downloaded asset's release association and the build attestations
 against the intended repository, workflow and independently confirmed commit
 before checking the hashes. Stop if any check is unavailable or fails. The
-[branch build at `bb6cb17`](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490)
+[branch build at `99e46c9`](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51748800955)
 passed native offline Rocky 8 tests for both architectures and has
-[build provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86604068).
-That does not establish Release immutability or host acceptance.
+[build provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86665855)
+for all five supplied files. That does not establish Release immutability or host acceptance.
 
 The earlier four-platform inventory found no PyPI provenance for four
 PyYAML 6.0.5 cp314 wheels, including the two Linux wheels. Locked hashes and

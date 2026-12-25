@@ -13,6 +13,10 @@ The v0.3 and v0.4 headings group changes since `v0.2.0` by development milestone
   record `0.5.0-rc.1`; existing run versions and legacy ownership are preserved.
 - Offline by default. The optional source-side preflight can query stable
   releases on request; it never installs or replaces a package.
+- Optional third-party source backup kit and sidecar accompany the two
+  portable archives and `SHA256SUMS` in the release contract. The six-source
+  kit includes the pinned certifi tag tooling; its review remains pending and
+  it is not needed for installation.
 - See [candidate notes](docs/release-v0.5.md) for test scope, pending host
   acceptance, verification requirements and the PyYAML provenance gap.
 

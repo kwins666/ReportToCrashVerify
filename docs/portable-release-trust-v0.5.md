@@ -1,6 +1,6 @@
 # v0.5.0 发布信任方案：Linux 制品、来源证明与发布门禁
 
-2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 状态：**分支候选制品 attestation 已验证；immutable release 尚未启用/验证，正式发布门禁未完成。**
+2026-12-25 · 基线 `v0.4.0`（`3950a82`）· 状态：**分支五资产候选 attestation 已验证；immutable release 尚未启用/验证，正式发布门禁未完成。**
 
 ## 1. 决定与适用范围
 
@@ -29,7 +29,7 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 
 ## 3. 本项目最终制品的 attestation 与 Release 门禁
 
-[`release-build.yml`](../.github/workflows/release-build.yml) 已在 `bb6cb17` [运行通过](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490)，两个原生 runner 都在下载前运行 `check_portable_inputs.py --contract-only`，并完成 Rocky 8 实包验收。契约通过不表示许可已签核。
+[`release-build.yml`](../.github/workflows/release-build.yml) 已在 `99e46c9` [运行通过](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51748800955)：构建两个原生归档及源码备份包（共四个下载插件/文件），汇总五个最终资产，全部生成并验证 attestation。首次 `b75ef0d` 尝试在 finalize 因未导出 `RTC_VERSION` 失败；`99e46c9` 已修复环境并加回归测试。契约/证明通过不表示许可已签核。
 
 1. **Build job（仅 `contents: read`）**：原生 `ubuntu-24.04-arm` / `ubuntu-24.04` 矩阵；`fetch_portable_inputs.py` 校验固定 runtime/wheels；`build_portable.py --source-commit "$GITHUB_SHA" --source-clean` 从干净工作树构建；`check_portable_archive.py` 独立检查并运行 Rocky 8 离线 smoke；上传候选归档。
 2. **Source backup job（仅 `contents: read`）**：在 `ubuntu-24.04` 上以 `fetch_portable_inputs.py --sources-dest` 获取六个固定上游源码输入；`source_kit.py build` 绑定 `$GITHUB_SHA` 与版本生成确定性源码包及 sidecar；`source_kit.py check` 独立检查后上传 `rtc-source-kit` 制品。源码包的 `review_status` 固定为 `pending`，不表示验收通过。
@@ -42,7 +42,7 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 - **PyPI provenance：** 2026-12-24 查询 24 个锁定 wheel：20 个 Integrity API 返回 200（仅可得性，未做密码学验证），4 个 PyYAML cp314 wheel 返回 404。Q3=A 决定已记录；最终发布说明必须披露，不称所有 wheel provenance 已验证。
 - **wheel 完整性：** 24 个 wheel 的文件名/平台标签/size/sha256 已固定在输入契约和锁定副本，实际下载重算一致；构建时再次验证后提取。
 - **本机工具：** 无 cosign/sigstore CLI；未安装。GitHub CLI 自带 attestation 验证可用；不要求额外付费工具。
-- **证明范围：** [分支证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86604068) 仅覆盖 `bb6cb17` 两个归档与摘要文件，不证明正式 Release。失败或缺少可信根时停止发布。
+- **证明范围：** [分支证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86665855) 覆盖 `99e46c9` 两架构归档、`SHA256SUMS`、源码备份包及独立 sidecar，共五个文件，不证明正式 Release。失败或缺少可信根时停止发布。
 
 ## 5. 状态清单
 
@@ -50,9 +50,10 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 |---|---|
 | 上游四固定 runtime SLSA + Release 验证 | **PASS（实测）** |
 | 本机 Apple Developer 身份/公证 | 不适用（Q1 不付费；v0.5.0 暂停 macOS 预构建） |
-| 本机 artifact attestation / 最终制品 | 旧三资产分支通过；五资产新契约及最终制品待本轮原生运行验证 |
+| 本机 artifact attestation / 最终制品 | **五资产分支通过**：重建五文件与证明摘要一致，逐项 `gh attestation verify` 成功；正式发布制品待验证 |
 | immutable release / `gh release verify` | **BLOCKED（未启用/未实测；需 Gate 3）** |
-| 最终 `SHA256SUMS` | 分支通过；正式发布须重新生成和验证 |
+| 最终 `SHA256SUMS` | 分支通过（只列两架构归档）；正式发布须重新生成和验证 |
+| 源码备份包与 sidecar | 分支生成/校验/证明通过；`review_status=pending`，正式发布及许可复核待完成 |
 | Linux 最终归档结构/许可/原生 smoke | 分支双包结构与原生 glibc 2.28 流程通过，见[验收记录](acceptance-v0.5.md)；不替代许可复核 |
 
 详细实测记录保存在仓库外研究证据（`rtc-p0-trust-policy/`、`rtc-p0-native/`、`rtc-v050-*`）；未提交临时二进制或私有路径。

@@ -1,6 +1,6 @@
 # 第三方源码备用包方案
 
-2026-12-25 · 适用 Python 运行时 pin `20261215` 的 Linux 便携包 · **工程工具与五资产发布流程已实现；正式 Release 尚未创建，许可签核仍待负责人确认。**
+2026-12-25 · 适用 Python 运行时 pin `20261215` 的 Linux 便携包 · **工程工具与五资产发布流程已实现并通过分支验证；正式 Release 尚未创建，许可签核仍待负责人确认。**
 
 本方案补充[源码取得说明](portable-source-access-v0.5.md)，不改变便携包内容、安装步骤或 54 份许可镜像。源码备用包用于上游地址失效时取得第三方对应源码，不是安装包，也不构成法律意见。
 
@@ -67,10 +67,10 @@ python3 -B tools/source_kit.py check /absolute/path/to/rtc-0.5.0-rc.1-source-kit
 
 ## 4. 本地实包验证（2026-12-25，尚未发布）
 
-以干净提交 `60107b17fcc23edf906dc9d41cc36ceed406b5c8` 从本地已核验输入生成：
+以提交 `99e46c9bbbdd592ecf1b888d4bc225ba420fb760` 从已核验输入重建，五文件大小与摘要均匹配[来源证明 86665855](https://github.com/kwins666/ReportToCrashVerify/attestations/86665855)的五个 subject，并逐项通过 `gh attestation verify`：
 
-- 归档：`rtc-0.5.0-rc.1-source-kit.tar.gz`，63,240,300 B，SHA-256 `e0a38552d2d33bb39764974c6905a3f6fa4b7a225e1b2fc621a798871d5caf97`；sidecar 为 `<digest>  <filename>\n`。此摘要仅为本地演示产物，不是正式发布资产。
-- 在同一环境独立构建第二次，归档字节与 sidecar 均与第一次逐字节相同。
-- 在无网络、只读根、非 root、无宿主挂载的 Linux ARM64 容器中，只读挂载源码树和产物：`sha256sum -c` 校验外层 sidecar 通过；`source_kit.py check` 返回成功（6 项源码、63,419,065 源码字节、`review_status=pending`）；解压后 `sha256sum -c SHA256SUMS` 的 8 个文件全部通过。
+- 归档：`rtc-0.5.0-rc.1-source-kit.tar.gz`，63,240,124 B，SHA-256 `452da1fa2252e715852925834e4d2f8b3dc6b7aa6277fe3809f9acdb2772972e`；sidecar 为 `<digest>  <filename>\n`，99 B，SHA-256 `31552af3f4e1bc0221a56e929bbd7f109c2494ebb2d37d95bdda5a89961bbd48`。它们是分支候选制品，不是已发布 Release 资产。
+- 在同一环境独立构建第二次，归档字节与 sidecar 均与第一次逐字节相同。此前 `b75ef0d` 的构建及源码包任务成功，但汇总步骤缺少 `RTC_VERSION` 环境导致最终证明核验失败；修复提交 `99e46c9` 补齐环境并加测试，失败运行资产未沿用。
+- 在无网络、只读根、非 root、无宿主挂载的 Linux ARM64 容器中，只读挂载源码树和产物：`sha256sum -c` 校验外层 sidecar 通过；`source_kit.py check` 返回成功（6 项源码、63,419,065 源码字节、`review_status=pending`）；解压后 `sha256sum -c SHA256SUMS` 的 8 个文件全部通过；两架构归档的 `SHA256SUMS` 也通过。
 - 在容器临时目录复制归档并翻转末尾一字节，保留原期望摘要运行检查，返回 `success=false`、`SHA256_MISMATCH`；截断最后 8 字节且不提供期望摘要时返回 `success=false`、`ARCHIVE_INVALID`。测试套件还覆盖重算清单/摘要、替换源码、额外/越界成员、符号链接、缺文件、非规范所有者名、错误提交/版本及一次性输入迭代器等拒绝路径。
-- 包保留于仓库外本地归档，未上传至 GitHub。尚未验证外部长期下载、最终发布资产或负责人签核。
+- 五文件均已由 `gh attestation verify` 核验；实际 Release、不可变设置及外部长期下载仍不存在。本轮 Actions bundle 因网络过慢未作为下载证据，使用本地重建字节核验同一提交证明，细节见[验收 §8.4](acceptance-v0.5.md#84-五资产发布契约验收2026-12-25最新候选-99e46c9)。

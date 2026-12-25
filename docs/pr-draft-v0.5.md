@@ -1,6 +1,6 @@
 # Draft: ship a self-contained Linux Skill for v0.5.0-rc.1
 
-**Base:** `main` · **Head:** `feature/v0.5.0-portable` · **Tested candidate:** `bb6cb17`.
+**Base:** `main` · **Head:** `feature/v0.5.0-portable` · **Tested candidate:** `99e46c9`.
 **Request:** review only. Do not merge, tag, publish, or change repository settings.
 
 ## Why and what changes
@@ -9,13 +9,13 @@ Linux users can run `bin/rtc` without provisioning Python, pip, uv, or a virtual
 
 - Keep user workspaces separate from the program. Reject legacy installer and portable build version mismatches. Update checks are offline by default; no automatic replacement or data migration.
 - Include bilingual guidance, 54 license/credit files and a build-specific source access section. The archive checker validates the section independently of the builder.
-- Build and test on native GitHub runners. Attest the two archives and `SHA256SUMS` together. This workflow does not publish a Release.
+- Build and test on native GitHub runners. Attest both portable archives, `SHA256SUMS`, the optional source backup kit and its separate sidecar together. This workflow does not publish a Release.
 
-## Evidence for `bb6cb17`
+## Evidence for `99e46c9`
 
-- [Native builds and Rocky 8 smoke tests](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490): both architectures passed the input contract before fetching and 16 CLI calls each on glibc 2.28. The [x64 probe](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411465) also passed.
-- [Offline matrix](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411473): Python 3.11 and 3.14 each ran 1,592 tests, with two skipped per environment.
-- Both downloaded archives and `SHA256SUMS` matched the [SLSA provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86604068). The archive checker passed for both packages. Each notice matched all five cached source archives.
+- [Five-asset build and provenance](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51748800955): native ARM64/x64 builds and 16 Rocky 8 CLI calls each passed on glibc 2.28; the source-kit job fetched and verified six inputs, built/checked the backup archive, and finalize proved and verified all five files. The earlier `b75ef0d` attempt failed only at final verification because the step lacked `RTC_VERSION`; fixed and covered by a test in `99e46c9`.
+- [Offline matrix](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51748800903): Python 3.11 and 3.14 each ran 1,609 tests, with two skipped per environment.
+- All five rebuilt files matched the [SLSA provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86665855) subjects and passed `gh attestation verify`. Both portable archives passed structural checks with 54 mirrored licenses; the optional source kit verified six pinned source archives and finished with `review_status=pending`. See §8.4 of the acceptance record for exact sizes/hashes and completed-container checks.
 - Earlier ARM64 DSH discovery and relocation checks used `6659158`, not this build. The driver called the CLI directly. The RC → simulated stable → RC rehearsal was not a real Release upgrade. See the [acceptance record](acceptance-v0.5.md) for exact scopes and hashes.
 
 ## Review findings addressed in `a99a918`
@@ -29,8 +29,8 @@ Second-pass review found no new blockers in those changes. The candidate above i
 
 ## Follow-up: source backup kit and license review packet
 
-- Added an offline-only `tools/source_kit.py` and ten tests for deterministic third-party source backup archives. It verifies fixed bytes, canonical metadata (including gzip trailer and owner checks) and `review_status=pending`, and never uploads or publishes. A local six-source kit includes the certifi tag source (`b60466c9…`) with its Makefile and `strip-non-ascii` tooling; deterministic rebuild, disconnected Linux verification, corruption and truncation rejection passed. See the [proposed channel and evidence](portable-source-kit-v0.5.md).
-- The existing release contract still has exactly three assets. Publishing a kit as a Release asset requires updating that contract and explicit approval; no release upload or setting change has been made.
+- Added an offline-only `tools/source_kit.py` and ten tests for deterministic third-party source backup archives. It verifies fixed bytes, canonical metadata (including gzip trailer and owner checks) and `review_status=pending`, and never uploads or publishes. A six-source kit includes the certifi tag archive (`b60466c9…`) with its Makefile and `strip-non-ascii` tooling; deterministic rebuild, disconnected Linux verification, corruption and truncation rejection passed. See the [kit, channel and evidence](portable-source-kit-v0.5.md).
+- The release contract now has exactly five assets: two portable archives, `SHA256SUMS` listing those two only, `rtc-<version>-source-kit.tar.gz` and its independent `.sha256`. The source-kit job fetches pinned sources and validates them; finalize checks all files and attests/verifies all five. Installation still needs only the matching archive, and no release upload, tag, or setting change has been made.
 - Added a [license review record template](license-review-record-v0.5.md). It is deliberately unsigned: the owner must confirm scope, final release hashes, conditions and the channel before `third_party_notices_complete` can change. No legal conclusion is claimed.
 
 ## Separate release gates

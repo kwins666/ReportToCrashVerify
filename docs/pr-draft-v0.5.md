@@ -27,6 +27,12 @@ Linux users can run `bin/rtc` without provisioning Python, pip, uv, or a virtual
 
 Second-pass review found no new blockers in those changes. The candidate above includes the fixes. The subsequent documentation-only commit records the evidence; it is not the attested build commit. Reviewers: please check the installation failure paths, upgrade compatibility boundary and outstanding release gates.
 
+## Follow-up: source backup kit and license review packet
+
+- Added an offline-only `tools/source_kit.py` and tamper tests for deterministic third-party source backup archives. It verifies fixed bytes, writes canonical metadata with `review_status=pending`, and never uploads or publishes. A local six-source kit includes the certifi tag source (`b60466c9…`) with its Makefile and `strip-non-ascii` tooling; deterministic rebuild, disconnected Linux verification and corruption rejection passed. See the [proposed channel and evidence](portable-source-kit-v0.5.md).
+- The existing release contract still has exactly three assets. Publishing a kit as a Release asset requires updating that contract and explicit approval; no release upload or setting change has been made.
+- Added a [license review record template](license-review-record-v0.5.md). It is deliberately unsigned: the owner must confirm scope, final release hashes, conditions and the channel before `third_party_notices_complete` can change. No legal conclusion is claimed.
+
 ## Separate release gates
 
 Keep `third_party_notices_complete=false` pending [source and license review](portable-licensing-v0.5.md). Disclose missing PyPI provenance for the two Linux PyYAML wheels. Finish authorized bilingual model and real-host upgrade tests; Claude Code and Codex remain unverified. Rebuild from the approved release commit, verify immutable Release settings and published assets separately, and obtain explicit approval for each publishing step. Do not reuse branch hashes. If an upgrade fails, restore the previous program directory without rewriting external data; preserve original `0.2.0` reports that return `REPORT_STALE`.

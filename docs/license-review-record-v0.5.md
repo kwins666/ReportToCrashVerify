@@ -10,6 +10,7 @@
 - 已通过双架构 CI 的候选提交：`bb6cb170a85c80148f540dfb845ed1592ebd1806`；[构建 51714411490](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490)、[离线矩阵 51714411473](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411473)、[来源证明 86604068](https://github.com/kwins666/ReportToCrashVerify/attestations/86604068)。两包均为 `0.5.0-rc.1`，ARM64 53,781,069 B、SHA-256 `84e57315e1689fa54473d21d47011d33c9aa4e221c9fa8c1d4288d126bf53121`；x64 68,986,855 B、SHA-256 `db7df32c6833bac6651519664a671b8cef59645c8a496bf9f3ca732682dd5ca8`。
 - 该候选每包装有 54 份许可/署名镜像、`THIRD_PARTY_NOTICES` 五份可选源码取得说明，且已独立验证第 5 节的五项摘要。详细追溯见[许可记录](portable-licensing-v0.5.md)与[源码取得说明](portable-source-access-v0.5.md)。
 - 新增工程草案 [`portable-source-kit-v0.5.md`](portable-source-kit-v0.5.md) 把 certifi Git 标签首选形式补入六项本地可重建备份；它不改变上述已测候选的字节，也不等于已有外部备用下载渠道。
+- 本地演示源码包（`9b1c255`，六项）已完成确定性复建、断网 Linux 容器校验及篡改拒绝，摘要见[源码包方案 §4](portable-source-kit-v0.5.md#4-本地实包验证2026-12-25尚未发布)。该包未上传，不是 Release 资产。
 - 复核工具：[`portable_licenses.py`](../tools/portable_licenses.py)、[`check_portable_archive.py`](../tools/check_portable_archive.py)、[`source_kit.py`](../tools/source_kit.py) 及对应测试。`third_party_notices_complete=false` 是机器可读清单和检查器的安全默认值，未经人工复核不得改为 true。
 
 ## 2. 已核对的工程事实

@@ -66,3 +66,28 @@ report-to-crash-verify/
 - [ ] 将核实后的源码取得说明随包交付，并在发行说明中指明位置。用无仓库权限的环境按说明复验，确认保留了版权、条件及免责声明；不能满足时暂停分发并重新评审运行时方案，不静默裁剪标准库。
 - [ ] 确认上游 MPL-2.0 覆盖哪些文件、是否有修改或对应源码提供义务，记录理由与告知路径。保留两份不同 CPython 文本，核对 pip/vendor、六包及项目自身 LICENSE/NOTICE 的归属和署名。
 - [ ] 正式构建后重跑双包结构、镜像、原位许可、源码链接和摘要核对；确认 PyYAML 来源缺口已披露。留存 **负责人、日期、发布提交、双包 SHA-256、证据链接、结论与例外** 后再决定是否更新 `third_party_notices_complete`。更换版本、运行时或依赖后重新审查。
+
+## 6. 源码与许可追溯（2026-12-25，工程核查，不代替签核）
+
+**建议：保留完整运行时，在现有两包的 `THIRD_PARTY_NOTICES` 内附来源、取用步骤和摘要。** [英文取得说明草稿](portable-source-access-v0.5.md) 中的五份源码已匿名下载，合计 63,282,830 B。它们是供两架构共用的上游材料，不是要放入 Skill 扫描目录的内容。本轮未修改生成器、54 份许可清单、构建输入或发行资产。
+
+复验：从草稿重新提取五个 URL 并匿名下载，五项 SHA-256 再次通过；分支源码树匿名访问 HTTP 200。将首次下载的文件只读挂载至断网 Linux，按草稿执行 `sha256sum --check --strict`，五项均为 `OK`。未验证长期备用地址或最终发行版。
+
+### Berkeley DB 与 CPython
+
+- [固定提交的下载清单](https://github.com/astral-sh/python-build-standalone/blob/e71e6429170678ded6b7c5033cb9a71254df6260/pythonbuild/downloads.json) 将 `bdb` 指定为 Sleepycat 许可的 6.0.19。DB 和 CPython 下载体积、摘要均匹配该清单。[上游变更说明](https://github.com/astral-sh/python-build-standalone/releases/tag/20251031) 与 §5 实物吻合。不要用其他 6.x 版本或不同许可的源码代替。
+- DB 源码原件 `LICENSE` 为 7,310 B，SHA-256 `b78815181a53241f9347c6b47d1031fd669946f863e1edc807a291354cec024b`。两包镜像 7,293 B；逐字比较仅源码原件多开头 17 B `/*-\n * $Id$\n */\n\n`。保留原件及上游镜像各自的原始字节，不改写镜像。CPython 源码顶层 `LICENSE` 与两包标准库镜像 13,804 B 完全一致，不取代提供方另附的 36,164 B 文本。
+- [DB 构建脚本](https://github.com/astral-sh/python-build-standalone/blob/e71e6429170678ded6b7c5033cb9a71254df6260/cpython-unix/build-bdb.sh) 解包后使用 `--enable-dbm --disable-shared`、`ac_cv_func_pthread_yield=no` 和 `-fPIC`，该脚本无显式打补丁步骤。[CPython 构建脚本](https://github.com/astral-sh/python-build-standalone/blob/e71e6429170678ded6b7c5033cb9a71254df6260/cpython-unix/build-cpython.sh#L661-L666) 选择 `bdb`；[扩展配置](https://github.com/astral-sh/python-build-standalone/blob/e71e6429170678ded6b7c5033cb9a71254df6260/cpython-unix/extension-modules.yml#L204-L227) 用 `USE_BERKDB`、链接 `db`、构建共享 `_dbm`。提供方归档中 74 份 `.patch` 未命中 `_dbmmodule.c` 字面路径；这不证明 CPython 未修改或所有补丁都应用了，须保留整套构建源和条件规则。
+- [许可第 3 条](../packaging/third-party/python-build-standalone/20261215/licenses/LICENSE.bdb.txt#L18-L27) 涉及 DB、使用它的随附软件及可执行文件所含模块。先纳入 DB、CPython、提供方补丁与配置、对应 RTC 源码；签核前按两架构实际链接输入和调用关系确认是否还需其他源码。不能以 RTC 未直接调用 DB、或只提供 `_dbmmodule.c` 为充分依据。
+
+### MPL-2.0 要按文件区分
+
+1. **构建工具。** [上游维护者说明](https://github.com/astral-sh/python-build-standalone/issues/534#issuecomment-2671808133) 强调许可针对提供方项目本身。不能仅因使用该构建工具而推定整个 RTC 适用 MPL，也不能把早期问答当成当前归档所有文件的豁免。若镜像构建源码，应保留 MPL 文本、文件头和其他组件告知；逐文件复核可能进入产物的补丁内容。
+2. **证书数据。** 两份 `install_only` 中发现独立的 certifi MPL 告知。pip 26.3.1 安装副本、`ensurepip` 内置 wheel、[pip 源码](https://pypi.org/project/pip/26.3.1/) 和 [certifi 源码](https://pypi.org/project/certifi/2026.10.23/) 的 `cacert.pem` 均为 235,863 B，SHA-256 `2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b`，对应 989 B 许可一致。SPDX 列表出现 MPL 名称本身不证明适用。保留原始告知和 PEM，确认修改首选形式是否还需特定 NSS `certdata.txt` 版本及转换材料；滚动 `tip` 链接不能充当不可变版本。
+3. **复核标准。** 对照 [MPL §§3.1–3.4](../packaging/third-party/python-build-standalone/20261215/licenses/LICENSE#L160-L204)：区分源形式、可执行形式和较大作品，保留告知和接收人权利；对适用的可执行形式，在合理时间内告知取得相应源码的方式，费用不超过向接收者分发的成本。当前方案拟免费提供。标记搜索不是穷尽性权属审计。
+
+### 交付和失败处理
+
+1. 发布负责人先确认上述范围、许可、长期可用性及公开联系人。核对草稿中的 RTC 链接与最终 `source_commit`，不可沿用分支 SHA。对需要分发的原始源码保留不可变副本及许可。首选已有、无需登录的公开地址，加上由项目控制的免费备用下载；GitHub 自动生成的压缩字节可能改变，须保留已核验副本。私有本地缓存不等于用户可取得。
+2. 确认后把取得说明按实际构建提交渲染进现有顶层告知，不另加启动依赖、不自动联网。独立检查器验证告知内容与版本、摘要、提交一致；发行说明指出包内位置。若选择新增 Release 源码资产，须先调整资产白名单、摘要及证明流程并获单独授权，不能悄悄加第四项资产。
+3. 带着两个最终包，在无仓库权限的环境逐个试取、运行草稿校验块，核对许可差异、证书副本、模块来源与备用通道。缺失、漂移、无法免费提供或适用范围未定时停止分发。最终复核前保持 `third_party_notices_complete=false`。本轮未上传源码、未启用托管、未承诺长期服务。

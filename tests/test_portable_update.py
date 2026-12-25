@@ -18,6 +18,8 @@ class UpdateTests(unittest.TestCase):
         fixture = make_fixture(self.root)
         args = build_kwargs(fixture, self.root / 'old', keep_stage=True)
         self.live = Path(build_portable(**args)['stage'])
+        source = fixture['source_root'] / 'skills/report-to-crash-verify/scripts/run_store.py'
+        source.write_text(source.read_text().replace("RTC_VERSION = '0.5.0-rc.1'", "RTC_VERSION = '0.5.0'"))
         args.update(version='0.5.0', out_dir=self.root / 'new', source_clean=True)
         product = build_portable(**args)
         self.archive = Path(product['archive'])

@@ -30,6 +30,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools.portable_licenses import LicenseError, build_license_mirror, UPSTREAM_DIR
+from tools.skill_version import require_skill_version
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -458,6 +459,10 @@ def build_portable(
     partial = out_dir / f".{archive_name}.tmp"
     try:
         _stage_skill(Path(source_root), stage_root)
+        try:
+            require_skill_version(stage_root, version)
+        except ValueError as exc:
+            raise BuildError(str(exc)) from exc
         _extract_runtime(Path(runtime_archive), stage_root, target["runtime"])
         _install_wheels(Path(wheels_dir), wheels, stage_root)
         license_result = build_license_mirror(

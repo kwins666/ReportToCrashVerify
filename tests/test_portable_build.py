@@ -18,6 +18,14 @@ def _sha(data: bytes) -> str:
 
 
 class PortableBuildTests(unittest.TestCase):
+    def test_stable_label_cannot_be_applied_to_candidate_code(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = make_fixture(root)
+            with self.assertRaisesRegex(BuildError, 'RTC_VERSION'):
+                build_portable(**build_kwargs(fixture, root / 'out', version='0.5.0'))
+            self.assertFalse(list((root / 'out').glob('*.tar.gz')))
+
     def test_build_is_deterministic_and_excludes_non_portable_sources(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

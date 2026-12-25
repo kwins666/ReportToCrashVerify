@@ -2,6 +2,7 @@
 import json
 import hashlib
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,38 @@ class LocalizedReportTests(unittest.TestCase):
         self.assertEqual(versions['skill'], versions['rtc'])
         self.assertEqual(json.loads((run / 'environment.json').read_text())['rtc'],
                          versions['rtc'])
+
+    def test_candidate_to_stable_rehearsal_and_rollback_preserve_run_bytes(self):
+        # Exercise actual CLI processes; the stable code is a temporary version fixture.
+        stable = self.root / 'stable'
+        shutil.copytree(cli_support.SCRIPTS.parent, stable,
+                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+        store = stable / 'scripts/run_store.py'
+        store.write_text(store.read_text().replace("RTC_VERSION = '0.5.0-rc.1'", "RTC_VERSION = '0.5.0'"))
+        candidate = cli_support.ENTRY
+        future = stable / 'scripts/rtc.py'
+        env = self.env | {'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': ''}
+
+        def snapshot(out):
+            return {f.relative_to(out): f.read_bytes() for f in out.rglob('*') if f.is_file()}
+
+        for writer, reader, version in ((candidate, future, '0.5.0-rc.1'), (future, candidate, '0.5.0')):
+            with self.subTest(version=version):
+                out = self.root / version
+                base = ['--project', str(self.p), '--output', str(out)]
+                init = cli_support.call_script(self.p, writer, 'init', *base, env=env)
+                self.assertEqual(init['data']['versions']['rtc'], version)
+                self.assertEqual(init['data']['versions']['skill'], version)
+                base.extend(['--run', init['run_id']])
+                report = ['report', *base, '--locale', 'zh-CN']
+                cli_support.call_script(self.p, writer, *report, env=env)
+                html = out / 'runs' / init['run_id'] / 'reports/summary.zh-CN.html'
+                self.assertIn(f'证据裁决库 v{version}</p>', html.read_text())
+                before = snapshot(out)
+                cli_support.call_script(self.p, reader, 'status', *base, env=env)
+                self.assertTrue(cli_support.call_script(self.p, reader, 'validate', *base, env=env)['data']['valid'])
+                self.assertFalse(cli_support.call_script(self.p, reader, *report, env=env)['data']['changed'])
+                self.assertEqual(snapshot(out), before)
 
     def test_legacy_header_and_escaped_recorded_version(self):
         for version, expected in (

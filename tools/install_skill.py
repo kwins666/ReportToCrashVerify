@@ -61,9 +61,11 @@ from typing import Iterable, Mapping, Sequence
 try:  # Imported as ``tools.install_skill``.
     from . import platforms as _platforms
     from .platforms import dsh, PlatformError
+    from .skill_version import require_skill_version
 except ImportError:  # pragma: no cover - executed as a script from tools/
     import platforms as _platforms
     from platforms import dsh, PlatformError
+    from skill_version import require_skill_version
 
 
 TOOL_VERSION = '0.4.0'
@@ -1193,6 +1195,13 @@ def install(*, home: str | os.PathLike[str] | None = None,
         raise InstallerError(error.message, code=error.code, exit_code=2) from error
     repo_path = _resolve_repo(repo)
     source_skill = _ensure_source_valid(repo_path)
+    try:
+        require_skill_version(source_skill, TOOL_VERSION)
+    except ValueError as exc:
+        raise InstallerError(
+            f'{exc}. Legacy install/upgrade requires the v{TOOL_VERSION} checkout; '
+            'for portable packages use the verified archive instead.', code='BAD_REPO', exit_code=2
+        ) from exc
     pins, req_path, req_digest = _read_requirements(repo_path)
     paths.repo = repo_path
     mode = 'dev' if dev else 'copy'

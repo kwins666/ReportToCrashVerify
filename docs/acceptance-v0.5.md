@@ -138,8 +138,8 @@
 
 ### 8.3 PR 后续检查与源码备用包
 
-- [PR #5](https://github.com/kwins666/ReportToCrashVerify/pull/5) 的文档提交 `80e0cd2` 触发两轮离线测试，四个环境任务（Python 3.11/3.14）均成功；对应构建流水线 `51716636334` 按预期跳过（文档提交不含候选构建标记）。该提交不修改已验收的 `bb6cb17` 包字节。
-- 本地新增离线备份工具 `tools/source_kit.py` 与 7 项测试（提交 `9b1c255`），把 certifi Git 标签首选形式补入第三方源码备用包；含新测试的完整离线回归 `Ran 1599 tests in 347.006s`，`OK (skipped=1)`。本地演示包 63,240,332 B、SHA-256 `9fceab1d1b61174f8bbc3a86201f58b4bf527e4677e0a177e60e7d73608a44df`，复建字节一致，断网 Linux 检查、包内八文件哈希及篡改拒绝通过。未发布该包或改动 Release 资产契约。
+- [PR #5](https://github.com/kwins666/ReportToCrashVerify/pull/5) 的文档提交 `80e0cd2` 触发两轮离线测试，四个环境任务（Python 3.11/3.14）均成功；对应构建流水线 `51716636334` 按预期跳过（文档提交不含候选构建标记）。该提交不修改已验收的 `bb6cb17` 包字节。提交 `2faaf9c` 的[离线运行 51742989547](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51742989547)与[另一轮离线运行 51742993540](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51742993540)两组 Python 环境均成功；对应构建同样按预期跳过。
+- 本地新增离线备份工具 `tools/source_kit.py` 与 10 项测试，把 certifi Git 标签首选形式补入第三方源码备用包；校验加固提交 `60107b1` 后完整离线回归 `Ran 1602 tests in 345.747s`，`OK (skipped=1)`。本地演示包 63,240,300 B、SHA-256 `e0a38552d2d33bb39764974c6905a3f6fa4b7a225e1b2fc621a798871d5caf97`，复建字节一致，断网 Linux 检查、包内八文件哈希、篡改及截断拒绝通过。未发布该包或改动 Release 资产契约。
 - 许可签核记录仍为 `PENDING`；已提供[certifi 来源证据](portable-licensing-v0.5.md)和[可填写签核模板](license-review-record-v0.5.md)，须由获授权负责人填写最终提交、制品摘要、决定、条件及是否更新 `third_party_notices_complete`。
 
 下一步：在 Draft PR 中审阅变更，完成隔离 Linux DSH 宿主验收及负责人许可复核；决定是否授权把源码备用包加入发布资产。合并、仓库设置变更、打标签及发布均须另行授权。

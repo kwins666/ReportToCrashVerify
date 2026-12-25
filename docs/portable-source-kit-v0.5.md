@@ -57,7 +57,7 @@ python3 -B tools/source_kit.py check /absolute/path/to/rtc-0.5.0-rc.1-source-kit
   --version 0.5.0-rc.1 --source-commit <40-lowercase-hex-commit> --sha256 <expected-kit-sha256>
 ```
 
-检查器流式读取，不落盘解包；校验外层摘要、单一顶层、固定成员与模式、规范元数据、清单/README/摘要文本、六个源码大小与摘要。任何重算清单或摘要的篡改也不能替代固定值。通过后，解压目录内仍可运行 `sha256sum -c SHA256SUMS`；若使用者不使用 Python，可仅依赖外层摘要/来源证明和标准哈希工具。
+检查器流式读取，不落盘解包；校验外层摘要、单一顶层、固定成员与模式、规范元数据（含所有者名）、清单/README/摘要文本、六个源码大小与摘要，并排空 gzip 流以检查 CRC、截断和尾部多余字节。任何重算清单或摘要的篡改也不能替代固定值。通过后，解压目录内仍可运行 `sha256sum -c SHA256SUMS`；若使用者不使用 Python，可仅依赖外层摘要/来源证明和标准哈希工具。
 
 该工具及测试 [`tests/test_source_kit.py`](../tests/test_source_kit.py) 只提供工程完整性与可复验性，不把 `review_status` 改成已签核。
 
@@ -71,10 +71,10 @@ python3 -B tools/source_kit.py check /absolute/path/to/rtc-0.5.0-rc.1-source-kit
 
 ## 4. 本地实包验证（2026-12-25，尚未发布）
 
-以干净提交 `9b1c2551f14837004c4f33dbe02b614f25e5567e` 从本地已核验输入生成：
+以干净提交 `60107b17fcc23edf906dc9d41cc36ceed406b5c8` 从本地已核验输入生成：
 
-- 归档：`rtc-0.5.0-rc.1-source-kit.tar.gz`，63,240,332 B，SHA-256 `9fceab1d1b61174f8bbc3a86201f58b4bf527e4677e0a177e60e7d73608a44df`；sidecar 为 `<digest>  <filename>\n`。此摘要仅为本地演示产物，不是正式发布资产。
+- 归档：`rtc-0.5.0-rc.1-source-kit.tar.gz`，63,240,300 B，SHA-256 `e0a38552d2d33bb39764974c6905a3f6fa4b7a225e1b2fc621a798871d5caf97`；sidecar 为 `<digest>  <filename>\n`。此摘要仅为本地演示产物，不是正式发布资产。
 - 在同一环境独立构建第二次，归档字节与 sidecar 均与第一次逐字节相同。
 - 在无网络、只读根、非 root、无宿主挂载的 Linux ARM64 容器中，只读挂载源码树和产物：`sha256sum -c` 校验外层 sidecar 通过；`source_kit.py check` 返回成功（6 项源码、63,419,293 源码字节、`review_status=pending`）；解压后 `sha256sum -c SHA256SUMS` 的 8 个文件全部通过。
-- 在容器临时目录复制归档并翻转末尾一字节，保留原期望摘要运行检查，返回 `success=false`、`SHA256_MISMATCH`。测试套件还覆盖重算清单/摘要、替换源码、额外/越界成员、符号链接、缺文件、错误提交/版本等拒绝路径。
+- 在容器临时目录复制归档并翻转末尾一字节，保留原期望摘要运行检查，返回 `success=false`、`SHA256_MISMATCH`；截断最后 8 字节且不提供期望摘要时返回 `success=false`、`ARCHIVE_INVALID`。测试套件还覆盖重算清单/摘要、替换源码、额外/越界成员、符号链接、缺文件、非规范所有者名、错误提交/版本及一次性输入迭代器等拒绝路径。
 - 包保留于仓库外本地归档，未上传至 GitHub。尚未验证外部长期下载、最终发布资产或负责人签核。

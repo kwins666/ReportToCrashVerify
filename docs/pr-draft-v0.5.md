@@ -29,7 +29,7 @@ Second-pass review found no new blockers in those changes. The candidate above i
 
 ## Follow-up: source backup kit and license review packet
 
-- Added an offline-only `tools/source_kit.py` and tamper tests for deterministic third-party source backup archives. It verifies fixed bytes, writes canonical metadata with `review_status=pending`, and never uploads or publishes. A local six-source kit includes the certifi tag source (`b60466c9…`) with its Makefile and `strip-non-ascii` tooling; deterministic rebuild, disconnected Linux verification and corruption rejection passed. See the [proposed channel and evidence](portable-source-kit-v0.5.md).
+- Added an offline-only `tools/source_kit.py` and ten tests for deterministic third-party source backup archives. It verifies fixed bytes, canonical metadata (including gzip trailer and owner checks) and `review_status=pending`, and never uploads or publishes. A local six-source kit includes the certifi tag source (`b60466c9…`) with its Makefile and `strip-non-ascii` tooling; deterministic rebuild, disconnected Linux verification, corruption and truncation rejection passed. See the [proposed channel and evidence](portable-source-kit-v0.5.md).
 - The existing release contract still has exactly three assets. Publishing a kit as a Release asset requires updating that contract and explicit approval; no release upload or setting change has been made.
 - Added a [license review record template](license-review-record-v0.5.md). It is deliberately unsigned: the owner must confirm scope, final release hashes, conditions and the channel before `third_party_notices_complete` can change. No legal conclusion is claimed.
 

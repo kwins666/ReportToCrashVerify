@@ -98,6 +98,11 @@ class LocalizedReportTests(unittest.TestCase):
         self.assertIn('1.0.0&lt;x&gt;', other)
         self.assertNotIn('<x>', other)
 
+    def test_localized_detail_returns_to_chinese_summary(self):
+        detail = report_zh.render_finding({'id': 'FIND-001'}, {})
+        self.assertIn('href="../summary.zh-CN.html">返回总览</a>', detail)
+        self.assertIn('href="../summary.html">英文总览</a>', detail)
+
     def test_zh_report_writes_localized_summary_and_is_valid(self):
         reply = cli_support.call(self.p, 'report', '--locale', 'zh-CN', '--run', self.run_id, env=self.env)
         self.assertEqual(reply['data']['locale'], 'zh-CN')

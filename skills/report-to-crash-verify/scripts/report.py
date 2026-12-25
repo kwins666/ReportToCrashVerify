@@ -947,8 +947,8 @@ def _md_table_cell(value):
 
 def _markdown_crash_stack(value, heading_level):
     """Render one validated structured crash-stack excerpt as Markdown."""
-    excerpt = crash_stack.format_excerpt(
-        value, omitted_label='... {count} frames omitted ...')
+    # Fenced Markdown displays escaped HTML entities literally.
+    excerpt = crash_stack.format_excerpt(value, annotation_arrow='→')
     issue = (crash_stack.issue_label(value)
              if isinstance(value.get('error_type'), str) else None)
     span_labels = []

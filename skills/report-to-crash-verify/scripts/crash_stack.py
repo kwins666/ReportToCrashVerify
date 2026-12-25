@@ -528,7 +528,8 @@ def validate_record_crash_stack(record, artifacts):
     return None
 
 
-def format_excerpt(value, *, omitted_label='... {count} frames omitted ...'):
+def format_excerpt(value, *, omitted_label='... {count} frames omitted ...',
+                   annotation_arrow='->'):
     """Join ERROR, head, optional marker, tail and SUMMARY.
 
     When reviewed source annotations are present (new ``head10-tail10-v1``
@@ -552,7 +553,7 @@ def format_excerpt(value, *, omitted_label='... {count} frames omitted ...'):
                     and isinstance(line, int) and not isinstance(line, bool)
                     and line > 0):
                 annotations[number] = (
-                    f'  ->  {function} ({path}:{line})')
+                    f'  {annotation_arrow}  {function} ({path}:{line})')
 
     def display(frame):
         match = _FRAME_RE.match(frame)

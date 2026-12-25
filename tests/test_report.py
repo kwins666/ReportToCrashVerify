@@ -1,6 +1,8 @@
 import html
 import json
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from copy import deepcopy
@@ -1130,7 +1132,7 @@ class ReportCrashStackMarkdownTests(unittest.TestCase):
                           + crash_stack['tail_frames']):
                 index = int(frame.split('#', 1)[1].split(' ', 1)[0])
                 self.assertIn(
-                    f'frame_{index} '
+                    f'  →  frame_{index} '
                     f'(src/frame_{index:03d}.c:{index + 10})',
                     text)
             self.assertNotIn('#10 ', text)
@@ -1247,6 +1249,32 @@ class ReportCrashStackHtmlTests(unittest.TestCase):
         self.assertEqual(document.count('<script'), 2)
         self.assertIn('\\u003cscript\\u003ealert', document)
         self.assertIn('function crashStackText(stack)', js_script(document))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required for template execution')
+    def test_html_frame_text_and_caption_with_partial_annotations(self):
+        stack, _, _ = crash_stack_v2_case(40)
+        stack['source_annotations'] = stack['source_annotations'][1:][::-1]
+        script = js_script(render([self.confirmed_row(stack)])['html'])
+        names = ('isObject', 'displayText', 'hasOwnKey', 'crashStackText',
+                 'crashStackSourceText')
+        functions = [re.search(r'function ' + name + r'\(.*?\n  \}', script,
+                               re.DOTALL).group() for name in names]
+        program = '\n'.join(functions) + '''
+const stack = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+console.log(JSON.stringify([crashStackText(stack), crashStackSourceText(stack)]));
+'''
+        text, caption = json.loads(subprocess.check_output(
+            ['node', '-e', program], input=json.dumps(stack), text=True, timeout=10))
+        lines = text.splitlines()
+        self.assertEqual(lines[1], stack['head_frames'][0])
+        self.assertEqual(lines[11], '... 20 frames omitted ...')
+        frames = lines[1:11] + lines[12:-1]
+        self.assertEqual(len(frames), 20)
+        for line, number in zip(frames[1:], [*range(1, 10), *range(30, 40)]):
+            self.assertIn(f'#{number} ', line)
+            self.assertTrue(line.endswith(
+                f'  ->  frame_{number} (src/frame_{number:03d}.c:{number + 10})'))
+        self.assertIn('Symbolized 19/20 frames', caption)
 
     def test_interactive_html_supports_issue_type_and_symbolized_frames(self):
         crash_stack, _, _ = crash_stack_v2_case(40)

@@ -30,9 +30,9 @@ The release must supply `rtc-0.5.0-rc.1-linux-arm64.tar.gz`,
 Release, each downloaded asset's release association and the build attestations
 against the intended repository, workflow and independently confirmed commit
 before checking the hashes. Stop if any check is unavailable or fails. The
-[branch build](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51575079425)
+[branch build at `cdea465`](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246)
 passed native offline Rocky 8 tests for both architectures and has
-[build provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86325155).
+[build provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86594270).
 That does not establish Release immutability or host acceptance.
 
 The earlier four-platform inventory found no PyPI provenance for four
@@ -43,11 +43,11 @@ The package includes `THIRD_PARTY_NOTICES` and 54 license/credit files;
 Both Linux `_dbm` extensions contain Berkeley DB 6.0.19. New builds include
 the RTC commit link and [source retrieval instructions](portable-source-access-v0.5.md)
 in section 5 of `THIRD_PARTY_NOTICES`, with five optional downloads and
-SHA-256 checks. The earlier branch build above predates this section.
+SHA-256 checks. Both downloaded archives passed these source checks.
 Distribution remains blocked pending review of source coverage, availability
 and the final packages. No source download is required to use the Skill.
 
-DSH 0.3.0-rc.5 on Linux ARM64 discovered and loaded the Skill from both
+On the earlier `6659158` build, DSH 0.3.0-rc.5 on Linux ARM64 discovered and loaded the Skill from both
 user and project roots. Removing the Skill preserved external run data.
 The test driver invoked the CLI directly; bilingual model requests stopped
 before inference because the isolated profile lacked credentials. Full DSH

@@ -1,8 +1,8 @@
-# v0.5.0-rc.1 本地阶段验收与未完成门禁
+# v0.5.0-rc.1 分支验收与未完成门禁
 
-2026-12-24 · 分支 `feature/v0.5.0-portable` · 状态：**§1–3 为历史本地记录，§4–6 为 Gate 2 分支实测；DSH 对话尚未通过，尚未发布。**
+2026-12-25 · `feature/v0.5.0-portable` · **最新实测为 §8 的 `cdea465`，CI 通过，审查建议暂不合并，未发布。** §1–7 保留各自的历史版本与测试范围；不要将不同提交的结果合并为同一制品的验收。
 
-本文记录本地可复验结果，不替代 GitHub 托管原生 runner 的最终构建、attestation、immutable Release、DSH 真实宿主或项目负责人/法务对许可告知的复核。
+分支制品不替代正式发布提交的重建、attestation、immutable Release、DSH 真实宿主或负责人对许可告知的复核。另见 [PR 草稿及审查清单](pr-draft-v0.5.md)。
 
 ## 1. 干净提交与实现范围
 
@@ -12,7 +12,7 @@
 - `bin/rtc` 从自身包根启动内置 CPython 3.14.11；`portable.json` 校验 schema/版本/目标并记录成员摘要；`_stage_skill` 排除 `execution_jobs.py`，运行原生文件权限归一化。
 - 许可：固定上游 25 文本入仓；生成器/构建器真实产出 54 文件、254,567 B、52 唯一内容、20 条原位映射；告知非法律意见，复核未完成。
 - 文档：`SKILL.md` 149 行 + 6 个按需参考页；旧六页契约保留且命令迁移到便携 `"$RTC"`；README/usage 中英双语；`messages.json` 覆盖全部错误码人读解释，不翻译 JSON/枚举。
-- 发布流水线：`release-build.yml` 仅 Linux 原生 runner 构建、独立检查、生成/验证 attestation 与 `SHA256SUMS`；不自动打标签/发布。**本轮未推送/未运行。**
+- 发布流水线：`release-build.yml` 仅 Linux 原生 runner 构建、独立检查、生成/验证 attestation 与 `SHA256SUMS`；不自动打标签/发布。该阶段尚未远端执行，后续结果见 §4、§5、§8。
 
 ## 2. 本地测试与构建
 
@@ -48,7 +48,7 @@
 
 **证据更正：** 早期 Rocky 8 驱动依赖镜像内不存在的 `find`，管道未传播错误，旧的程序树/运行树摘要实际为空输入摘要，不作为目录不变的证据。旧 CLI 退出码不受影响。Debian 2.36 测试为早期临时包，不作为 `5187b8e` 或 `f854a01` 的复验。
 
-用新 [实包验收脚本](../tools/portable_smoke.py) 在原生 ARM64 对上述下载包复验：Rocky 8 镜像索引 `sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732`，内核 `6.8.0-117-generic`，glibc 2.28，无系统 Python/pip/uv，禁网、只读根、非 root。16 次调用全部符合预期，包含迁移、中文报告、只读树与失败路径。改用 `pipefail` 和排序 tar（忽略 mtime）比较非空快照，程序树 `2a25502a…75cf9`、输出树 `12475360…262ba` 前后一致。两架构解包后均通过离线更新预检；这不代表执行了 x64 包。新增 CI 实包步骤尚未在远端执行。
+用新 [实包验收脚本](../tools/portable_smoke.py) 在原生 ARM64 对上述下载包复验：Rocky 8 镜像索引 `sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732`，内核 `6.8.0-117-generic`，glibc 2.28，无系统 Python/pip/uv，禁网、只读根、非 root。16 次调用全部符合预期，包含迁移、中文报告、只读树与失败路径。改用 `pipefail` 和排序 tar（忽略 mtime）比较非空快照，程序树 `2a25502a…75cf9`、输出树 `12475360…262ba` 前后一致。两架构解包后均通过离线更新预检；这不代表执行了 x64 包。该次尚未执行双架构实包步骤，后续见 §5、§8。
 
 ## 5. Gate 2：原生双架构实包（`66591585d95dd4f6e236affe2acbbc42398ad995`）
 
@@ -85,7 +85,24 @@
 
 另以 `git archive` 分别导出以上三个旧标签的原始安装脚本、工具、依赖清单和 Skill，在三个临时 HOME 使用模拟依赖后端安装。各自清单与已装源码版本一致；当前分支 `--doctor` 及拒绝便携源码升级后，原 HOME 快照（含文件摘要、模式、时间戳）不变。前两者用 `v0.4.0` 标签升级后保留安装 ID，三者均可用当前分支卸载。该项验证真实标签安装器的归属与事务，不证明真实依赖下载或旧宿主加载。
 
-## 8. 尚未满足的发布门禁
+## 8. 最新分支候选验收与综合审查（2026-12-25）
+
+审查基线 `3950a82fdaef372a0b0756e199c10c922069b395` → [cdea4657784621abce40b96b8fcd1c718fa4c3d8](https://github.com/kwins666/ReportToCrashVerify/tree/cdea4657784621abce40b96b8fcd1c718fa4c3d8)。范围为 24 个提交、89 个文件；最后一个为空触发提交。两份归档的 `source_clean=true`，版本为 `0.5.0-rc.1`。以下摘要**仅用于辨认本次 CI 制品**。
+
+| [Actions 制品 17817817940](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246/artifacts/17817817940) 内文件 | 字节 | SHA-256 |
+|---|---:|---|
+| `rtc-0.5.0-rc.1-linux-arm64.tar.gz` | 53,781,036 | `0ede36a845c8a322241b7da8ea0357f4f36b317ce35a955bda45e7752d4d34f9` |
+| `rtc-0.5.0-rc.1-linux-x64.tar.gz` | 68,986,844 | `ef08cdc9ab2eb4621765dc8050abcf9a0a16330e25951d8219861659db3706dd` |
+| `SHA256SUMS` | 198 | `9e21204e193cab312e31f781b6cf51179e3b46114afab60b309ab0f0cf7b516d` |
+
+- [构建 51709027246](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246)：[ARM64](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246/job/159848453351) 与 [x64](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246/job/159848452894) 原生构建、独立检查及 Rocky 8 离线实包步骤通过；[汇总与证明](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246/job/159849112668)通过。Actions 制品保留期 30 天，不是正式下载源。
+- [离线测试 51709027204](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027204)：Ubuntu Python 3.11（340.717 秒）及 3.14（461.864 秒）各 `Ran 1586 tests`，各 `OK (skipped=2)`。这是同一套测试的两个环境，不累计为不同用例。
+- 本地下载后三文件均通过[来源证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86594270)验证：限定本仓库、`release-build.yml`、该提交、SLSA v1、禁止自托管 runner。证明中的运行编号为 `51709027246/attempts/1`，三个 subject 的摘要与本地各文件一致。两份归档独立检查及校验清单比对通过。
+- 每包 54 份许可镜像。`THIRD_PARTY_NOTICES` 第 5 节使用本次提交链接，两包各五项摘要均与此前保存的源码输入一致。提交树及告知正文匿名取用成功；不等于全部来源永久可用，也不等于许可签核。§6 DSH 和 §7 升级演练未对本次制品重跑。
+
+**审查结论：暂不合并。** 双语 README 在普通 Bash 中整块执行时，校验失败或目标已存在仍会走到 `tar`。在临时 HOME 用替身命令做两种场景、两种语言共四次验证，均记录了解包请求，未实际解包。另核实 `check_portable_inputs.py --contract-only` 当前通过但 `metadata_ready=false`：原生 runner 和告知组装的历史状态已落后于本次证据，许可签核仍未完成。发布矩阵没有强制运行此完整契约检查。详见 [审查清单](pr-draft-v0.5.md)。
+
+## 9. 尚未满足的发布门禁
 
 | 门禁 | 状态 |
 |---|---|
@@ -94,7 +111,7 @@
 | 启用并验证 immutable releases / `gh release verify` | **BLOCKED**（需仓库管理员启用并 Gate 3 实测） |
 | DSH 真实宿主 | **部分通过**：发现、加载、移动、移出后数据保留通过；模型对话暂缓，§7 不代替真实宿主升级 |
 | Claude Code / Codex 实测 | **NOT_RUN**（仅兼容目标，不称已支持） |
-| 第三方许可告知负责人/法务复核 | **待复核**：两端 `_dbm` 均包含 Berkeley DB，完整源码取得说明未确认，见[复核清单](portable-licensing-v0.5.md)；`third_party_notices_complete=false` |
+| 第三方许可告知负责人/法务复核 | **待复核**：取得说明已随包，Berkeley DB 覆盖范围、certifi 源形式及长期备用渠道待确认，见[复核清单](portable-licensing-v0.5.md)；`third_party_notices_complete=false` |
 | RC 预发布与 `v0.5.0` 稳定版 | **未创建**（先 rc 后稳定，Gate 2/3 单独确认） |
 
 下一步：完成隔离 Linux DSH 宿主验收及许可复核。当前 Docker 引擎为 aarch64，本机 macOS 桌面会话不替代 Linux 宿主。PR、合并和发布均须另行授权。

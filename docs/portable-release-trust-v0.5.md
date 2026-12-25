@@ -29,7 +29,7 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 
 ## 3. 本项目最终制品的 attestation 与 Release 门禁
 
-[`release-build.yml`](../.github/workflows/release-build.yml) 已在 `6659158` [运行通过](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51575079425)，包括两架构原生 Rocky 8 实包步骤：
+[`release-build.yml`](../.github/workflows/release-build.yml) 已在 `cdea465` [运行通过](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246)，包括两架构原生 Rocky 8 实包步骤：
 
 1. **Build job（仅 `contents: read`）**：原生 `ubuntu-24.04-arm` / `ubuntu-24.04` 矩阵；`fetch_portable_inputs.py` 校验固定 runtime/wheels；`build_portable.py --source-commit "$GITHUB_SHA" --source-clean` 从干净工作树构建；`check_portable_archive.py` 独立检查；上传候选归档。
 2. **Finalize job（仅该 job 有 `id-token: write`、`attestations: write`）**：下载两架构归档；从最终字节排序生成 `SHA256SUMS` 并 `sha256sum -c`；逐包复查；`actions/attest`（固定 commit `1e69…`）对 `dist/*` 生成 SLSA provenance；用 `gh attestation verify --repo kwins666/ReportToCrashVerify --signer-workflow .../release-build.yml --source-digest <SHA> --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners` 验证；上传最终资产。
@@ -41,7 +41,7 @@ gh release verify-asset 20261215 "$ASSET" -R astral-sh/python-build-standalone
 - **PyPI provenance：** 2026-12-24 查询 24 个锁定 wheel：20 个 Integrity API 返回 200（仅可得性，未做密码学验证），4 个 PyYAML cp314 wheel 返回 404。Q3=A 决定已记录；最终发布说明必须披露，不称所有 wheel provenance 已验证。
 - **wheel 完整性：** 24 个 wheel 的文件名/平台标签/size/sha256 已固定在输入契约和锁定副本，实际下载重算一致；构建时再次验证后提取。
 - **本机工具：** 无 cosign/sigstore CLI；未安装。GitHub CLI 自带 attestation 验证可用；不要求额外付费工具。
-- **证明范围：** [分支证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86325155) 仅覆盖本次两个归档与摘要文件，不证明正式 Release。失败或缺少可信根时停止发布。
+- **证明范围：** [分支证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86594270) 仅覆盖 `cdea465` 两个归档与摘要文件，不证明正式 Release。失败或缺少可信根时停止发布。
 
 ## 5. 状态清单
 

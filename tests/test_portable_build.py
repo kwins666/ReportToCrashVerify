@@ -18,6 +18,41 @@ def _sha(data: bytes) -> str:
 
 
 class PortableBuildTests(unittest.TestCase):
+    def test_build_rejects_unreviewed_source_access_text(self):
+        from unittest.mock import patch
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = make_fixture(root)
+            draft = root / 'docs/portable-source-access-v0.5.md'
+            draft.parent.mkdir()
+            draft.write_text('unreviewed source list\n')
+            with patch('tools.portable_licenses.ROOT', root):
+                with self.assertRaisesRegex(BuildError, 'source access'):
+                    build_portable(**build_kwargs(fixture, root / 'out'))
+            self.assertFalse(list((root / 'out').glob('*.tar.gz')))
+
+    def test_source_access_is_bound_to_build_and_marks_dirty_sources(self):
+        from tools.check_portable_archive import check_archive
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = build_portable(**build_kwargs(make_fixture(root), root / 'out',
+                                    source_commit='b' * 40, source_clean=False, keep_stage=True))
+            text = (Path(result['stage']) / 'THIRD_PARTY_NOTICES').read_text()
+            self.assertIn('RTC 0.5.0-rc.1 (linux-x64)', text)
+            self.assertIn('https://github.com/kwins666/ReportToCrashVerify/tree/' + 'b' * 40, text)
+            self.assertIn('local changes are not represented', text)
+            self.assertNotIn('66591585d95dd4f6e236affe2acbbc42398ad995', text)
+            self.assertIn('Review pending', text)
+            checks = text.split("<<'SHA256'\n")[1].split('\nSHA256\n')[0].splitlines()
+            self.assertEqual(len(checks), 5)
+            for line, name in zip(checks, ['db-6.0.19.tar.gz', 'Python-3.14.11.tar.xz',
+                                           'pbs.tar.gz', 'pip-26.3.1.tar.gz', 'certifi-2026.10.23.tar.gz']):
+                self.assertRegex(line, r'^[a-f0-9]{64}  ')
+                self.assertEqual(line[66:], name)
+            self.assertTrue(check_archive(Path(result['archive']))['success'])
+
     def test_stable_label_cannot_be_applied_to_candidate_code(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

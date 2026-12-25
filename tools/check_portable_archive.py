@@ -35,6 +35,8 @@ TARGET_TRIPLE = {
 }
 PINNED_PYTHON = "3.14.11"
 PINNED_GLIBC = "2.28"
+# Independent of the builder, source checkout and archive-supplied digests.
+PINNED_SOURCE_ACCESS = "92e85e0793ba9ec35c99bfb663167748d66cf8c0dcebaa1b4ad4a230475fc8cc"
 PINNED_UPSTREAM = {
     "repository": "astral-sh/python-build-standalone",
     "release_tag": "20261215",
@@ -492,6 +494,19 @@ def _validate_basic_required(facts: _Facts, marker: dict[str, Any]) -> None:
         _fail("NOTICE_EMPTY", "THIRD_PARTY_NOTICES must be non-empty")
     if _digest(notice_raw) != marker["third_party_notices"]["sha256"]:
         _fail("NOTICE_HASH_MISMATCH", "THIRD_PARTY_NOTICES hash differs from portable.json")
+    sections = notice_text.split("\n5. Source access\n")
+    if len(sections) != 2 or not sections[0].strip():
+        _fail("SOURCE_ACCESS_INVALID", "expected one source access section after the inventory")
+    binding, _, guide = sections[1].partition("\n\n")
+    state = "clean" if marker["source_clean"] else "dirty; local changes are not represented"
+    if binding.split("\n") != [
+        f"RTC {marker['version']} ({marker['target']})",
+        f"Skill, launcher and build scripts ({state}):",
+        f"https://github.com/kwins666/ReportToCrashVerify/tree/{marker['source_commit']}",
+    ]:
+        _fail("SOURCE_ACCESS_INVALID", "source access header differs from build metadata")
+    if _digest(guide.encode("utf-8")) != PINNED_SOURCE_ACCESS:
+        _fail("SOURCE_ACCESS_INVALID", "source access instructions differ from the pinned text")
 
 
 def _validate_license_index(facts: _Facts, marker: dict[str, Any]) -> None:

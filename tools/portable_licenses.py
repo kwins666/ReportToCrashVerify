@@ -29,6 +29,7 @@ UPSTREAM_TAG = "20261215"
 UPSTREAM_COMMIT = "e71e6429170678ded6b7c5033cb9a71254df6260"
 PYTHON_MM = "3.14"
 PIP_NAME = "pip-26.3.1"
+SOURCE_ACCESS_SHA256 = "92e85e0793ba9ec35c99bfb663167748d66cf8c0dcebaa1b4ad4a230475fc8cc"
 LICENSE_NAME = re.compile(
     r"^(?:LICEN[CS]E|COPYING|NOTICE|COPYRIGHT|PATENTS|UNLICENSE|AUTHORS?)"
     r"(?:[._-].*)?$",
@@ -276,6 +277,21 @@ def _read_wheels(
             "_data": data,
         })
     return entries
+
+
+def render_source_access(*, version: str, target: str, source_commit: str, source_clean: bool) -> str:
+    """Bind the offline source guide to this build, never to a previous RC."""
+    guide = (ROOT / 'docs/portable-source-access-v0.5.md').read_bytes()
+    if _sha256(guide) != SOURCE_ACCESS_SHA256:
+        raise LicenseError('source access guide differs from the pinned text')
+    state = 'clean' if source_clean else 'dirty; local changes are not represented'
+    return (
+        '\n5. Source access\n'
+        f'RTC {version} ({target})\n'
+        f'Skill, launcher and build scripts ({state}):\n'
+        f'https://github.com/kwins666/ReportToCrashVerify/tree/{source_commit}\n\n'
+        + guide.decode('utf-8')
+    )
 
 
 def render_notices(index: dict[str, Any]) -> str:

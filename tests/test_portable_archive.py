@@ -529,6 +529,23 @@ class PortableArchiveCheckerTests(unittest.TestCase):
 
     # --- license mirror, index and notices ---
 
+    def test_missing_source_access_is_rejected_even_with_updated_hashes(self):
+        tree = self.mutated_tree()
+        notice = tree['files']['THIRD_PARTY_NOTICES']
+        notice['data'] = notice['data'].split(b'\n5. Source access\n')[0]
+        self.assert_failure(self.archive_from_tree(tree), 'SOURCE_ACCESS_INVALID')
+
+    def test_rehashed_source_access_drift_is_rejected(self):
+        for token in (b'RTC 0.5.0-rc.1 (linux-x64)', b'/tree/' + b'a' * 40,
+                      b'ftp.osuosl.org', b'2917c28f60903908', b'certifi-2026.10.23.tar.gz',
+                      b'Review pending'):
+            with self.subTest(token=token):
+                tree = self.mutated_tree()
+                notice = tree['files']['THIRD_PARTY_NOTICES']
+                self.assertIn(token, notice['data'])
+                notice['data'] = notice['data'].replace(token, b'changed')
+                self.assert_failure(self.archive_from_tree(tree), 'SOURCE_ACCESS_INVALID')
+
     def test_missing_license_mirror_file_is_rejected(self):
         tree = self.mutated_tree()
         del tree["files"]["licenses/python-build-standalone/LICENSE"]

@@ -1,9 +1,8 @@
-# Source access for Linux portable distributions — review draft
+# Third-party sources for Linux portable distributions
 
-**Not a release or a complete source offer.** This draft applies to the two Linux
-packages built from `66591585d95dd4f6e236affe2acbbc42398ad995` with
-python-build-standalone `20261215`. Confirm the final product commit, scope,
-long-term mirror and source form before distributing. No downloads are needed
+**Review pending.** This is not a complete source offer. These inputs apply
+to python-build-standalone `20261215`. Confirm scope, long-term availability
+and source form before distributing. No downloads are needed
 to install or run the Skill. The following optional source downloads were
 available without signing in or paying on 2026-12-25 (Asia/Shanghai).
 
@@ -33,14 +32,11 @@ available without signing in or paying on 2026-12-25 (Asia/Shanghai).
   the Mozilla-derived certificate data identifies MPL-2.0. Keep that notice;
   the MPL text is also provided in `licenses/python-build-standalone/LICENSE`.
   This source link does not identify a specific upstream NSS `certdata.txt` revision.
-- [RTC source for the reviewed branch build](https://github.com/kwins666/ReportToCrashVerify/tree/66591585d95dd4f6e236affe2acbbc42398ad995)
-  includes the Skill, launcher, packaging configuration and build scripts.
-  This is not a pointer to a future release. The runtime is not built from
-  RTC's repository alone.
 
 ## Verify the downloads without executing their contents
 
-Save the first five links in an empty directory, using the filenames below.
+Download the archive linked at the start of each of the five entries above.
+Save them in an empty directory using the filenames below.
 On Linux with GNU coreutils, run in that directory:
 
 ```sh

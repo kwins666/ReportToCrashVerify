@@ -29,7 +29,7 @@ import zipfile
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.portable_licenses import LicenseError, build_license_mirror, UPSTREAM_DIR
+from tools.portable_licenses import LicenseError, build_license_mirror, render_source_access, UPSTREAM_DIR
 from tools.skill_version import require_skill_version
 
 
@@ -437,6 +437,11 @@ def build_portable(
         raise BuildError(f"invalid product version: {version}")
     if not _HEX40.fullmatch(source_commit):
         raise BuildError("source_commit must be a 40-character lowercase git sha")
+    try:
+        source_access = render_source_access(version=version, target=target_id,
+                                             source_commit=source_commit, source_clean=source_clean)
+    except (LicenseError, OSError) as exc:
+        raise BuildError(f"cannot include source access information: {exc}") from exc
     target = _load_target(Path(targets_path), target_id)
     wheels = target.get("wheels", [])
     if not isinstance(wheels, list) or len(wheels) != 6:
@@ -473,7 +478,7 @@ def build_portable(
             upstream_dir=Path(upstream_dir),
         )
         notice_path = stage_root / "THIRD_PARTY_NOTICES"
-        notice_path.write_text(license_result["notice"], encoding="utf-8")
+        notice_path.write_bytes((license_result["notice"] + source_access).encode("utf-8"))
         os.chmod(notice_path, 0o644)
         version_path = stage_root / "VERSION"
         version_path.write_text(version + "\n", encoding="utf-8")

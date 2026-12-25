@@ -40,9 +40,12 @@ PyYAML 6.0.5 cp314 wheels, including the two Linux wheels. Locked hashes and
 our final artifact attestations do not establish upstream wheel provenance.
 The package includes `THIRD_PARTY_NOTICES` and 54 license/credit files;
 [license review](portable-licensing-v0.5.md) is pending, not certified.
-Both Linux `_dbm` extensions contain Berkeley DB 6.0.19. Distribution remains
-blocked pending confirmation of complete corresponding source access and
-delivery of the required information with the packages.
+Both Linux `_dbm` extensions contain Berkeley DB 6.0.19. New builds include
+the RTC commit link and [source retrieval instructions](portable-source-access-v0.5.md)
+in section 5 of `THIRD_PARTY_NOTICES`, with five optional downloads and
+SHA-256 checks. The earlier branch build above predates this section.
+Distribution remains blocked pending review of source coverage, availability
+and the final packages. No source download is required to use the Skill.
 
 DSH 0.3.0-rc.5 on Linux ARM64 discovered and loaded the Skill from both
 user and project roots. Removing the Skill preserved external run data.

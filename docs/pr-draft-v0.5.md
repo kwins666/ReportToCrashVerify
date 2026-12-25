@@ -1,6 +1,6 @@
 # Draft: ship a self-contained Linux Skill for v0.5.0-rc.1
 
-**Base:** `main` · **Head:** `feature/v0.5.0-portable` · **Review snapshot:** `3950a82` → `cdea465`.
+**Base:** `main` · **Head:** `feature/v0.5.0-portable` · **Tested candidate:** `bb6cb17`.
 **Request:** review only. Do not merge, tag, publish, or change repository settings.
 
 ## Why and what changes
@@ -11,20 +11,21 @@ Linux users can run `bin/rtc` without provisioning Python, pip, uv, or a virtual
 - Include bilingual guidance, 54 license/credit files and a build-specific source access section. The archive checker validates the section independently of the builder.
 - Build and test on native GitHub runners. Attest the two archives and `SHA256SUMS` together. This workflow does not publish a Release.
 
-## Evidence for `cdea465`
+## Evidence for `bb6cb17`
 
-- [Native Linux build and Rocky 8 smoke tests](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027246): both architectures passed. All three downloaded assets matched the [SLSA provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86594270). Both notices matched all five cached source archives.
-- [Offline matrix](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027204): Python 3.11 and 3.14 each ran 1,586 tests, with two skipped per environment.
+- [Native builds and Rocky 8 smoke tests](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490): both architectures passed the input contract before fetching and 16 CLI calls each on glibc 2.28. The [x64 probe](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411465) also passed.
+- [Offline matrix](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411473): Python 3.11 and 3.14 each ran 1,592 tests, with two skipped per environment.
+- Both downloaded archives and `SHA256SUMS` matched the [SLSA provenance](https://github.com/kwins666/ReportToCrashVerify/attestations/86604068). The archive checker passed for both packages. Each notice matched all five cached source archives.
 - Earlier ARM64 DSH discovery and relocation checks used `6659158`, not this build. The driver called the CLI directly. The RC → simulated stable → RC rehearsal was not a real Release upgrade. See the [acceptance record](acceptance-v0.5.md) for exact scopes and hashes.
 
-## Review follow-up after `cdea465` (local changes, CI pending)
+## Review findings addressed in `a99a918`
 
 - [x] [English](../README.md#quick-start) and [Chinese](../README.zh-CN.md#快速开始) instructions verify all three assets, stop on failure, and stage outside the scan root without replacing existing entries. [Copied-block tests](../tests/test_portable_quickstart.py) use temporary homes and stub verification, not a published Release.
 - [x] The [release matrix](../.github/workflows/release-build.yml#L64-L71) now runs `--contract-only` before fetching. The test covers direct dependency drift. Native runner evidence is recorded separately from outstanding license review and final Release verification.
 - [x] [Installed preflight](../tools/portable_update.py#L41-L55) recognizes the reviewed schema-1 baseline when candidate pins change. New downloads still require the current pins. The test simulates a runtime refresh, not an actual future release.
 - [x] [Version fixtures](../tests/version_fixture.py) assign and verify explicit legacy, candidate and stable versions in disposable copies independently of the live checkout.
 
-Second-pass review found no new blockers in those changes. Before merging, rerun both native jobs and the offline matrix on the revised head, then verify the new artifacts. The links above are evidence for the earlier head only.
+Second-pass review found no new blockers in those changes. The candidate above includes the fixes. The subsequent documentation-only commit records the evidence; it is not the attested build commit. Reviewers: please check the installation failure paths, upgrade compatibility boundary and outstanding release gates.
 
 ## Separate release gates
 

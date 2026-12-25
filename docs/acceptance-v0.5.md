@@ -1,6 +1,6 @@
 # v0.5.0-rc.1 分支验收与未完成门禁
 
-2026-12-25 · `feature/v0.5.0-portable` · **最新远端 CI 为 §8 的 `cdea465`；§8.1 修复仅在本地验证，尚未合并或发布。** §1–7 保留各自的历史版本与测试范围；不要将不同提交的结果合并为同一制品的验收。
+2026-12-25 · `feature/v0.5.0-portable` · **最新双架构验收见 §8.2：`bb6cb17` 四项修复已通过远端回归，尚未合并或发布。** 不同提交的证据分别记录，后续文档提交不改变已验证的制品身份。
 
 分支制品不替代正式发布提交的重建、attestation、immutable Release、DSH 真实宿主或负责人对许可告知的复核。另见 [PR 草稿及审查清单](pr-draft-v0.5.md)。
 
@@ -85,7 +85,7 @@
 
 另以 `git archive` 分别导出以上三个旧标签的原始安装脚本、工具、依赖清单和 Skill，在三个临时 HOME 使用模拟依赖后端安装。各自清单与已装源码版本一致；当前分支 `--doctor` 及拒绝便携源码升级后，原 HOME 快照（含文件摘要、模式、时间戳）不变。前两者用 `v0.4.0` 标签升级后保留安装 ID，三者均可用当前分支卸载。该项验证真实标签安装器的归属与事务，不证明真实依赖下载或旧宿主加载。
 
-## 8. 最新分支候选验收与综合审查（2026-12-25）
+## 8. 修复前分支候选验收与综合审查（2026-12-25）
 
 审查基线 `3950a82fdaef372a0b0756e199c10c922069b395` → [cdea4657784621abce40b96b8fcd1c718fa4c3d8](https://github.com/kwins666/ReportToCrashVerify/tree/cdea4657784621abce40b96b8fcd1c718fa4c3d8)。范围为 24 个提交、89 个文件；最后一个为空触发提交。两份归档的 `source_clean=true`，版本为 `0.5.0-rc.1`。以下摘要**仅用于辨认本次 CI 制品**。
 
@@ -107,7 +107,22 @@
 - 双语快速安装整块执行时验证 Release 和三项资产，错误即停；目标为已有目录或悬空链接时拒绝解包。断网 Linux 容器使用 §8 下载包，替代 `gh` 和架构选择，实际运行 GNU 校验、解压和不覆盖移动；两种架构均完成首次安装，再次运行拒绝替换。未执行 x64 二进制，未验证正式 Release。
 - 发布矩阵在下载前执行 `--contract-only`，直接依赖漂移测试返回非零。两架构原生 runner 状态据 §8 更新；`metadata_ready=false` 仍反映待完成的签名/发布验证及许可告知复核。
 - 升级预检仅对已安装目录允许明确登记的历史运行时组合。模拟新版本固定值时，原目录可检查、原包不能冒充新候选；未登记组合或本地文件改动在查询前被拒绝。旧安装、RC 与稳定版演练夹具均显式设置并核对版本。
-- 本地完整离线回归 `Ran 1592 tests in 344.138s`，`OK (skipped=1)`；文档与安装示例复测 31 项通过。二次独立静态审查未发现上述四项的新阻塞问题；仍需修复后提交的原生 CI 及制品复验。
+- 本地完整离线回归 `Ran 1592 tests in 344.138s`，`OK (skipped=1)`；文档与安装示例复测 31 项通过。二次独立静态审查未发现上述四项的新阻塞问题，远端结果见下节。
+
+### 8.2 修复后双架构验收（2026-12-25）
+
+修复提交 `a99a918`，空触发提交 [bb6cb170a85c80148f540dfb845ed1592ebd1806](https://github.com/kwins666/ReportToCrashVerify/tree/bb6cb170a85c80148f540dfb845ed1592ebd1806)。以下均为 `0.5.0-rc.1` 功能分支证据，**不是正式 Release 摘要**。
+
+| [Actions 制品 17820239633](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490/artifacts/17820239633) 内文件 | 字节 | SHA-256 |
+|---|---:|---|
+| `rtc-0.5.0-rc.1-linux-arm64.tar.gz` | 53,781,069 | `84e57315e1689fa54473d21d47011d33c9aa4e221c9fa8c1d4288d126bf53121` |
+| `rtc-0.5.0-rc.1-linux-x64.tar.gz` | 68,986,855 | `db7df32c6833bac6651519664a671b8cef59645c8a496bf9f3ca732682dd5ca8` |
+| `SHA256SUMS` | 198 | `58fa111c9f0d178a0cf3e87746cbde4c32fa053ff24058912bb749074887a0a7` |
+
+- [双架构构建](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411490)：两个原生 runner 均在下载前通过 `--contract-only`。aarch64 和 x86_64 分别在 Rocky 8、glibc 2.28、内核 `7.0.0-1020-azure` 上完成 16 次离线调用，包含预期失败路径。另有 [x64 原生探针](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411465) 通过。
+- [完整离线测试](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51714411473)：Python 3.11（446.875 秒）和 3.14（437.493 秒）各运行 1,592 项，均 `OK (skipped=2)`。
+- 首次下载中断后重新下载，外层 ZIP 摘要与 GitHub 元数据一致。三份资产分别通过[来源证明](https://github.com/kwins666/ReportToCrashVerify/attestations/86604068)核验，绑定本仓库、构建工作流、上述提交、托管 runner 和本次运行。两包摘要与原生测试日志、校验清单及证明一致，独立归档检查通过，均为 `source_clean=true`、54 份许可镜像。每包第 5 节所列五份源码均与本地留存输入匹配；提交树及告知正文可匿名访问。
+- 以上结果覆盖 §8.1 的修复，不替代 §6 的真实宿主验收、正式升级测试或 §9 发布门禁。后续 PR 的文档提交及其检查结果须按各自提交识别。
 
 ## 9. 尚未满足的发布门禁
 
@@ -121,4 +136,4 @@
 | 第三方许可告知负责人/法务复核 | **待复核**：取得说明已随包，Berkeley DB 覆盖范围、certifi 源形式及长期备用渠道待确认，见[复核清单](portable-licensing-v0.5.md)；`third_party_notices_complete=false` |
 | RC 预发布与 `v0.5.0` 稳定版 | **未创建**（先 rc 后稳定，Gate 2/3 单独确认） |
 
-下一步：完成隔离 Linux DSH 宿主验收及许可复核。当前 Docker 引擎为 aarch64，本机 macOS 桌面会话不替代 Linux 宿主。PR、合并和发布均须另行授权。
+下一步：在 Draft PR 中审阅变更，完成隔离 Linux DSH 宿主验收及许可复核。合并、仓库设置变更、打标签及发布均须另行授权。

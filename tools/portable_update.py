@@ -38,15 +38,20 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+# Keep this reviewed schema-1 baseline when the candidate runtime advances.
+# It is only for checking existing directories, not accepting new downloads.
+INSTALLED_BASELINES = (('3.14.11', '20261215', 'runtime/python/bin/python3.14', '2.28'),)
+
+
 def installed(root):
     """Check for local changes, not publisher identity. Never follow directory links."""
     marker = root / 'portable.json'
     if (root.is_symlink() or not root.is_dir() or marker.is_symlink() or not marker.is_file()
             or marker.stat().st_size > 16 * 1024 * 1024):
         raise ValueError('not a portable installation; check legacy ownership')
-    data = checker._parse_marker(marker.read_bytes())
+    data = checker._parse_marker(marker.read_bytes(), prior_runtimes=INSTALLED_BASELINES)
     members = data['_checked_members']
-    required = {'VERSION', 'SKILL.md', 'bin/rtc', checker.PYTHON_EXECUTABLE_ARCHIVE}
+    required = {'VERSION', 'SKILL.md', 'bin/rtc', data['python']['executable']}
     if not required <= members.keys() or members['VERSION']['type'] != 'file' or 'install.json' in members:
         raise ValueError('incomplete or managed installation')
     dirs = {p.as_posix() for key in members for p in Path(key).parents}

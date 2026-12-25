@@ -383,7 +383,7 @@ def _scan_archive(archive: Path) -> _Facts:
     return facts
 
 
-def _parse_marker(raw: bytes) -> dict[str, Any]:
+def _parse_marker(raw: bytes, *, prior_runtimes: tuple[tuple[str, str, str, str], ...] = ()) -> dict[str, Any]:
     marker = _object(_parse_json(raw, "MANIFEST_INVALID", "portable.json"), "MANIFEST_INVALID", "portable.json")
     if marker.get("schema_version") != 1 or isinstance(marker.get("schema_version"), bool):
         _fail("MANIFEST_INVALID", "portable.json: schema_version must be 1")
@@ -401,18 +401,19 @@ def _parse_marker(raw: bytes) -> dict[str, Any]:
     if arch != TARGET_ARCH[target]:
         _fail("MANIFEST_INVALID", "portable.json: arch does not match target")
     python_info = _object(marker.get("python"), "MANIFEST_INVALID", "portable.json.python")
-    if python_info.get("version") != PINNED_PYTHON:
-        _fail("MANIFEST_INVALID", "portable.json: unexpected bundled Python version")
-    if python_info.get("executable") != PYTHON_EXECUTABLE_ARCHIVE:
-        _fail("MANIFEST_INVALID", "portable.json: unexpected bundled Python executable path")
     runtime = _object(marker.get("runtime"), "MANIFEST_INVALID", "portable.json.runtime")
-    expected_asset = f"cpython-{PINNED_PYTHON}+{PINNED_UPSTREAM['release_tag']}-{TARGET_TRIPLE[target]}-install_only.tar.gz"
-    if runtime.get("asset") != expected_asset:
-        _fail("MANIFEST_INVALID", "portable.json: runtime asset does not match pinned Python/release/target")
+    # Candidate checks use only the current pins. Installed preflight may also
+    # recognize complete historical tuples, never a mixture of their fields.
+    current = (PINNED_PYTHON, PINNED_UPSTREAM['release_tag'], PYTHON_EXECUTABLE_ARCHIVE, PINNED_GLIBC)
+    for py, tag, executable, glibc in (current, *prior_runtimes):
+        asset = f"cpython-{py}+{tag}-{TARGET_TRIPLE[target]}-install_only.tar.gz"
+        if (python_info.get('version') == py and python_info.get('executable') == executable
+                and runtime.get('asset') == asset and runtime.get('minimum_glibc') == glibc):
+            break
+    else:
+        _fail('MANIFEST_INVALID', 'portable.json: runtime does not match a supported Python/release/target')
     _positive_int(runtime.get("size"), "MANIFEST_INVALID", "portable.json.runtime.size")
     _hex(runtime.get("sha256"), 64, "MANIFEST_INVALID", "portable.json.runtime.sha256")
-    if runtime.get("minimum_glibc") != PINNED_GLIBC:
-        _fail("MANIFEST_INVALID", "portable.json: minimum_glibc must be 2.28")
     commit = _string(marker.get("source_commit"), "MANIFEST_INVALID", "portable.json.source_commit")
     if not _HEX40.fullmatch(commit):
         _fail("MANIFEST_INVALID", "portable.json: source_commit must be a 40-character lowercase git sha")

@@ -574,7 +574,7 @@ def validate_repository(root: str | Path) -> dict[str, Any]:
                 f"{target_id}: code signing {signing['status']}: {signing['observed']}")
         if not target["runtime"]["license"]["third_party_notices_complete"]:
             unresolved.append(
-                f"{target_id}: third-party notices not yet assembled")
+                f"{target_id}: third-party notice review pending")
     return {
         "contract_valid": True,
         "metadata_ready": not unresolved,

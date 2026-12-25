@@ -61,6 +61,8 @@ jobs:
           test -z "$(git status --porcelain)"
           echo "RTC_VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Check repository requirements and Linux locks before fetching
+        run: python3 -B tools/check_portable_inputs.py --contract-only
       - name: Fetch and verify pinned Linux inputs
         env:
           TARGET: ${{ matrix.target }}

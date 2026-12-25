@@ -354,6 +354,8 @@ class ValidatorTests(unittest.TestCase):
         self.assertTrue(data["contract_valid"])
         self.assertFalse(data["metadata_ready"])
         self.assertTrue(data["unresolved"])
+        self.assertNotIn('not yet executed', str(data['unresolved']))
+        self.assertEqual(sum('notice review pending' in item for item in data['unresolved']), 2)
 
     def test_cli_invalid_contract_is_nonzero(self):
         with tempfile.TemporaryDirectory() as tmp:

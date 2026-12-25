@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from portable_test_support import build_kwargs, make_fixture
+from version_fixture import set_fixture_version
 from tools.build_portable import build_portable
 from tools import portable_update as update
 
@@ -16,10 +17,11 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         fixture = make_fixture(self.root)
+        skill = fixture['source_root'] / 'skills/report-to-crash-verify'
+        set_fixture_version(skill, '0.5.0-rc.1')
         args = build_kwargs(fixture, self.root / 'old', keep_stage=True)
         self.live = Path(build_portable(**args)['stage'])
-        source = fixture['source_root'] / 'skills/report-to-crash-verify/scripts/run_store.py'
-        source.write_text(source.read_text().replace("RTC_VERSION = '0.5.0-rc.1'", "RTC_VERSION = '0.5.0'"))
+        set_fixture_version(skill, '0.5.0')
         args.update(version='0.5.0', out_dir=self.root / 'new', source_clean=True)
         product = build_portable(**args)
         self.archive = Path(product['archive'])
@@ -33,6 +35,27 @@ class UpdateTests(unittest.TestCase):
 
     def test_offline_by_default(self):
         self.assertEqual(update.inspect_update(self.live)['status'], 'offline')
+        self.gh.assert_not_called()
+
+    def test_new_checker_can_read_prior_install_but_rejects_prior_candidate(self):
+        checker = update.checker
+        with patch.object(checker, 'PINNED_PYTHON', '3.15.1'), \
+             patch.dict(checker.PINNED_UPSTREAM, release_tag='20270101'), \
+             patch.object(checker, 'PYTHON_EXECUTABLE_ARCHIVE', 'runtime/python/bin/python3.15'):
+            self.assertEqual(update.inspect_update(self.live)['status'], 'offline')
+            self.gh.assert_not_called()
+            self.assertEqual(update.inspect_update(self.live, check=True)['status'], 'available')
+            self.assertFalse(checker.check_archive(self.archive)['success'])
+            (self.live / 'bin/rtc').write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'changed installation'):
+                update.inspect_update(self.live, check=True)
+            self.assertEqual(self.gh.call_count, 1)
+
+    def test_unknown_runtime_cannot_be_preflighted(self):
+        marker = self.live / 'portable.json'
+        marker.write_text(marker.read_text().replace('+20261215-', '+20261101-'))
+        with self.assertRaises(update.checker.ArchiveError):
+            update.inspect_update(self.live, check=True)
         self.gh.assert_not_called()
 
     def test_rc_to_stable_is_explicit_and_read_only(self):

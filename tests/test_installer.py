@@ -113,8 +113,8 @@ def _copy_repo(destination: Path) -> Path:
         shutil.copy2(REPO / name, destination / name)
     shutil.copytree(REPO / 'skills', destination / 'skills', ignore=ignore)
     # Synthetic legacy source fixture, not a release or the live checkout.
-    store = destination / 'skills/report-to-crash-verify/scripts/run_store.py'
-    store.write_text(store.read_text().replace("RTC_VERSION = '0.5.0-rc.1'", "RTC_VERSION = '0.4.0'"))
+    from version_fixture import set_fixture_version
+    set_fixture_version(destination / 'skills/report-to-crash-verify', '0.4.0')
     shutil.copytree(REPO / 'tools', destination / 'tools', ignore=ignore)
     return destination
 
@@ -1015,6 +1015,14 @@ class UninstallAndOwnershipTests(InstallerSandbox):
 
 
 class SourceIntegrityTests(InstallerSandbox):
+    def test_legacy_fixture_survives_checkout_version_change(self):
+        path = self.source / 'scripts/run_store.py'
+        path.write_text('RTC_VERSION = "0.6.0-rc.2"\n')
+        with mock.patch.dict(globals(), REPO=self.repo):
+            simulated = _copy_repo(self.tmp / 'new-checkout')
+        store = simulated / 'skills/report-to-crash-verify/scripts/run_store.py'
+        self.assertEqual(store.read_text(), "RTC_VERSION = '0.4.0'\n")
+
     def test_legacy_installer_rejects_portable_checkout_before_writes(self):
         for extra in ([], ['--dev']):
             process = subprocess.run([str(INSTALL), '--platform', 'dsh', *extra],

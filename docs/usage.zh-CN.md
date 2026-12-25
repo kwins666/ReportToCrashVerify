@@ -26,30 +26,13 @@
 
 **按以下顺序验证：**
 
-1. **先验构建来源和 Release 归属。** 从正式 Release 说明中找到准确发布提交和已验证的工作流信息。先验证归档的 GitHub `attestation`（针对本仓库构建工作流与源提交的 SLSA 来源证明；我方使用 GitHub 托管构建时还应拒绝自托管 runner），再用 `gh release verify-asset` 验证其属于该 Release，并用 `gh release verify` 验证 Release 证明。最终资产要求验证 `immutable release`；若 Release 记录尚未确认启用不可变发布或生成证明，这些门禁仍属于待验收，不得声称已通过。
+1. **先验构建来源和 Release 归属。** 确认准确发布提交与工作流。先用 `gh release verify` 验证 `immutable release`，再对每个资产执行 `gh release verify-asset` 和 `gh attestation verify`，将 SLSA 来源证明绑定到本仓库、构建工作流、源提交与 GitHub 托管 runner。任一检查不可用即停止。
 
-   最终构建工作流存在并在 Release 说明中记录提交与工作流后，使用：
-
-   ```bash
-   gh attestation verify "$ARCHIVE" \
-     --repo kwins666/ReportToCrashVerify \
-     --signer-workflow kwins666/ReportToCrashVerify/.github/workflows/release-build.yml \
-     --source-digest "<release-commit-sha>" \
-     --predicate-type https://slsa.dev/provenance/v1 \
-     --deny-self-hosted-runners
-   gh release verify-asset "v0.5.0-rc.1" "$ARCHIVE" -R kwins666/ReportToCrashVerify
-   gh release verify "v0.5.0-rc.1" -R kwins666/ReportToCrashVerify
-   ```
+   **仅限全新安装**，执行[快速开始中的完整 Bash 命令块](../README.zh-CN.md#快速开始)。该命令先核验不可变 Release，再逐一验证两个归档和 `SHA256SUMS` 的归属与构建来源。失败即停止，不要覆盖现有目录或符号链接。
 
 2. **再验字节完整性。** 仅当来源/Release 验证成功后，在保存下载文件的目录运行 `sha256sum -c SHA256SUMS`。`SHA256SUMS` 用于发现下载字节与摘要不一致，本身不是发布者身份证明，也不应从未经校验的其他渠道取得。
 3. **检查并解压。** 先解压到现有 Skill 安装之外的临时目录，确认只有顶层 `report-to-crash-verify/` 目录，且包含 `SKILL.md`、`bin/rtc`、`runtime/python/` 和许可文件。归档未经验证前，不执行其中的代码，也不从中安装依赖。
-4. **放入宿主 Skills 目录。** 对 DSH，默认路径是 `~/.dsh/skills/report-to-crash-verify/`（即 `<dshHome>/skills/report-to-crash-verify/`）。如果目标目录尚不存在，可将已验证归档解压为：
-
-   ```bash
-   mkdir -p "$HOME/.dsh/skills"
-   tar -xzf "rtc-0.5.0-rc.1-linux-x64.tar.gz" -C "$HOME/.dsh/skills"
-   test -x "$HOME/.dsh/skills/report-to-crash-verify/bin/rtc"
-   ```
+4. **放入宿主 Skills 目录。** 对 DSH，默认路径是 `~/.dsh/skills/report-to-crash-verify/`（即 `<dshHome>/skills/report-to-crash-verify/`）。命令块在扫描目录外暂存，再移动已验证的目录，不替换已有条目。
 
    如 DSH 没有立即发现新目录，请刷新或重启宿主。如果目录已经存在，**不要**直接覆盖：按[升级指南](../skills/report-to-crash-verify/references/upgrade.md)先备份，遇到归属或配置冲突立即停止。
 
@@ -155,6 +138,8 @@ python3 -B tools/portable_update.py "$SKILL" --check --archive "$ARCHIVE" --comm
 ```
 
 只考虑更新的稳定版；验证要求不可变 Release、两个文件的 Release 与构建来源证明、摘要和归档结构全部通过。工具不下载程序包、不解压、不安装、不删除文件。失败时停止，不为候选包绕过检查。
+
+验证归档时使用与**新版本**匹配的可信源码。已安装目录预检还识别明确支持的旧运行时（清单 schema 1、CPython 3.14.11 构建 20261215），不将此例外用于下载包。遇到未知运行时即停止，不要编辑清单。
 
 Skill 默认离线，没有内建 `upgrade`、`update`、`doctor` 或安装子命令。用户明确要求检查升级时，宿主才可在授权下读取官方 `kwins666/ReportToCrashVerify` GitHub Releases 元数据，与包内 `VERSION`/`portable.json` 比较。向用户展示当前/目标版本、匹配的 Linux 架构、来源与影响；新版本标签不等于下载或替换授权。不得在预发布版和稳定版之间静默切换。
 

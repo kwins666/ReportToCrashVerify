@@ -26,30 +26,13 @@ Download both architecture archives and `SHA256SUMS` into one empty directory so
 
 **Verify in this order:**
 
-1. **Build provenance and Release membership.** In the authoritative Release notes, find the exact release commit and verified workflow details. Verify the archive's GitHub `attestation` first (SLSA provenance for this repository, build workflow, source digest; for our GitHub-hosted build also reject self-hosted runners), then verify Release membership with `gh release verify-asset` and the Release attestation with `gh release verify`. The project requires `immutable release` verification on final assets; if immutable releases or attestations have not been enabled and confirmed in the Release record, those checks are pending and must not be claimed as passed.
+1. **Build provenance and Release membership.** Confirm the exact release commit and workflow. Require `immutable release` verification (`gh release verify`), then `gh release verify-asset` and `gh attestation verify` for each asset. Bind SLSA provenance to this repository, build workflow, source digest and GitHub-hosted runners. If any check is unavailable, stop.
 
-   Once the final workflow exists and its commit/workflow are recorded in the Release notes, use:
-
-   ```bash
-   gh attestation verify "$ARCHIVE" \
-     --repo kwins666/ReportToCrashVerify \
-     --signer-workflow kwins666/ReportToCrashVerify/.github/workflows/release-build.yml \
-     --source-digest "<release-commit-sha>" \
-     --predicate-type https://slsa.dev/provenance/v1 \
-     --deny-self-hosted-runners
-   gh release verify-asset "v0.5.0-rc.1" "$ARCHIVE" -R kwins666/ReportToCrashVerify
-   gh release verify "v0.5.0-rc.1" -R kwins666/ReportToCrashVerify
-   ```
+   For **fresh installation only**, use the entire [Quick start Bash block](../README.md#quick-start). It verifies the immutable Release first, then membership and provenance for both archives and `SHA256SUMS`. Never continue after a failure or extract over an existing directory or link.
 
 2. **Byte integrity.** Only after provenance/Release verification succeeds, run `sha256sum -c SHA256SUMS` in the directory containing the downloaded files. `SHA256SUMS` detects a mismatched download but is not publisher identity by itself, and should not be fetched from a separate unverified channel.
 3. **Inspect and extract.** Extract into a temporary directory outside any live Skill installation and confirm the single top-level `report-to-crash-verify/` directory contains `SKILL.md`, `bin/rtc`, `runtime/python/`, and the license files. Do not run code or install dependencies from an archive before it is verified.
-4. **Place it for the host.** For DSH, the default Skill path is `~/.dsh/skills/report-to-crash-verify/` (`<dshHome>/skills/report-to-crash-verify/`). If no directory exists there, the verified archive can be extracted with:
-
-   ```bash
-   mkdir -p "$HOME/.dsh/skills"
-   tar -xzf "rtc-0.5.0-rc.1-linux-x64.tar.gz" -C "$HOME/.dsh/skills"
-   test -x "$HOME/.dsh/skills/report-to-crash-verify/bin/rtc"
-   ```
+4. **Place it for the host.** For DSH, the default Skill path is `~/.dsh/skills/report-to-crash-verify/` (`<dshHome>/skills/report-to-crash-verify/`). The block stages outside the scan root and moves the verified directory without replacing an existing entry.
 
    Refresh or restart DSH if its Skill discovery does not notice the new directory immediately. If a directory already exists, do **not** overwrite it blindly: follow [upgrade.md](../skills/report-to-crash-verify/references/upgrade.md), back it up, and stop on an ownership/config conflict.
 
@@ -155,6 +138,8 @@ python3 -B tools/portable_update.py "$SKILL" --check --archive "$ARCHIVE" --comm
 ```
 
 The helper only considers newer stable releases. Verification requires immutable Release and artifact attestations for both files, matching digests and archive structure. It does not download packages, extract, install, or remove files. A failure means stop; do not bypass it for a candidate build.
+
+Use the trusted checkout matching the **new** release for archive verification. Local preflight also recognizes explicitly supported older installations (schema 1, CPython 3.14.11 build 20261215). This exception never applies to downloads. Stop if the installed runtime is unknown; do not edit its manifest.
 
 The Skill is offline by default and has no built-in `upgrade`, `update`, `doctor`, or installation subcommand. When the user explicitly asks to check for an upgrade, the host may—with authorization—read the official `kwins666/ReportToCrashVerify` GitHub Releases metadata and compare it with the package `VERSION`/`portable.json`. Display current and target versions, matching Linux target, source, and impact; do not treat a newer tag as authorization to download or replace anything. Never silently switch between prerelease and stable.
 

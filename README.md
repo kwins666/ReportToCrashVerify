@@ -13,38 +13,45 @@ Review an **existing C/C++ userland vulnerability report** against recorded evid
 
 ## Quick start
 
-Download both candidate archives—`rtc-0.5.0-rc.1-linux-arm64.tar.gz` and `rtc-0.5.0-rc.1-linux-x64.tar.gz`—and `SHA256SUMS` from the official GitHub Release for `v0.5.0-rc.1` into one empty download directory, then verify provenance and integrity before extracting:
+**Fresh DSH installation only, after publication.** If the destination exists, stop and use the [upgrade guide](skills/report-to-crash-verify/references/upgrade.md). Download `rtc-0.5.0-rc.1-linux-arm64.tar.gz`, `rtc-0.5.0-rc.1-linux-x64.tar.gz` and `SHA256SUMS` from the official GitHub Release for `v0.5.0-rc.1` into one empty directory. Replace the placeholder with the independently confirmed release commit. Run the whole block there using Bash, GitHub CLI and GNU coreutils. Stop on any error; a failed extraction may leave a temporary directory for inspection.
 
 ```bash
-VERSION=0.5.0-rc.1
-# Use linux-arm64 on ARM64, or linux-x64 on x86_64. Both packages are listed
-# in the same SHA256SUMS file, so keep both downloads together for sha256sum.
-ARCHIVE="rtc-${VERSION}-linux-x64.tar.gz"   # linux-arm64 uses linux-arm64.tar.gz
-RELEASE_COMMIT="<40-character release commit from the Release notes>"
-
-# 1. Verify build provenance and Release membership first (the exact commit,
-#    workflow and attestation command are recorded in the Release notes).
-gh attestation verify "$ARCHIVE" \
-  --repo kwins666/ReportToCrashVerify \
-  --signer-workflow kwins666/ReportToCrashVerify/.github/workflows/release-build.yml \
-  --source-digest "$RELEASE_COMMIT" \
-  --predicate-type https://slsa.dev/provenance/v1 \
-  --deny-self-hosted-runners
-gh release verify-asset "v${VERSION}" "$ARCHIVE" -R kwins666/ReportToCrashVerify
-gh release verify "v${VERSION}" -R kwins666/ReportToCrashVerify
-
-# 2. Verify downloaded bytes against the Release SHA256SUMS after step 1.
-sha256sum -c SHA256SUMS
-
-# 3. Extract directly into DSH's default skills directory (~/.dsh/skills/report-to-crash-verify).
-mkdir -p "$HOME/.dsh/skills"
-tar -xzf "$ARCHIVE" -C "$HOME/.dsh/skills"
-test -x "$HOME/.dsh/skills/report-to-crash-verify/bin/rtc"
+(
+  set -euo pipefail
+  RELEASE_COMMIT='<40 lowercase hex digits>'
+  [[ $RELEASE_COMMIT =~ ^[0-9a-f]{40}$ ]] || exit 1
+  repo=kwins666/ReportToCrashVerify
+  version=0.5.0-rc.1
+  name=report-to-crash-verify
+  dest="${HOME:?}/.dsh/skills/$name"
+  [[ ! -e $dest && ! -L $dest ]] || exit 1
+  case "$(uname -m)" in
+    aarch64) arch=arm64 ;;
+    x86_64) arch=x64 ;;
+    *) exit 1 ;;
+  esac
+  gh release verify "v$version" -R "$repo"
+  for asset in "rtc-$version-linux-arm64.tar.gz" "rtc-$version-linux-x64.tar.gz" SHA256SUMS; do
+    gh release verify-asset "v$version" "$asset" -R "$repo"
+    gh attestation verify "$asset" --repo "$repo" \
+      --signer-workflow "$repo/.github/workflows/release-build.yml" \
+      --source-digest "$RELEASE_COMMIT" --predicate-type https://slsa.dev/provenance/v1 \
+      --deny-self-hosted-runners
+  done
+  sha256sum -c SHA256SUMS
+  mkdir -p "$HOME/.dsh/skills"
+  stage=$(mktemp -d "$HOME/.dsh/rtc-stage.XXXXXXXX")
+  tar -xzf "rtc-$version-linux-$arch.tar.gz" -C "$stage"
+  test -f "$stage/$name/SKILL.md"
+  test -x "$stage/$name/bin/rtc"
+  mv -Tn "$stage/$name" "$dest"
+  rmdir "$stage"
+)
 ```
 
 The archive has one top-level `report-to-crash-verify/` directory containing `bin/rtc`, `runtime/python/`, `SKILL.md`, references, schemas, templates, `THIRD_PARTY_NOTICES`, and `licenses/`. Refresh or restart DSH if it does not notice the new Skill immediately. **No installation script is required:** a portable user does not run `pip`, `uv`, `install.sh`, or a setup command, and needs **no system Python, pip, or uv**. `bin/rtc` always uses the bundled `runtime/python/` and never falls back to a system interpreter.
 
-Use the extraction commands above for a fresh DSH installation only. If `~/.dsh/skills/report-to-crash-verify` already exists, stop, back it up, and follow the [upgrade guide](skills/report-to-crash-verify/references/upgrade.md) instead of extracting over it.
+The default installation path is `~/.dsh/skills/report-to-crash-verify`. Back up the existing program before any upgrade.
 
 `attestation` and `immutable release` verification are the release contract for final assets. Do not claim published provenance or immutable Release checks until the Release acceptance record shows them succeeding; the precise verified commands and source commit are recorded there. If a Release has not enabled those protections, the pending checks must be reported, not skipped silently. `SHA256SUMS` shows byte integrity and is not publisher identity by itself.
 

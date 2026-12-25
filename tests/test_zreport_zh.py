@@ -49,13 +49,17 @@ class LocalizedReportTests(unittest.TestCase):
 
     def test_candidate_to_stable_rehearsal_and_rollback_preserve_run_bytes(self):
         # Exercise actual CLI processes; the stable code is a temporary version fixture.
-        stable = self.root / 'stable'
-        shutil.copytree(cli_support.SCRIPTS.parent, stable,
-                        ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
-        store = stable / 'scripts/run_store.py'
-        store.write_text(store.read_text().replace("RTC_VERSION = '0.5.0-rc.1'", "RTC_VERSION = '0.5.0'"))
-        candidate = cli_support.ENTRY
-        future = stable / 'scripts/rtc.py'
+        from version_fixture import set_fixture_version
+
+        def entry(version):
+            skill = self.root / f'skill-{version}'
+            shutil.copytree(cli_support.SCRIPTS.parent, skill,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            set_fixture_version(skill, version)
+            return skill / 'scripts/rtc.py'
+
+        candidate = entry('0.5.0-rc.1')
+        future = entry('0.5.0')
         env = self.env | {'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': ''}
 
         def snapshot(out):

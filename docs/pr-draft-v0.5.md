@@ -17,15 +17,14 @@ Linux users can run `bin/rtc` without provisioning Python, pip, uv, or a virtual
 - [Offline matrix](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51709027204): Python 3.11 and 3.14 each ran 1,586 tests, with two skipped per environment.
 - Earlier ARM64 DSH discovery and relocation checks used `6659158`, not this build. The driver called the CLI directly. The RC → simulated stable → RC rehearsal was not a real Release upgrade. See the [acceptance record](acceptance-v0.5.md) for exact scopes and hashes.
 
-## Changes requested before merge
+## Review follow-up after `cdea465` (local changes, CI pending)
 
-- [ ] **High — stop on failed verification or an occupied destination.** The [English](../README.md#L14-L47) and [Chinese](../README.zh-CN.md#L14-L46) quick starts still reach extraction in both cases. Move the warning before the commands. Verify Release membership and provenance for the archives and checksum file before checking bytes. Stop on any failure; refuse existing directories and links, including dangling links. Align both usage guides. Test copied snippets in isolated homes: failed checks and occupied paths must not call extraction; a verified fresh install must work.
-- [ ] **Medium — check the whole input contract before fetching.** Add `python3 -B tools/check_portable_inputs.py --contract-only` to the [release matrix](../.github/workflows/release-build.yml#L50-L70). Assert the step runs before fetch and that direct dependency drift stops the build. The current contract passes, but an independently triggered build should not depend on a separate offline run. Reconcile stale runner and notice status wording without marking license review complete.
+- [x] [English](../README.md#quick-start) and [Chinese](../README.zh-CN.md#快速开始) instructions verify all three assets, stop on failure, and stage outside the scan root without replacing existing entries. [Copied-block tests](../tests/test_portable_quickstart.py) use temporary homes and stub verification, not a published Release.
+- [x] The [release matrix](../.github/workflows/release-build.yml#L64-L71) now runs `--contract-only` before fetching. The test covers direct dependency drift. Native runner evidence is recorded separately from outstanding license review and final Release verification.
+- [x] [Installed preflight](../tools/portable_update.py#L41-L55) recognizes the reviewed schema-1 baseline when candidate pins change. New downloads still require the current pins. The test simulates a runtime refresh, not an actual future release.
+- [x] [Version fixtures](../tests/version_fixture.py) assign and verify explicit legacy, candidate and stable versions in disposable copies independently of the live checkout.
 
-## Follow-up before changing runtime or version
-
-- [ ] [Installed preflight](../tools/portable_update.py#L41-L50) reuses the [current build's exact runtime checks](../tools/check_portable_archive.py#L397-L417). A future runtime change may reject the old installation before an update can be checked. Test an explicitly supported prior runtime against a new candidate; keep strict checks for the candidate. No cross-runtime claim for this RC.
-- [ ] [Legacy](../tests/test_installer.py#L110-L120) and [stable rehearsal](../tests/test_portable_update.py#L13-L25) fixtures replace a literal RC version. Set and assert the intended fixture versions independently of the live checkout before the next version bump.
+Second-pass review found no new blockers in those changes. Before merging, rerun both native jobs and the offline matrix on the revised head, then verify the new artifacts. The links above are evidence for the earlier head only.
 
 ## Separate release gates
 

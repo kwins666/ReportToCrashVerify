@@ -37,7 +37,7 @@
       "arch": "arm64",
       "triple": "aarch64-unknown-linux-gnu",
       "runner": "ubuntu-24.04-arm",
-      "runner_verified": false,
+      "runner_verified": true,
       "minimum_os": null,
       "minimum_glibc": "2.28",
       "wheel_platform_tags": [
@@ -46,7 +46,7 @@
       ],
       "signing": {
         "status": "BLOCKED",
-        "observed": "ELF executable has no code signing; release artifact signature/provenance verification not completed (GitHub asset sha256 matched local download)."
+        "observed": "No ELF code signing. Native CI and branch provenance verified in run 51709027246; final immutable Release verification pending."
       },
       "runtime": {
         "asset": "cpython-3.14.11+20261215-aarch64-unknown-linux-gnu-install_only.tar.gz",
@@ -125,7 +125,7 @@
       "arch": "x64",
       "triple": "x86_64-unknown-linux-gnu",
       "runner": "ubuntu-24.04",
-      "runner_verified": false,
+      "runner_verified": true,
       "minimum_os": null,
       "minimum_glibc": "2.28",
       "wheel_platform_tags": [
@@ -134,7 +134,7 @@
       ],
       "signing": {
         "status": "BLOCKED",
-        "observed": "ELF executable has no code signing; release artifact signature/provenance verification not completed (GitHub asset sha256 matched local download)."
+        "observed": "No ELF code signing. Native CI and branch provenance verified in run 51709027246; final immutable Release verification pending."
       },
       "runtime": {
         "asset": "cpython-3.14.11+20261215-x86_64-unknown-linux-gnu-install_only.tar.gz",

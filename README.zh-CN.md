@@ -13,37 +13,45 @@
 
 ## 快速开始
 
-从 `v0.5.0-rc.1` 官方 GitHub Release 下载 `rtc-0.5.0-rc.1-linux-arm64.tar.gz`、`rtc-0.5.0-rc.1-linux-x64.tar.gz` 两个候选架构归档和 `SHA256SUMS` 到同一个空下载目录，先验证来源/Release 关联，再校验字节完整性并解压：
+**仅供发布后全新安装 DSH Skill。** 目标已存在时停止，改用[升级指南](skills/report-to-crash-verify/references/upgrade.md)。从 `v0.5.0-rc.1` 官方 GitHub Release 下载 `rtc-0.5.0-rc.1-linux-arm64.tar.gz`、`rtc-0.5.0-rc.1-linux-x64.tar.gz` 和 `SHA256SUMS` 到同一个空目录。将占位符替换为独立确认的发布提交，在该目录使用 Bash、GitHub CLI 和 GNU coreutils 执行完整命令块。出错即停止；解压失败可能保留临时目录供检查。
 
 ```bash
-VERSION=0.5.0-rc.1
-# ARM64 使用 linux-arm64，x86_64 使用 linux-x64。SHA256SUMS 同时列出两个包，
-# 因此将两个包保留在同一目录；实际安装时只需复制匹配架构的目录。
-ARCHIVE="rtc-${VERSION}-linux-x64.tar.gz"   # ARM64 改为 linux-arm64.tar.gz
-RELEASE_COMMIT="<Release 说明给出的 40 位发布提交>"
-
-# 1. 先验证构建来源、Release 归属和 Release 不可变证明；精确提交与工作流记录在 Release 说明。
-gh attestation verify "$ARCHIVE" \
-  --repo kwins666/ReportToCrashVerify \
-  --signer-workflow kwins666/ReportToCrashVerify/.github/workflows/release-build.yml \
-  --source-digest "$RELEASE_COMMIT" \
-  --predicate-type https://slsa.dev/provenance/v1 \
-  --deny-self-hosted-runners
-gh release verify-asset "v${VERSION}" "$ARCHIVE" -R kwins666/ReportToCrashVerify
-gh release verify "v${VERSION}" -R kwins666/ReportToCrashVerify
-
-# 2. 来源验证通过后，再按 Release 提供的 SHA256SUMS 校验下载字节。
-sha256sum -c SHA256SUMS
-
-# 3. 解压到 DSH 默认 Skills 目录（~/.dsh/skills/report-to-crash-verify），得到该顶层目录。
-mkdir -p "$HOME/.dsh/skills"
-tar -xzf "$ARCHIVE" -C "$HOME/.dsh/skills"
-test -x "$HOME/.dsh/skills/report-to-crash-verify/bin/rtc"
+(
+  set -euo pipefail
+  RELEASE_COMMIT='<40 lowercase hex digits>'
+  [[ $RELEASE_COMMIT =~ ^[0-9a-f]{40}$ ]] || exit 1
+  repo=kwins666/ReportToCrashVerify
+  version=0.5.0-rc.1
+  name=report-to-crash-verify
+  dest="${HOME:?}/.dsh/skills/$name"
+  [[ ! -e $dest && ! -L $dest ]] || exit 1
+  case "$(uname -m)" in
+    aarch64) arch=arm64 ;;
+    x86_64) arch=x64 ;;
+    *) exit 1 ;;
+  esac
+  gh release verify "v$version" -R "$repo"
+  for asset in "rtc-$version-linux-arm64.tar.gz" "rtc-$version-linux-x64.tar.gz" SHA256SUMS; do
+    gh release verify-asset "v$version" "$asset" -R "$repo"
+    gh attestation verify "$asset" --repo "$repo" \
+      --signer-workflow "$repo/.github/workflows/release-build.yml" \
+      --source-digest "$RELEASE_COMMIT" --predicate-type https://slsa.dev/provenance/v1 \
+      --deny-self-hosted-runners
+  done
+  sha256sum -c SHA256SUMS
+  mkdir -p "$HOME/.dsh/skills"
+  stage=$(mktemp -d "$HOME/.dsh/rtc-stage.XXXXXXXX")
+  tar -xzf "rtc-$version-linux-$arch.tar.gz" -C "$stage"
+  test -f "$stage/$name/SKILL.md"
+  test -x "$stage/$name/bin/rtc"
+  mv -Tn "$stage/$name" "$dest"
+  rmdir "$stage"
+)
 ```
 
 归档只有一个顶层 `report-to-crash-verify/` 目录，内含 `bin/rtc`、`runtime/python/`、`SKILL.md`、参考页、schema、模板、`THIRD_PARTY_NOTICES` 与 `licenses/`。如 DSH 没有立即发现新 Skill，请刷新或重启宿主。**无需安装脚本：** 便携用户不需要运行 `pip`、`uv`、`install.sh` 或任何配置步骤，也**无需系统 Python、pip 或 uv**。`bin/rtc` 固定使用包内 `runtime/python/`，绝不回退到系统解释器。
 
-上面的解压命令只用于全新的 DSH 安装。如果 `~/.dsh/skills/report-to-crash-verify` 已存在，请停止直接解压，先备份并遵循[升级指南](skills/report-to-crash-verify/references/upgrade.md)。
+默认安装目录为 `~/.dsh/skills/report-to-crash-verify`。升级前先备份已有程序目录。
 
 最终资产发布要求同时验证来源 `attestation` 与 `immutable release`；在发布验收记录实际确认前，不得宣称这些检查已经通过。精确命令、验证过的源提交和目标文件将在 Release 验收记录中列出。如果某个 Release 没有启用这些保护，必须明确报告为待验收，不能静默跳过。`SHA256SUMS` 证明下载字节与摘要一致，本身不是发布者身份。
 

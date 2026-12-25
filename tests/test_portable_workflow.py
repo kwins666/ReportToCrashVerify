@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -58,6 +60,23 @@ class PortableReleaseWorkflowTests(unittest.TestCase):
         index = next(i for i, cmd in enumerate(commands) if 'portable_smoke.py' in cmd)
         self.assertIn('check_portable_archive.py', ''.join(commands[:index + 1]))
         self.assertTrue(steps[index + 1]['uses'].startswith('actions/upload-artifact@'))
+
+    def test_contract_gate_precedes_fetch_and_rejects_requirement_drift(self):
+        steps = self.workflow['jobs']['build']['steps']
+        fetch = next(i for i, s in enumerate(steps) if 'tools/fetch_portable_inputs.py' in s.get('run', ''))
+        command = 'python3 -B tools/check_portable_inputs.py --contract-only'
+        gates = [s for s in steps[:fetch] if s.get('run', '').strip() == command]
+        self.assertEqual(len(gates), 1)
+        self.assertNotIn('if', gates[0])
+        self.assertFalse(gates[0].get('continue-on-error'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(ROOT / 'packaging', root / 'packaging')
+            (root / 'requirements.txt').write_text('PyYAML==0.0.1\n')
+            run = subprocess.run([sys.executable, *command.split()[1:], '--root', tmp],
+                                 cwd=ROOT, text=True, capture_output=True)
+            self.assertEqual(run.returncode, 1)
+            self.assertIn('requirements.txt', run.stdout)
 
     def test_supported_linux_targets_only_and_no_macos_or_windows(self):
         matrix = self.workflow["jobs"]["build"]["strategy"]["matrix"]["include"]

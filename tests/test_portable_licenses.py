@@ -228,13 +228,15 @@ class ReviewRecordTests(unittest.TestCase):
         record = (Path(__file__).resolve().parents[1] /
                   'docs/license-review-record-v0.5.md').read_text(encoding='utf-8')
         for token in (
-            '工程复核 `engineering_review` | **PENDING — 未签核**',
-            '法律复核 `legal_review` | **NOT_OBTAINED — 未取得**',
+            '个人学习项目',
+            '不要求正式签核、外部法律意见或法律复核作为发布阻塞项',
+            '工程复核 `engineering_review` | **可选，当前未填写**',
+            '法律复核 `legal_review` | **NOT_OBTAINED — 未进行**',
             '`third_party_notices_complete` | **false**',
-            '工程复核通过不能填成“法律复核通过”',
+            '**不作为个人学习项目发布阻塞项**',
+            '工程材料整理不等于法律复核',
             '不能由工程测试、AI 或普通发布负责人代签',
             '该记录**不是法律复核结果**',
-            '法律复核已闭合 | **否**（当前 NOT_OBTAINED）',
         ):
             self.assertIn(token, record)
         self.assertNotIn('- [x]', record.lower())

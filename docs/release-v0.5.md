@@ -43,9 +43,9 @@ The earlier four-platform inventory found no PyPI provenance for four
 PyYAML 6.0.5 cp314 wheels, including the two Linux wheels. Locked hashes and
 our final artifact attestations do not establish upstream wheel provenance.
 The package includes `THIRD_PARTY_NOTICES` and 54 license/credit files;
-[license review](portable-licensing-v0.5.md) is pending and not certified;
-engineering review (PENDING) and legal review (NOT_OBTAINED) are separate
-records in the [two-track review record](license-review-record-v0.5.md).
+The license and source material is provided as a best-effort
+[personal learning record](license-review-record-v0.5.md); no formal legal
+review or sign-off is required, and no compliance certification is claimed.
 Both Linux `_dbm` extensions contain Berkeley DB 6.0.19. New builds include
 the RTC commit link and [source retrieval instructions](portable-source-access-v0.5.md)
 in section 5 of `THIRD_PARTY_NOTICES`, with an optional backup kit and

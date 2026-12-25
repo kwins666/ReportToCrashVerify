@@ -1,6 +1,6 @@
 # v0.5.0 便携包第三方许可告知（已采纳完整镜像方案）
 
-2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 状态：**Q5=A 完整 54 文件许可镜像方案已采纳并已实现生成器；非法律意见；工程复核 PENDING、法律复核 NOT_OBTAINED，`third_party_notices_complete` 保持 false。**
+2026-12-24 · 基线 `v0.4.0`（`3950a82`）· 状态：**个人学习项目；Q5=A 完整 54 文件许可镜像与六项源码备份已整理；非法律意见、未做正式法律复核，`third_party_notices_complete` 保持 false 且不作合规声明。**
 
 ## 1. 方案与实现状态
 
@@ -9,7 +9,7 @@
 - 完整镜像 **54 文件 / 254,567 B**：上游固定提交根目录 25 份 `LICENSE*`（158,924 B） + 1 份 CPython stdlib `LICENSE.txt` + 22 份 pip/vendor 许可及 `AUTHORS.txt` + 6 份锁定 Python 包许可。唯一内容 52 个（含 AUTHORS），去重 252,438 B。
 - 固定上游许可文本已作为纯文本资料入仓：[`packaging/third-party/python-build-standalone/20261215/`](../packaging/third-party/python-build-standalone/20261215/manifest.json)（25 份文本与逐文件 size/sha256；仅许可文本，不含源码/二进制）。逐字文本含原始换行，不对上游文本做格式化改写。
 - 生成器 [`tools/portable_licenses.py`](../tools/portable_licenses.py) 已实现并集成到 [`tools/build_portable.py`](../tools/build_portable.py)：校验 runtime 归档摘要/成员、六 wheel 摘要/内容、上游 manifest 与 25 文本、原位/镜像一致性和精确计数；未知/缺失/不一致 fail closed。`tests/test_portable_licenses.py`、`tests/test_portable_build.py` 覆盖红绿与真实 54 文件构建。
-- **限制：** 生成器实证的是“清单/文本一致且随包附带”，不构成法律意见或合规认证；`targets.json` 的 `third_party_notices_complete` 仍为 false。工程复核与法律复核分开记录，见[双层复核记录](license-review-record-v0.5.md)。
+- **限制：** 生成器实证的是“清单/文本一致且随包附带”，不构成法律意见或合规认证；`targets.json` 的 `third_party_notices_complete` 仍为 false。项目为个人学习用途，不要求正式签核或外部法律复核，见[轻量记录](license-review-record-v0.5.md)。
 
 ## 2. 已核对的输入事实
 
@@ -45,7 +45,7 @@ report-to-crash-verify/
 - **MPL-2.0 根许可：** 当前保守纳入全部 25 份；其确切适用对象和是否需要源码对应义务需法务复核，未确认前不删减。
 - **CPython 两份文本：** 内容不同，各自保留；不得互相替代。
 - **未来变化：** 更改 Python/包/pip/裁剪或升级 runtime 必须重新生成并评审；移除 pip 时删除相应镜像/索引条目并更新计数，不能保留声明漂移。
-- **授权边界：** 本方案不是法律意见；用户 Q4/Q5 决定只表示接受该工程方案并承担后续复核安排，不表示已完成法务审查或保证合规。工程复核与法律复核不得互相替代，两条轨道均有记录并闭合后才可决定是否将 `third_party_notices_complete` 改为 true。
+- **授权边界：** 本方案不是法律意见；用户 Q4/Q5 决定只表示接受该工程方案，不表示已完成法务审查或保证合规。个人学习阶段保留真实告知与限制，不将 `third_party_notices_complete` 改为 true；若将来正式/商业分发，再按[记录](license-review-record-v0.5.md)决定是否进行正式复核。
 
 仓库外详细盘点（`rtc-p0-license/`，未提交）含 `license-inventory.json`、来源许可清单与草稿；本文件与已入仓固定文本、生成器/测试为当前权威实现依据。
 
@@ -96,4 +96,4 @@ report-to-crash-verify/
 
 [`tools/source_kit.py`](../tools/source_kit.py) 可从已核验的六个上游归档构造确定性 `rtc-<version>-source-kit.tar.gz`，独立检查外层摘要、固定清单及源码字节；加入 certifi 官方 GitHub 标签归档后六项合计 63,419,065 B。方案、调用方法与发布渠道约束见[源码备用包方案](portable-source-kit-v0.5.md)。发布工作流现按五资产契约集成源码包及独立 sidecar，并对其生成/验证来源证明；未执行正式发布或启用托管。
 
-可填写的记录见[工程/法律双层复核模板](license-review-record-v0.5.md)。当前工程复核 `PENDING`、法律复核 `NOT_OBTAINED`；工程负责人只能完成工程复核，法律复核须由合资格顾问或组织授权法务另行记录。两层的人员、日期、范围、最终提交/制品摘要和决定均未填写前，`third_party_notices_complete=false`。
+记录见[个人学习项目轻量留档](license-review-record-v0.5.md)：不要求正式工程/法律签核，仍保留材料与限制说明。法律复核未进行，`third_party_notices_complete=false` 只表示未作正式法务确认，不作为当前个人学习项目发布阻塞项。

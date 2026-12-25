@@ -86,7 +86,7 @@ PROJECT="/absolute/path/to/project"
 
 源码仓库或开发检出不是便携包。开发者如需从源码运行，应在明确授权后自备 Python ≥3.11、在隔离环境安装 `requirements.txt` 的固定依赖，并显式调用 `skills/report-to-crash-verify/scripts/rtc.py`；不要把这种开发路径与 `bin/rtc` 便携包混同。旧安装器管理的 `0.2.0`、`0.4.0-rc.1`、`0.4.0` 安装仍是独立兼容路径，详见[升级指南](skills/report-to-crash-verify/references/upgrade.md)；新便携包不需要旧安装器，旧安装器也不管理便携包。
 
-Release 另附可选的 `rtc-0.5.0-rc.1-source-kit.tar.gz` 及其 `.sha256`，用于离线复核第三方源码。该 sidecar 独立于 `SHA256SUMS`；安装既不需要源码包，也不需要下载它。源码可用不等于法律或负责人签核已完成。
+Release 另附可选的 `rtc-0.5.0-rc.1-source-kit.tar.gz` 及其 `.sha256`，用于离线复核第三方源码。该 sidecar 独立于 `SHA256SUMS`；安装既不需要源码包，也不需要下载它。本项目为个人学习项目：告知与源码作为工程材料提供，不构成法律合规认证。
 
 ## 首次对话与第一次复核
 

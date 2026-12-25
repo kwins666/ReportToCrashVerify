@@ -1,6 +1,6 @@
 # v0.5.0-rc.1 分支验收与未完成门禁
 
-2026-12-25 · `feature/v0.5.0-portable` · **最新五资产候选验收见 §8.4：`99e46c9` 构建、源码备份包及五项来源证明通过；工程复核 PENDING、法律复核 NOT_OBTAINED，尚未合并或发布。** 不同提交的证据分别记录，后续文档提交不改变已验证的制品身份。
+2026-12-25 · `feature/v0.5.0-portable` · **最新五资产候选验收见 §8.4：`99e46c9` 构建、源码备份包及五项来源证明通过；项目定位为个人学习项目，不要求正式许可签核或外部法律复核，尚未合并或发布。** 不同提交的证据分别记录，后续文档提交不改变已验证的制品身份。
 
 分支制品不替代正式发布提交的重建、attestation、immutable Release、DSH 真实宿主或负责人对许可告知的复核。另见 [PR 草稿及审查清单](pr-draft-v0.5.md)。
 
@@ -128,7 +128,7 @@
 
 - [PR #5](https://github.com/kwins666/ReportToCrashVerify/pull/5) 的文档提交 `80e0cd2` 触发两轮离线测试，四个环境任务（Python 3.11/3.14）均成功；对应构建流水线 `51716636334` 按预期跳过（文档提交不含候选构建标记）。该提交不修改已验收的 `bb6cb17` 包字节。提交 `2faaf9c` 的[离线运行 51742989547](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51742989547)与[另一轮离线运行 51742993540](https://github.com/kwins666/ReportToCrashVerify/actions/runs/51742993540)两组 Python 环境均成功；对应构建同样按预期跳过。
 - 本地新增离线备份工具 `tools/source_kit.py` 与 10 项测试，把 certifi Git 标签首选形式补入第三方源码备用包；校验加固提交 `60107b1` 后完整离线回归 `Ran 1602 tests in 345.747s`，`OK (skipped=1)`。本地演示包 63,240,300 B、SHA-256 `e0a38552d2d33bb39764974c6905a3f6fa4b7a225e1b2fc621a798871d5caf97`，复建字节一致，断网 Linux 检查、包内八文件哈希、篡改及截断拒绝通过。未发布该包或改动 Release 资产契约。
-- 第三方许可复核拆为两条独立轨道：工程复核 `PENDING`，法律复核 `NOT_OBTAINED`。已提供[certifi 来源证据](portable-licensing-v0.5.md)和[工程/法律双层记录](license-review-record-v0.5.md)；工程负责人不能代填法律意见，未取得法律意见时如实记录，不用一次签名混合两类结论。
+- 第三方许可材料按个人学习项目保留为工程留档：已提供[certifi 来源证据](portable-licensing-v0.5.md)、完整许可镜像与[轻量记录](license-review-record-v0.5.md)。不要求正式签核或外部法律复核；`third_party_notices_complete=false` 仅表示未作正式法务确认，不作为当前个人学习项目发布阻塞项，也不对外宣称法律合规。
 
 ### 8.4 五资产发布契约验收（2026-12-25，最新候选 `99e46c9`）
 
@@ -149,7 +149,7 @@
 
 - **核验方式说明：** 本轮 Actions bundle 下载过慢，取消后未以其下载内容作本地比对。改按 `99e46c9` 从本地已核验输入和干净源码重建五个文件，大小与摘要均与证明页和两架构 smoke 日志的 `archive_sha256` 一致；对重建的五个文件逐一执行 `gh attestation verify`，全部成功并记录 `51748800955/attempts/1`、仓库、工作流、提交、托管 runner 及各自 subject。
 - 两架构归档独立检查通过（`source_clean=true`、54 份许可镜像、4943 成员）；源码包 `source_kit check` 通过（6 项源码、63,419,065 B、`review_status=pending`）。断网只读 Linux ARM64 容器复验外层 sidecar、源码包检查、包内 8 个校验文件、两归档 `SHA256SUMS`；翻转一字节返回 `SHA256_MISMATCH`，截断最后 8 字节返回 `ARCHIVE_INVALID`。
-- 新便携包第 5 节的源码告知含可选备份下载说明并更新固定摘要；新源码包包含 certifi 官方标签归档（`2780dc8e…`）。这些是工程/来源证据，不解除[工程复核 PENDING / 法律复核 NOT_OBTAINED](license-review-record-v0.5.md) 或 `third_party_notices_complete=false`。
+- 新便携包第 5 节的源码告知含可选备份下载说明并更新固定摘要；新源码包包含 certifi 官方标签归档（`2780dc8e…`）。这些是工程/来源证据；个人学习项目不要求正式法律复核，`third_party_notices_complete=false` 仅保留为未作法务确认的记录。
 
 下一步：在 Draft PR 中审阅，完成隔离 Linux DSH 真实宿主验收及负责人许可复核；正式合并、仓库设置、标签、不可变 Release 及源码包发布须另行授权。
 
@@ -162,5 +162,5 @@
 | 启用并验证 immutable releases / `gh release verify` | **BLOCKED**（需仓库管理员启用并 Gate 3 实测） |
 | DSH 真实宿主 | **部分通过**：发现、加载、移动、移出后数据保留通过；模型对话暂缓，§7 不代替真实宿主升级 |
 | Claude Code / Codex 实测 | **NOT_RUN**（仅兼容目标，不称已支持） |
-| 第三方许可复核（分轨） | **工程复核 PENDING；法律复核 NOT_OBTAINED**：源码取得说明和同 Release 源码包已备，范围/渠道由责任角色分别确认；见[双层记录](license-review-record-v0.5.md)，`third_party_notices_complete=false` |
+| 第三方许可材料 | **个人学习项目轻量留档**：54 份许可镜像、源码取得说明和六项源码包已备；不要求正式签核/外部法律复核，见[记录](license-review-record-v0.5.md)。`third_party_notices_complete=false`，不宣称法律合规，不作为个人学习项目阻塞项 |
 | RC 预发布与 `v0.5.0` 稳定版 | **未创建**（先 rc 后稳定，Gate 2/3 单独确认） |

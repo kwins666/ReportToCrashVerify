@@ -83,7 +83,7 @@ report-to-crash-verify/
 ### MPL-2.0 要按文件区分
 
 1. **构建工具。** [上游维护者说明](https://github.com/astral-sh/python-build-standalone/issues/534#issuecomment-2671808133) 强调许可针对提供方项目本身。不能仅因使用该构建工具而推定整个 RTC 适用 MPL，也不能把早期问答当成当前归档所有文件的豁免。若镜像构建源码，应保留 MPL 文本、文件头和其他组件告知；逐文件复核可能进入产物的补丁内容。
-2. **证书数据。** 两份 `install_only` 中发现独立的 certifi MPL 告知。pip 26.3.1 安装副本、`ensurepip` 内置 wheel、[pip 源码](https://pypi.org/project/pip/26.3.1/) 和 [certifi 源码](https://pypi.org/project/certifi/2026.10.23/) 的 `cacert.pem` 均为 235,863 B，SHA-256 `2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b`，对应 989 B 许可一致。SPDX 列表出现 MPL 名称本身不证明适用。保留原始告知和 PEM，确认修改首选形式是否还需特定 NSS `certdata.txt` 版本及转换材料；滚动 `tip` 链接不能充当不可变版本。
+2. **证书数据。** 两份 `install_only` 中发现独立的 certifi MPL 告知。pip 26.3.1 安装副本、`ensurepip` 内置 wheel、[pip 源码](https://pypi.org/project/pip/26.3.1/) 和 [certifi 源码](https://pypi.org/project/certifi/2026.10.23/) 的 `cacert.pem` 均为 235,863 B，SHA-256 `2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b`，对应 989 B 许可一致。另已核对 [certifi 标签 2026.10.23](https://github.com/certifi/python-certifi/tree/b60466c9f2882d9cf088943c650b0faac06c080c)（提交 `b60466c9f2882d9cf088943c650b0faac06c080c`，树 `57dea1bac39c956953b2ce1991cb3d9f90feebfb`）：该标签证书与包内相同，提交 `b60466c9…` 修改 `certifi/__init__.py` 和 `certifi/cacert.pem`，`5cb238c…` 删除 emSign 根等修改有仓库历史；Makefile 用 `https://mkcert.org/generate/` 加 `strip-non-ascii` 生成证书，因此在 sdist 之外保留含 `Makefile`/`strip-non-ascii`/`.github` 的源码快照。`mkcert.org` 活地址不是不可变版本；SPDX 列表出现 MPL 名称本身不证明适用。保留原始告知和 PEM，确认这些修改的首选形式与告知方式是否足够，滚动链接不能充当不可变版本。
 3. **复核标准。** 对照 [MPL §§3.1–3.4](../packaging/third-party/python-build-standalone/20261215/licenses/LICENSE#L160-L204)：区分源形式、可执行形式和较大作品，保留告知和接收人权利；对适用的可执行形式，在合理时间内告知取得相应源码的方式，费用不超过向接收者分发的成本。当前方案拟免费提供。标记搜索不是穷尽性权属审计。
 
 ### 交付和失败处理
@@ -91,3 +91,9 @@ report-to-crash-verify/
 1. 发布负责人先确认上述范围、许可、长期可用性及公开联系人。核对包内 RTC 链接与最终 `source_commit`，不可沿用分支 SHA。对需要分发的原始源码保留不可变副本及许可。首选已有、无需登录的公开地址，加上由项目控制的免费备用下载；GitHub 自动生成的压缩字节可能改变，须保留已核验副本。私有本地缓存不等于用户可取得。
 2. 构建器根据版本、架构、提交和 `source_clean` 生成标题及源码链接，非干净构建说明本地修改未包含。检查器不依赖本地文档，分别校验标题和固定正文 SHA-256；清单内摘要即使同步重算也不能替代固定值。修改英文正文（含换行）须重新核验来源并更新生成器和检查器两个固定摘要。旧 `6659158` 包未含第 5 节，应用原提交检查器回顾历史证据；不得将其当作新候选包。若新增 Release 源码资产，须先调整资产白名单、摘要及证明流程并获单独授权。
 3. 带着两个最终包，在无仓库权限的环境逐个试取、运行包内校验块，核对许可差异、证书副本、模块来源与备用通道。缺失、漂移、无法免费提供或适用范围未定时停止分发。最终复核前保持 `third_party_notices_complete=false`。本轮未上传源码、未启用托管、未承诺长期服务。
+
+## 7. 源码备用包与负责人记录准备（2026-12-25）
+
+[`tools/source_kit.py`](../tools/source_kit.py) 可从已核验的六个上游归档构造确定性 `rtc-<version>-source-kit.tar.gz`，独立检查外层摘要、固定清单及源码字节；加入 certifi Git 标签快照后六项合计 63,419,293 B。方案、调用方法与发布渠道约束见[源码备用包方案](portable-source-kit-v0.5.md)。工具不下载、不上传；本提交没有变更发布资产契约（仍为两包与 `SHA256SUMS`）、没有发布或启用托管。
+
+可填写的复核记录见[负责人签核记录模板](license-review-record-v0.5.md)，当前 `PENDING`。工程侧已补充可验证事实，但签核人、日期、最终发布提交、制品摘要、决定和适用范围必须由获授权人员填写；未完成前 `third_party_notices_complete=false`。

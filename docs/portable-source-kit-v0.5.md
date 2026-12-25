@@ -1,0 +1,62 @@
+# 第三方源码备用包方案（工程草案）
+
+2026-12-25 · 适用 Python 运行时 pin `20261215` 的 Linux 便携包 · **工程工具已实现，外部备用下载渠道尚未发布。许可签核仍待负责人确认。**
+
+本方案补充[源码取得说明](portable-source-access-v0.5.md)，不改变便携包内容、安装步骤或 54 份许可镜像。源码备用包用于上游地址失效时取得第三方对应源码，不是安装包，也不构成法律意见。
+
+## 1. 打包内容
+
+[`tools/source_kit.py`](../tools/source_kit.py) 只从本地输入目录校验固定字节后打包，默认不联网、不上传、不安装。产物为确定性 `rtc-<version>-source-kit.tar.gz` 与独立 `.sha256`：
+
+```text
+rtc-source-kit/
+├── README.txt             # 范围、复核状态、逐项来源与固定摘要
+├── SOURCES.json           # 机器可读清单，review_status=pending
+├── SHA256SUMS             # 包内文件摘要；须在验证外层来源后使用
+└── sources/               # 六个未改写的上游源码归档
+```
+
+| 源码文件 | 字节 | SHA-256 |
+|---|---:|---|
+| `db-6.0.19.tar.gz` | 36,541,923 | `2917c28f60903908c2ca4587ded1363b812c4e830a5326aaa77c9879d13ae18e` |
+| `Python-3.14.11.tar.xz` | 24,249,692 | `700b6544c39dab58dcde2d9358e77a3408995aa1bf9fa6eb51105432fe4e6335` |
+| `pbs.tar.gz` | 420,406 | `aac4c770bdc0cb225ef78ad2766f6b56e0a727288c90be93c483dd646bce6fd3` |
+| `pip-26.3.1.tar.gz` | 1,934,584 | `ee241985dd691cdaad474d27452e5014a546fb24b174c8b6419f8b77792c6a79` |
+| `certifi-2026.10.23.tar.gz` | 136,225 | `a9895e6e2758b371e0545e321a3a8fd1fcfd9829ada8824a936dfb16aaaf36cd` |
+| `certifi-2026.10.23-source.tar.gz` | 136,463 | `7691cf400878ed62ba28459f70968901eedbbd7451b6402e2cf197b3b422f821` |
+
+六项合计 63,419,293 B。最后一项补足 certifi 的首选修改形式证据：从 `certifi/python-certifi` 标签 `2026.10.23` 的提交 `b60466c9f2882d9cf088943c650b0faac06c080c`（树 `57dea1bac39c956953b2ce1991cb3d9f90feebfb`）用 `git archive` 导出并生成确定性 gzip，包含原 PyPI sdist 未收录的 `Makefile`、`strip-non-ascii`、`LICENSE` 及仓库内证书文件。两份 certifi 归档各保留原件；不覆盖或改写原文件。`cacert.pem` 与运行包内置及 pip 源码副本一致，235,863 B，SHA-256 `2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b`。
+
+项目自身的 Skill/启动器/构建脚本不在 `sources/` 中；`SOURCES.json` 记录本次 `source_commit` 和仓库树地址，发布时由同一仓库标签的源码归档提供。第三方材料及项目源共同覆盖 Berkeley DB 第 3 条和 MPL 告知复核范围；最终范围仍由负责人确认。
+
+## 2. 构建与独立检查
+
+维护者在含上述六个原件且已独立校验的目录运行。`--source-commit` 使用将据以交付的项目提交，不得写占位符或分支名：
+
+```sh
+python3 -B tools/source_kit.py build \
+  --inputs-dir /absolute/path/to/verified-sources \
+  --out-dir /absolute/path/to/new-output \
+  --version 0.5.0-rc.1 --source-commit <40-lowercase-hex-commit>
+```
+
+工具拒绝缺失、非普通文件、大小/摘要不匹配、非法版本/提交、已有输出和临时残留。生成过程在内存中读取六个文件，归档元数据固定，同一输入与环境输出字节一致。工具返回包摘要与字节数；不打印或上传源码。
+
+检查已下载的包时，先在可信 Release 记录中确认外层 `.sha256` 与来源证明，再从同上提交的可信源码树运行：
+
+```sh
+python3 -B tools/source_kit.py check /absolute/path/to/rtc-0.5.0-rc.1-source-kit.tar.gz \
+  --version 0.5.0-rc.1 --source-commit <40-lowercase-hex-commit> --sha256 <expected-kit-sha256>
+```
+
+检查器流式读取，不落盘解包；校验外层摘要、单一顶层、固定成员与模式、规范元数据、清单/README/摘要文本、六个源码大小与摘要。任何重算清单或摘要的篡改也不能替代固定值。通过后，解压目录内仍可运行 `sha256sum -c SHA256SUMS`；若使用者不使用 Python，可仅依赖外层摘要/来源证明和标准哈希工具。
+
+该工具及测试 [`tests/test_source_kit.py`](../tests/test_source_kit.py) 只提供工程完整性与可复验性，不把 `review_status` 改成已签核。
+
+## 3. 备用下载渠道与发布门禁
+
+**推荐：** 将包和独立 `.sha256` 作为最终不可变 GitHub Release 的附加资产，由 `release-build.yml` 从已核验上游输入与最终提交重新生成，并纳入同一 SLSA 证明和 Release 验证。GitHub 公共仓库的 Release 存储无需额外付费；发布时须由项目负责人确认账户/仓库长期管理及免费获取承诺。
+
+**现状：** 发布工作流目前只允许两架构归档与 `SHA256SUMS` 三个资产，检查器与升级工具也按该契约实现。新增源码包资产需同步修改按文件计数、摘要生成、证明 subject、升级验证规则及测试，并须另行明确授权；本次未改动这些契约，也未上传、启用托管或发布任何备用资产。仅保存在本地或 30 天 Actions artifact 不足以构成长期备用下载。
+
+任何备用渠道均不替代许可复核。渠道应满足：无需登录或付费、固定文件名与 SHA-256、与最终发布提交及制品一同记录、保留未改写的原始源码与许可、能测试缺失/篡改时失败关闭。负责人确认渠道后，按[许可复核记录](license-review-record-v0.5.md)留档；在此之前继续挂起分发。

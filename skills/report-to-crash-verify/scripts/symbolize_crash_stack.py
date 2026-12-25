@@ -66,13 +66,23 @@ def _parse_frames(source_lines):
     if summary_index is None:
         raise ValueError('matching sanitizer SUMMARY line was not found')
     frame_lines = {}
+    collecting = False
+    primary_done = False
     for index in range(error_index + 1, summary_index):
         match = _FRAME_RE.match(source_lines[index])
-        if match is not None:
-            number = int(match.group(1))
-            if number in frame_lines:
-                raise ValueError(f'duplicate stack frame #{number}')
-            frame_lines[number] = (index, source_lines[index])
+        if match is None:
+            if collecting:
+                primary_done = True
+            continue
+        if primary_done:
+            # ASan may append allocation/free stacks after the primary crash
+            # stack. They start again at #0 and are not this crash's frames.
+            continue
+        collecting = True
+        number = int(match.group(1))
+        if number in frame_lines:
+            raise ValueError(f'duplicate stack frame #{number}')
+        frame_lines[number] = (index, source_lines[index])
     total = len(frame_lines)
     if total == 0 or sorted(frame_lines) != list(range(total)):
         raise ValueError('stack frames must be consecutive from #0')

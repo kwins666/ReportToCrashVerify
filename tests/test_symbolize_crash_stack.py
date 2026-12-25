@@ -148,6 +148,40 @@ class SymbolizeCrashStackTests(unittest.TestCase):
         # Calling the tool does not alter the source log.
         self.assertIn('unrelated callback', self.log_text(25))
 
+    def test_uses_only_primary_crash_stack_not_secondary_allocation_frames(self):
+        lines = [
+            ERROR,
+            'WRITE of size 1 at 0x1234 thread T0',
+            frame_line(0),
+            frame_line(1),
+            '',
+            '0x1234 is located 0 bytes to the right of an 18-byte region',
+            'allocated by thread T0 here:',
+            frame_line(0),
+            frame_line(1),
+            '',
+            SUMMARY,
+        ]
+        result = build_crash_stack(
+            '\n'.join(lines),
+            module=TARGET_MODULE,
+            binary=self.binary,
+            addr2line=self.addr2line,
+            source_prefix='/jq-src/',
+            source_log_ref='logs/asan.log',
+            symbolization_ref='logs/symbols.json',
+        )
+        self.assertEqual(result['total_frames'], 2)
+        self.assertEqual(result['head_frames'], lines[2:4])
+        self.assertEqual(result['tail_frames'], [])
+        self.assertEqual(result['source_spans'], [
+            {'part': 'error', 'start_line': 1, 'end_line': 1},
+            {'part': 'head', 'start_line': 3, 'end_line': 4},
+            {'part': 'summary', 'start_line': 11, 'end_line': 11},
+        ])
+        called = (self.root / 'args.log').read_text(encoding='utf-8').split()
+        self.assertEqual(called, ['0x20000', '0x20001'])
+
     def test_fails_when_no_visible_target_frame_can_be_symbolized(self):
         with self.assertRaisesRegex(ValueError, 'no visible target frame'):
             self.build(module='/binaries/not-present')

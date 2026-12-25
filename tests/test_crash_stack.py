@@ -445,6 +445,29 @@ class V2ExcerptTests(unittest.TestCase):
                 else:
                     self.assertNotIn('frames omitted', text)
 
+    def test_valid_v2_log_may_include_secondary_allocation_stack(self):
+        crash_stack, dynamic, artifacts = valid_v2_case(25)
+        lines = artifacts[SOURCE_REF].decode('utf-8').splitlines()
+        summary_index = lines.index(SUMMARY_TEXT)
+        secondary = [
+            '',
+            '0x1234 is located 0 bytes to the right of an 18-byte region',
+            'allocated by thread T0 here:',
+            v2_frame_line(0),
+            v2_frame_line(1),
+            '',
+        ]
+        lines[summary_index:summary_index] = secondary
+        summary_line = lines.index(SUMMARY_TEXT) + 1
+        crash_stack['source_spans'][-1] = {
+            'part': 'summary', 'start_line': summary_line,
+            'end_line': summary_line,
+        }
+        artifacts[SOURCE_REF] = (
+            '\n'.join(lines) + '\n').encode('utf-8')
+        self.assertIsNone(validate_record_crash_stack(
+            {'dynamic': dynamic}, artifacts))
+
     def _assert_rejected(self, dynamic, artifacts):
         with self.assertRaisesRegex(
                 ValueError, 'crash_stack provenance'):

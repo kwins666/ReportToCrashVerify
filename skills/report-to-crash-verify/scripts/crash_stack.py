@@ -503,7 +503,20 @@ def validate_record_crash_stack(record, artifacts):
             source_lines[ranges['head'][1]:ranges['tail'][0] - 1])
     expected_frames.extend(tail_frames)
     between = source_lines[ranges['error'][1]:ranges['summary'][0] - 1]
-    encountered = [line for line in between if _FRAME_RE.match(line)]
+    encountered = []
+    collecting = False
+    primary_done = False
+    for line in between:
+        if _FRAME_RE.match(line) is None:
+            if collecting:
+                primary_done = True
+            continue
+        if primary_done:
+            # ASan may append allocation/free stacks after the primary crash
+            # stack. They are separate trace sections, not omitted frames.
+            continue
+        collecting = True
+        encountered.append(line)
     if encountered != expected_frames:
         raise _error(
             'frames between the ERROR and SUMMARY spans must be exactly the '

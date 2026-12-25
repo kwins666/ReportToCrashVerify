@@ -72,8 +72,10 @@ never updates, downloads, or modifies the package.
 Do not hand-edit or auto-migrate old runs. A run records its own version and
 environment when initialized; new runs normally record the package version
 from the installed `VERSION` (a candidate build records its candidate version,
-and a later stable package records its stable version). Read existing artifacts
-with the CLI's validation and reporting rather than rewriting them. Historical
+and a later stable package records its stable version). Use `status` and
+`validate` for read-only checks. A `0.2.0` report may return `REPORT_STALE`;
+keep the original and validate with the matching old CLI. Do not run `report`
+as a migration check: it can replace old artifacts and their manifest. Historical
 Chinese summary headings are preserved: runs recorded `0.2.0` keep the old
 `v0.3` heading, `0.4.0-rc.1` keeps `v0.4.0-rc.1`, and `0.4.0` keeps `v0.4.0`.
 No new run format is silently assigned to old data. DQM v1 remains an explicit
@@ -103,7 +105,8 @@ is `<skill_path>/scripts/rtc.py`. The virtual environment is under
 Use those paths only for an actually legacy-managed install.
 
 The old installer (`install.sh`/`uninstall.sh` in the source repository) is a
-legacy compatibility tool, not part of the portable package:
+legacy compatibility tool, not part of the portable package. The install and
+upgrade examples below require the `v0.4.0` checkout, not portable source:
 
 ```bash
 ./install.sh --platform dsh --dev       # development: symlink the whole skill directory

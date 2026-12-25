@@ -185,6 +185,8 @@ Omitting `--quality-policy` keeps legacy rules; old runs are not auto-migrated. 
 
 The old installer is retained only to manage installations it already owns: versions `0.2.0`, `0.4.0-rc.1`, and `0.4.0`. It is not preferred for new users and is not needed for a portable package. These paths are not interchangeable with `bin/rtc`/`runtime/python/`.
 
+Use the `v0.4.0` checkout for the legacy installation and upgrade examples below. The portable checkout rejects those writes. Use `status` and `validate` for read-only checks. Original `0.2.0` reports may return `REPORT_STALE` with a newer renderer; preserve them and check with the matching old CLI. `report` may rewrite files, so never use it as an automatic migration check.
+
 For a legacy-managed copy only, the manifest is `~/.report-to-crash-verify/install.json`; `runtime.python` names its isolated interpreter and `skill_path` the installed directory whose entry is `<skill_path>/scripts/rtc.py`. The old installer uses `uv` first when available or `venv + pip` otherwise; if `uv` is found but fails, it reports that error without silently falling back to system Python. Historical legacy commands were:
 
 ```bash

@@ -185,6 +185,8 @@ Skill 默认离线，没有内建 `upgrade`、`update`、`doctor` 或安装子�
 
 旧安装器只为已有安装保留：`0.2.0`、`0.4.0-rc.1`、`0.4.0`。它不再是新用户主路径，也不是便携包所需。旧路径与 `bin/rtc`/`runtime/python/` 不可混用。
 
+下方旧版安装与升级示例须从 `v0.4.0` 源码执行，便携版源码会拒绝这些写入。只读检查请用 `status`、`validate`。原版 `0.2.0` 报告在新版渲染器下可能返回 `REPORT_STALE`；请保留原件并用匹配的旧 CLI 校验。`report` 可能重写报告，不可用作自动迁移检查。
+
 仅对旧安装器管理的副本：清单为 `~/.report-to-crash-verify/install.json`；`runtime.python` 指向其隔离解释器，`skill_path` 指向安装目录，入口为 `<skill_path>/scripts/rtc.py`。旧安装器优先使用 `uv`，否则使用 `venv + pip`；若找到但 `uv` 失败，会报告原错误，不会静默回退系统 Python。历史命令为：
 
 ```bash

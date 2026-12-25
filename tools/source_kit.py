@@ -20,6 +20,7 @@ import stat
 import sys
 import tarfile
 from typing import Any, Iterable, Mapping
+import zlib
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,7 +77,7 @@ SOURCE_PINS: tuple[dict[str, Any], ...] = (
         "size": 136463,
         "sha256": "7691cf400878ed62ba28459f70968901eedbbd7451b6402e2cf197b3b422f821",
         "origin": "https://github.com/certifi/python-certifi/tree/b60466c9f2882d9cf088943c650b0faac06c080c",
-        "purpose": "certifi tag 2026.10.23 source archive (tree 57dea1bac39c956953b2ce1991cb3d9f90feebfb), preserving Makefile, strip-non-ascii, LICENSE and GitHub history inputs.",
+        "purpose": "certifi tag 2026.10.23 source archive (tree 57dea1bac39c956953b2ce1991cb3d9f90feebfb), retaining LICENSE, certifi/cacert.pem, Makefile, strip-non-ascii and .github files (not Git history).",
         "license_notice": "MPL-2.0 LICENSE and source headers/tooling are retained from pinned tag 2026.10.23.",
     },
 )
@@ -253,6 +254,7 @@ def build_source_kit(*, inputs_dir: Path, out_dir: Path, version: str,
                      pins: Iterable[Mapping[str, Any]] = SOURCE_PINS) -> dict[str, Any]:
     """Validate pinned source bytes and write a deterministic source backup kit."""
     _validate_version_commit(version, source_commit)
+    pins = tuple(pins)
     entries = _source_entries(pins)
     inputs_dir, out_dir = Path(inputs_dir), Path(out_dir)
     payloads: dict[str, bytes] = {}
@@ -352,6 +354,7 @@ def check_source_kit(archive: str | os.PathLike[str], *,
             _fail("INVALID_EXPECTED_SHA256", "expected sha256 must be 64 lowercase hex digits")
         if archive.is_symlink() or not archive.is_file():
             _fail("ARCHIVE_INVALID", "source kit archive is missing or not a regular file")
+        pins = tuple(pins)
         entries = _source_entries(pins)
         pins_by_path = {item["path"]: item for item in entries}
         docs_allowed = {"README.txt", "SOURCES.json", "SHA256SUMS"}
@@ -365,53 +368,63 @@ def check_source_kit(archive: str | os.PathLike[str], *,
         documents: dict[str, bytes] = {}
         source_digests: dict[str, tuple[int, str]] = {}
         try:
-            with tarfile.open(archive, "r|gz") as tar:
-                members = 0
-                for member in tar:
-                    members += 1
-                    if members > len(allowed_files) + len(allowed_dirs) + 8:
-                        _fail("ARCHIVE_INVALID", "too many archive members")
-                    name = member.name
-                    if (not isinstance(name, str) or "\x00" in name or "\\" in name
-                            or name.startswith("/") or ".." in name.split("/")
-                            or name.endswith("/") and name not in allowed_dirs):
-                        _fail("ARCHIVE_INVALID", f"unsafe or unexpected archive member: {name!r}")
-                    if name in seen:
-                        _fail("ARCHIVE_INVALID", f"duplicate archive member: {name}")
-                    seen.add(name)
-                    if name in allowed_dirs:
-                        if not member.isdir() or stat.S_IMODE(member.mode) != 0o755:
-                            _fail("ARCHIVE_INVALID", f"invalid directory member: {name}")
-                        if member.uid != 0 or member.gid != 0 or member.mtime != 0:
-                            _fail("ARCHIVE_INVALID", f"non-canonical directory metadata: {name}")
-                        continue
-                    if name not in allowed_files:
-                        _fail("ARCHIVE_INVALID", f"unexpected archive member: {name}")
-                    if (not member.isfile() or member.issym() or member.islnk()
-                            or stat.S_IMODE(member.mode) != 0o644):
-                        _fail("ARCHIVE_INVALID", f"invalid file type or mode: {name}")
-                    if member.uid != 0 or member.gid != 0 or member.mtime != 0:
-                        _fail("ARCHIVE_INVALID", f"non-canonical file metadata: {name}")
-                    relative = name[len(KIT_TOP) + 1:]
-                    if relative in docs_allowed:
-                        limit = MAX_META
-                    else:
-                        limit = pins_by_path[relative]["size"]
-                    if member.size < 0 or member.size > limit:
-                        _fail("ARCHIVE_INVALID", f"member size exceeds contract: {name}")
-                    extracted = tar.extractfile(member)
-                    if extracted is None:
-                        _fail("ARCHIVE_INVALID", f"cannot read archive member: {name}")
-                    data = extracted.read()
-                    if len(data) != member.size:
-                        _fail("ARCHIVE_INVALID", f"truncated archive member: {name}")
-                    if relative in docs_allowed:
-                        documents[relative] = data
-                    else:
-                        source_digests[relative] = (len(data), _sha256_bytes(data))
+            with archive.open("rb", buffering=0) as raw:
+                with gzip.GzipFile(fileobj=raw, mode="rb") as gz:
+                    with tarfile.open(fileobj=gz, mode="r|") as tar:
+                        members = 0
+                        for member in tar:
+                            members += 1
+                            if members > len(allowed_files) + len(allowed_dirs) + 8:
+                                _fail("ARCHIVE_INVALID", "too many archive members")
+                            name = member.name
+                            if (not isinstance(name, str) or "\x00" in name or "\\" in name
+                                    or name.startswith("/") or ".." in name.split("/")
+                                    or name.endswith("/") and name not in allowed_dirs):
+                                _fail("ARCHIVE_INVALID", f"unsafe or unexpected archive member: {name!r}")
+                            if name in seen:
+                                _fail("ARCHIVE_INVALID", f"duplicate archive member: {name}")
+                            seen.add(name)
+                            if name in allowed_dirs:
+                                if not member.isdir() or stat.S_IMODE(member.mode) != 0o755:
+                                    _fail("ARCHIVE_INVALID", f"invalid directory member: {name}")
+                                if (member.uid != 0 or member.gid != 0 or member.mtime != 0
+                                        or member.uname not in ("", None) or member.gname not in ("", None)):
+                                    _fail("ARCHIVE_INVALID", f"non-canonical directory metadata: {name}")
+                                continue
+                            if name not in allowed_files:
+                                _fail("ARCHIVE_INVALID", f"unexpected archive member: {name}")
+                            if (not member.isfile() or member.issym() or member.islnk()
+                                    or stat.S_IMODE(member.mode) != 0o644):
+                                _fail("ARCHIVE_INVALID", f"invalid file type or mode: {name}")
+                            if (member.uid != 0 or member.gid != 0 or member.mtime != 0
+                                    or member.uname not in ("", None) or member.gname not in ("", None)):
+                                _fail("ARCHIVE_INVALID", f"non-canonical file metadata: {name}")
+                            relative = name[len(KIT_TOP) + 1:]
+                            if relative in docs_allowed:
+                                limit = MAX_META
+                            else:
+                                limit = pins_by_path[relative]["size"]
+                            if member.size < 0 or member.size > limit:
+                                _fail("ARCHIVE_INVALID", f"member size exceeds contract: {name}")
+                            extracted = tar.extractfile(member)
+                            if extracted is None:
+                                _fail("ARCHIVE_INVALID", f"cannot read archive member: {name}")
+                            data = extracted.read()
+                            if len(data) != member.size:
+                                _fail("ARCHIVE_INVALID", f"truncated archive member: {name}")
+                            if relative in docs_allowed:
+                                documents[relative] = data
+                            else:
+                                source_digests[relative] = (len(data), _sha256_bytes(data))
+                    # tarfile stops at the tar end marker; drain gzip so CRC,
+                    # compressed length and any concatenated/trailing bytes are checked.
+                    while gz.read(65536):
+                        pass
+                if raw.read(1):
+                    _fail("ARCHIVE_INVALID", "trailing bytes after compressed stream")
         except SourceKitError:
             raise
-        except (OSError, EOFError, tarfile.TarError, ValueError) as exc:
+        except (OSError, EOFError, tarfile.TarError, ValueError, zlib.error) as exc:
             _fail("ARCHIVE_INVALID", f"cannot read source kit archive: {exc}")
         if seen != allowed_files | allowed_dirs:
             missing = sorted((allowed_files | allowed_dirs) - seen)

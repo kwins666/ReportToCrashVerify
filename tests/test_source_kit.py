@@ -50,7 +50,7 @@ def _tree(archive: Path) -> dict[str, bytes]:
     return tree
 
 
-def _write(archive: Path, tree: dict[str, bytes], dirs=()) -> Path:
+def _write(archive: Path, tree: dict[str, bytes], dirs=(), uname="") -> Path:
     prefix = source_kit.KIT_TOP
     with archive.open("xb") as raw:
         with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
@@ -64,6 +64,7 @@ def _write(archive: Path, tree: dict[str, bytes], dirs=()) -> Path:
                     info = tarfile.TarInfo(name)
                     info.size = len(data)
                     info.mode = 0o644
+                    info.uname = info.gname = uname
                     tar.addfile(info, io.BytesIO(data))
     return archive
 
@@ -241,6 +242,33 @@ class SourceKitTests(unittest.TestCase):
         self.assertFalse(result["success"], result)
         self.assertIn(result["errors"][0]["code"], ("ARCHIVE_INVALID", "KIT_INVALID"))
         self.assertFalse(self.check(self.root / "missing.tar.gz")["success"])
+
+    def test_validation_without_sidecar_rejects_truncated_or_trailing_gzip(self):
+        built = self.build()
+        original = Path(built["archive"]).read_bytes()
+        for name, data in (("truncated.tar.gz", original[:-8]),
+                           ("trailing.tar.gz", original + b"garbage")):
+            with self.subTest(name=name):
+                path = self.root / name
+                path.write_bytes(data)
+                result = self.check(path, expected_version=VERSION,
+                                    expected_source_commit=COMMIT)
+                self.assertFalse(result["success"], result)
+                self.assertEqual(result["errors"][0]["code"], "ARCHIVE_INVALID")
+
+    def test_check_rejects_noncanonical_owner_names(self):
+        built = self.build()
+        tree = _tree(Path(built["archive"]))
+        changed = _write(self.root / "named-owner.tar.gz", tree,
+                         dirs=("sources",), uname="root")
+        result = self.check(changed)
+        self.assertFalse(result["success"], result)
+        self.assertEqual(result["errors"][0]["code"], "ARCHIVE_INVALID")
+
+    def test_one_shot_pin_iterator_is_consumed_once(self):
+        result = self.build(pins=iter(_pins()))
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["sources"], len(PAYLOADS))
 
 
 if __name__ == "__main__":

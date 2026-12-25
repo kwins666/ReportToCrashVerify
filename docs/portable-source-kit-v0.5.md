@@ -25,7 +25,15 @@ rtc-source-kit/
 | `certifi-2026.10.23.tar.gz` | 136,225 | `a9895e6e2758b371e0545e321a3a8fd1fcfd9829ada8824a936dfb16aaaf36cd` |
 | `certifi-2026.10.23-source.tar.gz` | 136,463 | `7691cf400878ed62ba28459f70968901eedbbd7451b6402e2cf197b3b422f821` |
 
-六项合计 63,419,293 B。最后一项补足 certifi 的首选修改形式证据：从 `certifi/python-certifi` 标签 `2026.10.23` 的提交 `b60466c9f2882d9cf088943c650b0faac06c080c`（树 `57dea1bac39c956953b2ce1991cb3d9f90feebfb`）用 `git archive` 导出并生成确定性 gzip，包含原 PyPI sdist 未收录的 `Makefile`、`strip-non-ascii`、`LICENSE` 及仓库内证书文件。两份 certifi 归档各保留原件；不覆盖或改写原文件。`cacert.pem` 与运行包内置及 pip 源码副本一致，235,863 B，SHA-256 `2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b`。
+六项合计 63,419,293 B。最后一项补足 certifi 的首选修改形式证据：原 PyPI sdist 已包含 `LICENSE` 与 `certifi/cacert.pem`；Git 标签源码快照额外保留 `Makefile`、`strip-non-ascii`、`.github/`、`.gitignore`、`SECURITY.md`。该快照从 `certifi/python-certifi` 标签 `2026.10.23` 的提交 `b60466c9f2882d9cf088943c650b0faac06c080c`（树 `57dea1bac39c956953b2ce1991cb3d9f90feebfb`）用下列命令生成，压缩字节摘要固定为表中的值；`git archive` 不包含 `.git` 历史。
+
+```sh
+git -C /path/to/verified-certifi-clone archive --format=tar \
+  --prefix=certifi-2026.10.23/ b60466c9f2882d9cf088943c650b0faac06c080c |
+  gzip -n -9 > certifi-2026.10.23-source.tar.gz
+```
+
+两份 certifi 归档各保留原件；不覆盖或改写原文件。`cacert.pem` 与运行包内置及 pip 源码副本一致，235,863 B，SHA-256 `2ef52ad56b4803e264045c915e55c236cbfa045b84b81efefc218a19eb44bd2b`。
 
 项目自身的 Skill/启动器/构建脚本不在 `sources/` 中；`SOURCES.json` 记录本次 `source_commit` 和仓库树地址，发布时由同一仓库标签的源码归档提供。第三方材料及项目源共同覆盖 Berkeley DB 第 3 条和 MPL 告知复核范围；最终范围仍由负责人确认。
 

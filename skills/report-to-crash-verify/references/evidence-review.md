@@ -47,8 +47,10 @@ are `STATE_CONFLICT`.
   claim, and missing/zero-byte log or coverage artifacts are rejected. The
   CLI never produces dynamic logs or executes a target. An optional
   `crash_stack` on a reproduced, related primary observation records exact
-  reviewed sanitizer diagnostic lines for confirmed reports; controls and
-  malformed provenance are rejected (see `dynamic-testing.md`).
+  reviewed sanitizer diagnostic lines for confirmed reports; new
+  `head10-tail10-v1` records may also carry reviewed source annotations and
+  their pinned symbolization artifact. Controls and malformed provenance are
+  rejected (see `dynamic-testing.md`).
 - Limitation shape: `limitation.{branch, status, reason, gaps}` with branch
   `static|dynamic`, status `FAILED|SKIPPED|BLOCKED`, nonempty reason, unique
   gap strings. The branch is unavailable; no branch verdict is invented.

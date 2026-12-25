@@ -18,11 +18,15 @@ if str(SCRIPTS) not in sys.path:
 
 from cli_support import call
 from crash_stack import (
+    HEAD10_TAIL10_LAYOUT,
     MAX_EXCERPT_BYTES,
     MAX_HEAD_FRAMES,
     MAX_TAIL_FRAMES,
+    MAX_V2_HEAD_FRAMES,
+    MAX_V2_TAIL_FRAMES,
     format_excerpt,
     frame_layout,
+    issue_label,
     validate_record_crash_stack,
 )
 from intake import validate_document
@@ -137,6 +141,112 @@ def evidence_record(dynamic):
         'kind': 'dynamic',
         'dynamic': copy.deepcopy(dynamic),
     }
+
+
+SYMBOLS_REF = 'logs/symbols.json'
+BINARY_SHA256 = 'a' * 64
+
+
+def v2_frame_line(index, padding=''):
+    return (
+        f'    #{index} 0x{0x700000 + index:08x}  '
+        f'(/binaries/jq-test+0x{0x20000 + index:x}){padding}')
+
+
+def v2_shown_frame_counts(total_frames):
+    if total_frames <= MAX_V2_HEAD_FRAMES:
+        return total_frames, 0
+    if total_frames <= MAX_V2_HEAD_FRAMES + MAX_V2_TAIL_FRAMES:
+        return MAX_V2_HEAD_FRAMES, total_frames - MAX_V2_HEAD_FRAMES
+    return MAX_V2_HEAD_FRAMES, MAX_V2_TAIL_FRAMES
+
+
+def v2_annotation(index):
+    return {
+        'frame_number': index,
+        'module': '/binaries/jq-test',
+        'offset': f'0x{0x20000 + index:x}',
+        'function': f'frame_{index}',
+        'path': f'src/frame_{index:03d}.c',
+        'line': index + 10,
+    }
+
+
+def valid_v2_case(total_frames, *, frame_padding=''):
+    """Build a reviewed, symbolized head10-tail10-v1 crash stack."""
+    frames = [v2_frame_line(index, frame_padding)
+              for index in range(total_frames)]
+    lines = [PREAMBLE, ERROR_TEXT, *frames, CALLBACK, SUMMARY_TEXT]
+    shown_head, shown_tail = v2_shown_frame_counts(total_frames)
+    omitted = total_frames - shown_head - shown_tail
+    head_frames = frames[:shown_head]
+    tail_frames = frames[-shown_tail:] if shown_tail else []
+    error_line = lines.index(ERROR_TEXT) + 1
+    head_start = lines.index(head_frames[0]) + 1
+    spans = [
+        {'part': 'error', 'start_line': error_line, 'end_line': error_line},
+        {'part': 'head', 'start_line': head_start,
+         'end_line': head_start + len(head_frames) - 1},
+    ]
+    if tail_frames:
+        tail_start = lines.index(tail_frames[0]) + 1
+        spans.append({'part': 'tail', 'start_line': tail_start,
+                      'end_line': tail_start + len(tail_frames) - 1})
+    summary_line = lines.index(SUMMARY_TEXT) + 1
+    spans.append({'part': 'summary', 'start_line': summary_line,
+                  'end_line': summary_line})
+    visible_numbers = list(range(len(head_frames)))
+    if tail_frames:
+        visible_numbers.extend(
+            range(total_frames - len(tail_frames), total_frames))
+    annotations = [v2_annotation(index) for index in visible_numbers]
+    symbolization = {
+        'tool': 'addr2line',
+        'tool_version': '1.0',
+        'binary_sha256': BINARY_SHA256,
+        'source_prefix': '/jq-src/',
+        'output_ref': SYMBOLS_REF,
+    }
+    artifacts_text = {
+        'tool': symbolization['tool'],
+        'tool_version': symbolization['tool_version'],
+        'binary_sha256': symbolization['binary_sha256'],
+        'source_prefix': symbolization['source_prefix'],
+        'frames': copy.deepcopy(annotations),
+    }
+    crash_stack = {
+        'layout': HEAD10_TAIL10_LAYOUT,
+        'sanitizer': 'AddressSanitizer',
+        'error_type': 'stack-overflow',
+        'error_text': ERROR_TEXT,
+        'summary_text': SUMMARY_TEXT,
+        'head_frames': head_frames,
+        'tail_frames': tail_frames,
+        'total_frames': total_frames,
+        'omitted_frames': omitted,
+        'source_log_ref': SOURCE_REF,
+        'source_spans': spans,
+        'source_annotations': annotations,
+        'symbolization': dict(symbolization),
+    }
+    dynamic = {
+        'collection_status': 'COMPLETED',
+        'process_exit_code': 1,
+        'target_status': 'COMPLETED',
+        'covered': True,
+        'related': True,
+        'dynamic_verdict': 'REPRODUCED',
+        'evidence_conflict': False,
+        'coverage': {'level': 'full', 'refs': [SOURCE_REF]},
+        'log_refs': [SOURCE_REF, SYMBOLS_REF],
+        'crash_stack': crash_stack,
+    }
+    artifacts = {
+        SOURCE_REF: ('\n'.join(lines) + '\n').encode('utf-8'),
+        SYMBOLS_REF: (json.dumps(artifacts_text, indent=2) + '\n').encode(
+            'utf-8'),
+    }
+    return crash_stack, dynamic, artifacts
 
 
 def nested_observation(crash_stack=None):
@@ -282,6 +392,218 @@ class ValidExcerptTests(unittest.TestCase):
             b'\n', b'\r\n')
         self.assertIsNone(
             validate_record_crash_stack({'dynamic': dynamic}, artifacts))
+
+
+class V2ExcerptTests(unittest.TestCase):
+    def test_layout_boundaries_and_legacy_default(self):
+        self.assertEqual(HEAD10_TAIL10_LAYOUT, 'head10-tail10-v1')
+        self.assertEqual((MAX_V2_HEAD_FRAMES, MAX_V2_TAIL_FRAMES), (10, 10))
+        expected = {
+            1: (1, 0, 0), 10: (10, 0, 0), 11: (10, 1, 0),
+            20: (10, 10, 0), 21: (10, 10, 1), 40: (10, 10, 20),
+            256: (10, 10, 236),
+        }
+        for total, counts in expected.items():
+            with self.subTest(total=total):
+                self.assertEqual(
+                    frame_layout(total, layout=HEAD10_TAIL10_LAYOUT), counts)
+        self.assertEqual(frame_layout(40), (20, 10, 10))
+        for bad in ('unknown', '', 'head20-v1', 7):
+            with self.subTest(layout=bad):
+                with self.assertRaises(ValueError):
+                    frame_layout(40, layout=bad)
+
+    def test_valid_symbolized_excerpt_validates_and_formats(self):
+        for total in (1, 10, 11, 20, 21, 40, 256):
+            with self.subTest(total=total):
+                cs, dynamic, artifacts = valid_v2_case(total)
+                self.assertIsNone(validate_record_crash_stack(
+                    {'dynamic': dynamic}, artifacts))
+                self.assertEqual(issue_label(cs),
+                                 'AddressSanitizer: stack-overflow')
+                text = format_excerpt(cs)
+                lines = text.splitlines()
+                self.assertEqual(lines[0], cs['error_text'])
+                self.assertEqual(lines[-1], cs['summary_text'])
+                self.assertEqual(
+                    cs['head_frames'][0],
+                    lines[1].split('  ->  ')[0])
+                self.assertIn(
+                    cs['head_frames'][0]
+                    + '  ->  frame_0 (src/frame_000.c:10)', lines)
+                if cs['tail_frames']:
+                    first = cs['total_frames'] - len(cs['tail_frames'])
+                    tail_line = (
+                        cs['tail_frames'][0]
+                        + f'  ->  frame_{first} '
+                        + f'(src/frame_{first:03d}.c:{first + 10})')
+                    self.assertIn(tail_line, lines)
+                if cs['omitted_frames']:
+                    self.assertIn(
+                        f'... {cs["omitted_frames"]} frames omitted ...',
+                        text)
+                else:
+                    self.assertNotIn('frames omitted', text)
+
+    def _assert_rejected(self, dynamic, artifacts):
+        with self.assertRaisesRegex(
+                ValueError, 'crash_stack provenance'):
+            validate_record_crash_stack({'dynamic': dynamic}, artifacts)
+
+    def test_v2_requires_layout_error_type_annotations_and_symbolization(self):
+        for field in ('layout', 'error_type', 'source_annotations',
+                      'symbolization'):
+            with self.subTest(field=field):
+                _, dynamic, artifacts = valid_v2_case(40)
+                del dynamic['crash_stack'][field]
+                self._assert_rejected(dynamic, artifacts)
+        for field, value in (
+            ('layout', 'head20-v1'),
+            ('error_type', 'use-after-free'),
+            ('error_type', ''),
+        ):
+            with self.subTest(field=field, value=value):
+                crash, dynamic, artifacts = valid_v2_case(40)
+                crash[field] = value
+                self._assert_rejected(dynamic, artifacts)
+        for field in ('source_annotations', 'symbolization', 'error_type',
+                      'layout'):
+            with self.subTest(legacy_extra=field):
+                crash, dynamic, artifacts = valid_case(40)
+                if field == 'source_annotations':
+                    crash[field] = [v2_annotation(0)]
+                elif field == 'symbolization':
+                    crash[field] = valid_v2_case(40)[0]['symbolization']
+                elif field == 'error_type':
+                    crash[field] = 'stack-overflow'
+                else:
+                    crash[field] = HEAD10_TAIL10_LAYOUT
+                self._assert_rejected(dynamic, artifacts)
+
+    def test_v2_bounds_and_annotation_contract(self):
+        for field in ('head_frames', 'tail_frames'):
+            with self.subTest(too_many=field):
+                crash, dynamic, artifacts = valid_v2_case(40)
+                crash[field].append(v2_frame_line(999))
+                self._assert_rejected(dynamic, artifacts)
+
+        annotation_mutations = {
+            'empty annotations': lambda cs: cs.__setitem__(
+                'source_annotations', []),
+            'non-array annotations': lambda cs: cs.__setitem__(
+                'source_annotations', 'annotations'),
+            'missing frame_number': lambda cs: cs['source_annotations'][0].pop(
+                'frame_number'),
+            'unknown frame_number': lambda cs: cs['source_annotations'][0].__setitem__(
+                'frame_number', 25),
+            'duplicate frame_number': lambda cs: cs['source_annotations'][1].__setitem__(
+                'frame_number', 0),
+            'boolean frame_number': lambda cs: cs['source_annotations'][0].__setitem__(
+                'frame_number', True),
+            'empty module': lambda cs: cs['source_annotations'][0].__setitem__(
+                'module', ''),
+            'wrong module': lambda cs: cs['source_annotations'][0].__setitem__(
+                'module', '/binaries/other'),
+            'wrong offset': lambda cs: cs['source_annotations'][0].__setitem__(
+                'offset', '0xffff'),
+            'bad offset syntax': lambda cs: cs['source_annotations'][0].__setitem__(
+                'offset', '163618'),
+            'empty function': lambda cs: cs['source_annotations'][0].__setitem__(
+                'function', ''),
+            'multi-line function': lambda cs: cs['source_annotations'][0].__setitem__(
+                'function', 'one\ntwo'),
+            'absolute path': lambda cs: cs['source_annotations'][0].__setitem__(
+                'path', '/src/frame_000.c'),
+            'traversal path': lambda cs: cs['source_annotations'][0].__setitem__(
+                'path', '../src/frame_000.c'),
+            'backslash path': lambda cs: cs['source_annotations'][0].__setitem__(
+                'path', 'src\\frame_000.c'),
+            'zero line': lambda cs: cs['source_annotations'][0].__setitem__(
+                'line', 0),
+            'boolean line': lambda cs: cs['source_annotations'][0].__setitem__(
+                'line', True),
+            'extra annotation key': lambda cs: cs['source_annotations'][0].__setitem__(
+                'extra', 1),
+        }
+        for name, mutation in annotation_mutations.items():
+            with self.subTest(annotation=name):
+                crash, dynamic, artifacts = valid_v2_case(40)
+                mutation(crash)
+                self._assert_rejected(dynamic, artifacts)
+
+    def test_symbolization_metadata_and_artifact_must_agree(self):
+        mutations = {
+            'missing tool': lambda cs: cs['symbolization'].pop('tool'),
+            'missing tool_version': lambda cs: cs['symbolization'].pop(
+                'tool_version'),
+            'missing binary_sha256': lambda cs: cs['symbolization'].pop(
+                'binary_sha256'),
+            'missing source_prefix': lambda cs: cs['symbolization'].pop(
+                'source_prefix'),
+            'missing output_ref': lambda cs: cs['symbolization'].pop(
+                'output_ref'),
+            'extra symbolization key': lambda cs: cs['symbolization'].__setitem__(
+                'extra', 1),
+            'short binary hash': lambda cs: cs['symbolization'].__setitem__(
+                'binary_sha256', 'abc'),
+            'empty source_prefix': lambda cs: cs['symbolization'].__setitem__(
+                'source_prefix', ''),
+            'output_ref not declared': lambda cs: cs['symbolization'].__setitem__(
+                'output_ref', 'logs/other.json'),
+        }
+        for name, mutation in mutations.items():
+            with self.subTest(symbolization=name):
+                crash, dynamic, artifacts = valid_v2_case(40)
+                mutation(crash)
+                self._assert_rejected(dynamic, artifacts)
+
+        _, dynamic, artifacts = valid_v2_case(40)
+        artifacts.pop(SYMBOLS_REF)
+        self._assert_rejected(dynamic, artifacts)
+        _, dynamic, artifacts = valid_v2_case(40)
+        artifacts[SYMBOLS_REF] = b'{not json'
+        self._assert_rejected(dynamic, artifacts)
+        for change in (
+            lambda doc: doc.__setitem__('tool', 'llvm-symbolizer'),
+            lambda doc: doc.__setitem__('tool_version', 'other'),
+            lambda doc: doc.__setitem__('binary_sha256', 'b' * 64),
+            lambda doc: doc.__setitem__('source_prefix', '/other/'),
+            lambda doc: doc.__setitem__('frames', doc['frames'][:-1]),
+            lambda doc: doc['frames'][0].__setitem__('line', 999),
+            lambda doc: doc['frames'][0].__setitem__('extra', 1),
+            lambda doc: doc.pop('frames'),
+            lambda doc: doc.__setitem__('extra', 1),
+        ):
+            with self.subTest(artifact_change=change):
+                _, dynamic, artifacts = valid_v2_case(40)
+                doc = json.loads(artifacts[SYMBOLS_REF].decode('utf-8'))
+                change(doc)
+                artifacts[SYMBOLS_REF] = (json.dumps(doc) + '\n').encode(
+                    'utf-8')
+                self._assert_rejected(dynamic, artifacts)
+
+    def test_v2_schema_accepts_and_rejects_structural_errors(self):
+        _, dynamic, _ = valid_v2_case(40)
+        self.assertIsNone(validate_document(
+            'evidence', evidence_record(dynamic)))
+        mutations = {
+            'annotation extra key': lambda cs: cs['source_annotations'][0].__setitem__(
+                'extra', 1),
+            'annotation string frame number': lambda cs: cs['source_annotations'][0].__setitem__(
+                'frame_number', '0'),
+            'symbolization bad hash': lambda cs: cs['symbolization'].__setitem__(
+                'binary_sha256', 'not-a-hash'),
+            'source_annotations scalar': lambda cs: cs.__setitem__(
+                'source_annotations', 'x'),
+            'error_type integer': lambda cs: cs.__setitem__('error_type', 1),
+            'unknown layout': lambda cs: cs.__setitem__('layout', 'v9'),
+        }
+        for name, mutation in mutations.items():
+            with self.subTest(name=name):
+                _, dynamic, _ = valid_v2_case(40)
+                mutation(dynamic['crash_stack'])
+                with self.assertRaises(ValidationError):
+                    validate_document('evidence', evidence_record(dynamic))
 
 
 class SchemaTests(unittest.TestCase):

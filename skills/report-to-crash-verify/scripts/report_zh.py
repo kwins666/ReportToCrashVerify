@@ -10,7 +10,7 @@ import json
 from collections.abc import Mapping
 
 import attribution as attribution_module
-from crash_stack import format_excerpt
+from crash_stack import format_excerpt, issue_label
 
 LABELS = {
     'CONFIRMED': '已确认', 'LIKELY_TRUE': '可能成立', 'INCONCLUSIVE': '证据不足',
@@ -207,6 +207,8 @@ def _crash_stack_section(row):
             value, omitted_label='…… 省略 {count} 帧 ……')
     except (KeyError, TypeError, AttributeError):
         return ''
+    issue = (issue_label(value)
+             if isinstance(value.get('error_type'), str) else None)
     caption = '来源：' + str(value.get('source_log_ref'))
     labels = []
     spans = value.get('source_spans')
@@ -225,9 +227,22 @@ def _crash_stack_section(row):
             labels.append(label)
     if labels:
         caption += '（' + '；'.join(labels) + '）'
+    symbolization = value.get('symbolization')
+    annotations = value.get('source_annotations')
+    if isinstance(symbolization, Mapping) and isinstance(annotations, list):
+        shown = len(value.get('head_frames', [])) + len(value.get('tail_frames', []))
+        tool = symbolization.get('tool')
+        version = symbolization.get('tool_version')
+        caption += (
+            f'；符号化 {len(annotations)}/{shown} 帧'
+            f'（{tool} {version}）')
+    issue_html = (
+        f'<p class="crash-stack-kind">问题类型：{_esc(issue)}</p>'
+        if issue else '')
     return (
         '<section class="crash-stack-section">'
         '<h4>Sanitizer 崩溃栈</h4>'
+        f'{issue_html}'
         f'<pre>{_esc(excerpt)}</pre>'
         f'<p class="muted">{_esc(caption)}</p>'
         '</section>')

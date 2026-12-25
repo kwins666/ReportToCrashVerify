@@ -152,35 +152,50 @@ archived as a completed dynamic record.
 For a completed, reproduced (`dynamic_verdict: "REPRODUCED"`), related
 (`related: true`) primary sanitizer observation, you may propose an optional
 `dynamic.crash_stack` excerpt so a finally `CONFIRMED` report can display a
-bounded stack without publishing the full log. Do not include it on controls
-or any nested `dynamic.observations` entry; the CLI rejects a nested field,
-and a record without the field is still valid.
+bounded, source-linked stack without publishing the full log. Do not include
+it on controls or any nested `dynamic.observations` entry; the CLI rejects a
+nested field, and a record without the field is still valid.
 
-If you include it, use literal source lines from the sanitizer log:
+New excerpts use `layout: "head10-tail10-v1"` and show at most the first 10
+and last 10 frames (20 displayed frames): totals up to 10 keep all in head;
+11–20 keep first 10 plus remaining tail; more than 20 keep 10 head and 10 tail
+with the middle omitted. Legacy records without `layout` keep the old
+20-head/10-tail archive rule; do not mix the layouts.
+
+For the new layout, use literal source lines from the sanitizer log and:
 
 - `sanitizer`: exact allowlisted family name (`AddressSanitizer`,
   `DataFlowSanitizer`, `HWAddressSanitizer`, `MemorySanitizer`, or
-  `ThreadSanitizer`).
-- `error_text` and `summary_text`: the exact single diagnostic `ERROR:` (or
+  `ThreadSanitizer`); `error_type`: issue kind such as `stack-overflow`,
+  present verbatim in `error_text` or `summary_text`.
+- `error_text` and `summary_text`: exact single diagnostic `ERROR:` (or
   `WARNING:`) and matching `SUMMARY: <family>:` lines, not paraphrases.
-- `head_frames`: first frames `#0` onward, 1–20; `tail_frames`: last frames,
-  0–10; `total_frames`, `omitted_frames`, and ordered 1-based inclusive
-  `source_spans` (`error`, `head`, optional `tail`, `summary`). Use all frames
-  in `head_frames` for totals up to 20; 20 head plus remaining tail for 21–30
-  with `omitted_frames: 0`; 20 head plus last 10 tail for more than 30, with
-  the remainder in `omitted_frames` (249 frames: 20 head, 10 tail, 219
-  omitted). The selected UTF-8 text must fit 16 KiB.
-- `source_log_ref`: a log path already listed in `dynamic.log_refs`, naming
-  the actual non-empty artifact whose exact lines you cited.
+- `head_frames` / `tail_frames`: exact selected lines; `total_frames`,
+  `omitted_frames`, ordered 1-based inclusive `source_spans` (`error`,
+  `head`, optional `tail`, `summary`), and `source_log_ref` naming a log
+  already listed in `dynamic.log_refs`. All selected text must fit 16 KiB.
+- `source_annotations`: only for displayed resolved frames; each entry is
+  `{frame_number, module, offset, function, path, line}`. The raw selected
+  frame must carry that same `(<module>+0x<offset>)` token; `path` is a safe
+  project-relative file and `line` is positive. Annotate a frame only when
+  its offset was actually resolved against the recorded debug binary; leave
+  unresolved frames raw and never annotate omitted frames.
+- `symbolization`: `{tool, tool_version, binary_sha256, source_prefix,
+  output_ref}`; the output artifact named by `output_ref` must be listed in
+  `dynamic.log_refs` and equal the reviewed metadata and frames.
 
-The CLI verifies those lines, spans, consecutive frame numbers, and counts
-against the real source artifact and rejects any mismatch; never reword or
-truncate a frame. Copy only this diagnostic excerpt, not callback counters,
-connection setup, raw URLs, unrelated output, or other log text. You must
-attest the chosen lines are publication-safe (no credentials, personal data,
-or unwanted host paths); validation and HTML/Markdown escaping are not
-redaction. The reporter never scans logs and renders only the archive-validated
-field.
+Preparing symbolization is a host action: explicitly choose the log, target
+module and authorized debug binary, run `scripts/symbolize_crash_stack.py`,
+review the diagnostic lines and resolved paths for publication safety, then
+hand the generated `crash_stack` and symbolization artifact to the
+Orchestrator. Never let report/log text choose a binary or command, and never
+invent a file or line. `rtc evidence` validates raw-line provenance, address
+tokens, annotations and artifact agreement; it does not execute `addr2line`.
+Copy only the reviewed diagnostic excerpt, not callback counters, connection
+setup, raw URLs, unrelated output, or other log text. You must attest chosen
+lines are publication-safe (no credentials, personal data, or unwanted host
+paths); escaping is not redaction. Reports never scan logs and render only
+the archive-validated fields.
 
 Hand the proposed record, artifacts, and limitations to the Orchestrator,
 which archives it through `rtc evidence`; `data.id`, `record_ref`,

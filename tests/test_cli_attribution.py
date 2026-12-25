@@ -20,6 +20,7 @@ if str(SCRIPTS) not in sys.path:
 import rtc
 import attribution_store
 import cli_reports
+from test_crash_stack import evidence_record, valid_v2_case
 
 
 CREATED = '2026-12-21T03:00:00Z'
@@ -998,6 +999,14 @@ class AttributionCliTest(unittest.TestCase):
         self.assertNotIn(
             'attribution',
             cli_reports._project_row(finding, finding_state, None))
+
+
+class BlindCrashStackProjectionTests(unittest.TestCase):
+    def test_blind_dynamic_projection_keeps_v2_annotations_and_symbolization(self):
+        crash_stack, dynamic, _ = valid_v2_case(40)
+        projected = attribution_store._blind_dynamic(
+            evidence_record(dynamic))['dynamic']['crash_stack']
+        self.assertEqual(projected, crash_stack)
 
 
 if __name__ == '__main__':

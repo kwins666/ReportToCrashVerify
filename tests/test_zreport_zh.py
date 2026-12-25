@@ -15,6 +15,7 @@ import cli_support
 import dimensions
 import report_zh
 from test_crash_stack import valid_case as crash_stack_valid_case
+from test_crash_stack import valid_v2_case as crash_stack_v2_case
 from test_cli_resume import ResumeCliTestCase
 
 
@@ -188,6 +189,30 @@ class LocalizedCrashStackReportTests(unittest.TestCase):
             self.assertIn(
                 '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;', page)
             self.assertIn('&amp; `tick`', page)
+
+    def test_symbolized_stack_shows_issue_type_and_file_lines_in_both_views(self):
+        crash_stack, _, _ = crash_stack_v2_case(40)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        pages = {
+            'summary': report_zh.render_summary(
+                [row], {'total_records': 1},
+                metadata={'run_id': 'RUN-001'}),
+            'finding': report_zh.render_finding(row, {'dimensions': {}}),
+        }
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                self.assertIn('Sanitizer 崩溃栈', page)
+                self.assertIn(
+                    '问题类型：AddressSanitizer: stack-overflow', page)
+                self.assertIn('…… 省略 20 帧 ……', page)
+                self.assertIn('符号化 20/20 帧', page)
+                for frame in (crash_stack['head_frames']
+                              + crash_stack['tail_frames']):
+                    index = int(frame.split('#', 1)[1].split(' ', 1)[0])
+                    self.assertIn(
+                        f'frame_{index} '
+                        f'(src/frame_{index:03d}.c:{index + 10})', page)
+                self.assertNotIn('#10 ', page)
 
     def test_rows_without_a_crash_stack_mapping_have_no_section(self):
         for value in (None, 'text', [], 7, {}, {'error_text': 'x'}):

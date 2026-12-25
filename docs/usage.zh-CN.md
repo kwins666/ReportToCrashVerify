@@ -103,7 +103,7 @@ PROJECT="/absolute/path/to/project"
 
 运行 `rtc report --project "$PROJECT" --run "$RUN" [--locale en|zh-CN]`。它先做校验，再在运行目录下写入 `reports/summary.json`、`reports/summary.md`、`reports/summary.html` 与 `reports/manifest.json`。使用 `--locale zh-CN` 时还会写入 `data.localized_artifacts` 声明的本地化页面，例如 `reports/summary.zh-CN.html`；这些路径相对于 `runs/<run-id>/`，不是绝对路径。`--locale` 只影响报告展示，不改变裁决、机器字段、标识符、状态名或退出码。
 
-默认报告使用 allowlist，省略报告正文、原始日志、证据正文和快照。`--include-description` 是调用方显式选择，并确认该描述可公开，不是脱敏或清洗。只有当前可信的最终 `CONFIRMED` 行可从其绑定的动态记录中带上有限的 `crash_stack` 摘录；它缺失不代表否定裁决。标题、路径、位置、描述和摘录仍需发布前安全判断。离线 HTML 是自包含文件并转义不可信值，但它不是手动浏览器验收——手动浏览器验收仍为 **NOT_RUN**。详见 [reports.md](../skills/report-to-crash-verify/references/reports.md) 与 [report-generation.md](../skills/report-to-crash-verify/references/report-generation.md)。
+默认报告使用 allowlist，省略报告正文、原始日志、证据正文和快照。`--include-description` 是调用方显式选择，并确认该描述可公开，不是脱敏或清洗。只有当前可信的最终 `CONFIRMED` 行可从其绑定的动态记录中带上有限的 `crash_stack` 摘录；它缺失不代表否定裁决。新 `head10-tail10-v1` 摘录展示 ASan 问题类型、前 10 帧与后 10 帧，并可由宿主用 `scripts/symbolize_crash_stack.py` 将展示帧的 `module+offset` 解析为函数和项目相对 `文件:行号`（未解析帧保留原始地址；省略帧不符号化，也不送入 addr2line）。旧记录的 `head20-v1` 展示保持不变。标题、路径、位置、描述和摘录仍需发布前安全判断。离线 HTML 是自包含文件并转义不可信值，但它不是手动浏览器验收——手动浏览器验收仍为 **NOT_RUN**。详见 [reports.md](../skills/report-to-crash-verify/references/reports.md) 与 [report-generation.md](../skills/report-to-crash-verify/references/report-generation.md)。
 
 ## 7. 模式、配置与执行边界
 

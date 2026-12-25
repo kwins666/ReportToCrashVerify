@@ -62,11 +62,15 @@ key-name guard, **not a sanitizer**.
 
 The single narrow raw-log exception is an optional `crash_stack` excerpt on a
 current trusted final `CONFIRMED` finding: exact reviewed sanitizer
-`ERROR`/`SUMMARY` lines and bounded head/tail frames from its bound primary
-dynamic record, at most 16 KiB. It is never derived by report log scanning and
-is absent for incomplete rows, other verdicts, or controls; its absence is not
-a negative verdict. All other raw logs, evidence prose, and snapshots remain
-excluded.
+`ERROR`/`SUMMARY` lines, bounded frames, and (for new `head10-tail10-v1`
+records) reviewed source annotations with issue type and resolved
+function/`file:line` positions from its bound primary dynamic record, at most
+16 KiB of raw excerpt. New public rows show at most the first 10 and last 10
+frames with their `head10-tail10-public-v1` view; legacy archives retain the
+read-only `head20-v1` view. It is never derived by report log scanning or
+symbolization, and is absent for incomplete rows, other verdicts, or
+controls; its absence is not a negative verdict. All other raw logs, evidence
+prose, and snapshots remain excluded.
 
 `rtc report` always renders the full run from the complete allowlisted rows.
 Never pass a filtered UI subset back to the renderer or CLI, and never

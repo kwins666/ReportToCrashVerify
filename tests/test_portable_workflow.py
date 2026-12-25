@@ -126,6 +126,15 @@ class PortableReleaseWorkflowTests(unittest.TestCase):
                       '"${KIT}.sha256"', 'dist/SHA256SUMS'):
             self.assertIn(token, verify['run'])
 
+    def test_scripts_using_rtc_version_define_its_environment(self):
+        for job_name in ('source-kit', 'finalize'):
+            job = self.workflow['jobs'][job_name]
+            for step in job['steps']:
+                if 'RTC_VERSION' in step.get('run', ''):
+                    with self.subTest(job=job_name, step=step['name']):
+                        self.assertEqual(step.get('env', {}).get('RTC_VERSION'),
+                                         '${{ needs.build.outputs.version }}')
+
     def test_native_smoke_gates_archive_upload(self):
         steps = self.workflow['jobs']['build']['steps']
         commands = [step.get('run', '') for step in steps]

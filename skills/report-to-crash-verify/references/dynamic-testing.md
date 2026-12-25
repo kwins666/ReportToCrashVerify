@@ -254,6 +254,10 @@ Required fields for the new layout are:
   frames whose address offset was actually resolved with debug information;
   unresolved frames keep their raw line and no annotation. Omitted frames
   are never symbolized or sent to the symbolizer.
+- Only the primary sanitizer crash stack is selected: the first contiguous
+  `#0`, `#1`, ... frame block after the `ERROR:`/`WARNING:` line. A later
+  ASan allocation/free stack after a non-frame line is a separate trace
+  section and is not counted as crash frames or as omitted frames.
 - `symbolization`: `{tool, tool_version, binary_sha256, source_prefix,
   output_ref}`. `binary_sha256` is the 64-hex SHA-256 of the debug binary;
   `output_ref` must be listed in `dynamic.log_refs` and name a JSON artifact

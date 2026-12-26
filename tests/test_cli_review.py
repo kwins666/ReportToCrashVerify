@@ -15,6 +15,7 @@ import state
 from intake import validate_document, validate_verdict
 from observations import record_observation
 from test_crash_stack import valid_case as crash_stack_valid_case
+from test_crash_stack import valid_v2_case as crash_stack_v2_case
 
 
 def sha256_hex(data):
@@ -1414,6 +1415,22 @@ class CrashStackProjectionTests(ReviewCliTestCase):
         self.archive_pair(static=self.static_record(), dynamic=dynamic)
         return dynamic
 
+    def v2_dynamic_record(self, *, total_frames=40,
+                          record_id='DYNAMIC-001'):
+        crash_stack, _, artifacts = crash_stack_v2_case(total_frames)
+        self.write_input('logs/run.txt', artifacts['logs/asan.log'])
+        self.write_input(
+            'logs/symbols.json', artifacts['logs/symbols.json'])
+        crash_stack['source_log_ref'] = 'logs/run.txt'
+        record = self.dynamic_record(
+            record_observation(
+                'COMPLETED', 1, 'COMPLETED', True, True),
+            record_id=record_id,
+            refs=['logs/run.txt', 'logs/symbols.json'],
+            coverage='full')
+        record['dynamic']['crash_stack'] = crash_stack
+        return record
+
     def summary_row(self, run_dir, finding_id='FIND-001'):
         envelope = self.read_json(Path(run_dir) / 'reports/summary.json')
         return next(row for row in envelope['rows']
@@ -1648,6 +1665,45 @@ class CrashStackProjectionTests(ReviewCliTestCase):
                 archived = self.read_json(archive_path)
                 self.assertEqual(archived['dynamic']['crash_stack'], raw)
                 self.assertTrue(self.call('validate')['data']['valid'])
+
+    def test_confirmed_v2_stack_keeps_head10_tail10_annotations_and_layout(self):
+        run_dir = self.init_with_finding()
+        dynamic = self.v2_dynamic_record(total_frames=40)
+        raw = dynamic['dynamic']['crash_stack']
+        self.assertEqual(raw['layout'], 'head10-tail10-v1')
+        self.assertEqual(len(raw['head_frames']), 10)
+        self.assertEqual(len(raw['tail_frames']), 10)
+        self.assertEqual(raw['omitted_frames'], 20)
+        self.archive_pair(static=self.static_record(), dynamic=dynamic)
+        resolved = self.call('verdict', 'FIND-001')
+        self.assertEqual(resolved['data']['verdict'], 'CONFIRMED')
+
+        reported = self.call('report', '--locale', 'zh-CN')
+        self.assertTrue(reported['data']['complete'])
+        row = self.summary_row(run_dir)
+        stack = row['crash_stack']
+        self.assertEqual(stack['layout'], 'head10-tail10-public-v1')
+        self.assertEqual(stack['head_frames'], raw['head_frames'])
+        self.assertEqual(stack['tail_frames'], raw['tail_frames'])
+        self.assertEqual(len(stack['head_frames']), 10)
+        self.assertEqual(len(stack['tail_frames']), 10)
+        self.assertEqual(stack['total_frames'], 40)
+        self.assertEqual(stack['omitted_frames'], 20)
+        self.assertEqual(
+            [span['part'] for span in stack['source_spans']],
+            ['error', 'head', 'tail', 'summary'])
+        self.assertEqual(stack['source_annotations'],
+                         raw['source_annotations'])
+        self.assertEqual(stack['symbolization'], raw['symbolization'])
+        self.assertEqual(stack['error_type'], 'stack-overflow')
+
+        # The archive stays on the writable raw layout and is not rewritten.
+        archived = self.read_json(
+            run_dir / 'evidence/DYNAMIC-001/record.json')
+        self.assertEqual(archived['dynamic']['crash_stack'], raw)
+        self.assertEqual(archived['dynamic']['crash_stack']['layout'],
+                         'head10-tail10-v1')
+        self.assertTrue(self.call('validate')['data']['valid'])
 
 
 class IndependentReviewBindingTests(ReviewCliTestCase):

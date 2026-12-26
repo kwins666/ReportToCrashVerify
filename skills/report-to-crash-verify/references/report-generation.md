@@ -2,7 +2,10 @@
 
 Load this reference after verdicts are recorded. Reports are deterministic,
 allowlisted views of recorded state—not a place to infer a new verdict. Use
-the `rtc` CLI located from the install manifest as described in `SKILL.md`.
+the portable launcher described in `SKILL.md`.
+
+In the examples below, set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`
+and invoke `"$RTC"`; do not use a system `rtc` or legacy install manifest.
 
 ## Run layout
 
@@ -43,12 +46,12 @@ and resets dependent stages/verdict/report.
 ## Lifecycle: validate, recover, fingerprint, report
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" validate --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" resume   --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" fingerprint show    --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" fingerprint bind    --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" fingerprint refresh --project "$PROJECT" --run "$RUN"
-"$RTC_PY" "$RTC_ENTRY" report   --project "$PROJECT" --run "$RUN" [--include-description]
+"$RTC" validate --project "$PROJECT" --run "$RUN"
+"$RTC" resume   --project "$PROJECT" --run "$RUN"
+"$RTC" fingerprint show    --project "$PROJECT" --run "$RUN"
+"$RTC" fingerprint bind    --project "$PROJECT" --run "$RUN"
+"$RTC" fingerprint refresh --project "$PROJECT" --run "$RUN"
+"$RTC" report   --project "$PROJECT" --run "$RUN" [--include-description]
 ```
 
 - **`validate`** is strictly read-only (no caches/writes). It returns
@@ -155,8 +158,9 @@ only agreeing `UNDETERMINED` opinions. `AGREED` and `ADJUDICATED` are in none
 of those buckets; an `ADJUDICATED` status exposes the explicit human
 `decision` as `current_owner` (possibly `UNDETERMINED`). A corrupt finding is
 isolated in `data.errors` while valid findings stay in `data.findings`.
-The [usage guide](../../../docs/usage.md#attribution-review-records-and-status)
-has `record`, `compare`, `adjudicate` and `status` command/draft examples.
+The [CLI reference](commands.md) and [configuration reference](configuration.md)
+describe `record`, `compare`, `adjudicate` and `status` usage; this package does
+not include repository-level user guides.
 
 When a finding has attribution storage, its public `attribution` row contains
 exactly `review_state`, `current_owner`, `confidence`, `public_basis`,
@@ -174,10 +178,15 @@ draft `rationale` becomes public basis when its adjudication is current and
 `public_difference` may be shown for current non-pending/non-stale statuses;
 treat both as publication text.
 
-No automatic address symbolization, debug-info lookup, rebuild, or source
-inference is implemented here, and no reviewed `source_annotations` producer
-exists yet. Do not claim stack-frame-to-source-line mapping; missing positions
-stay missing and are never guessed from addresses, binaries, or report prose.
+RTC never invokes a symbolizer, reads debug information, rebuilds a binary, or
+infers source locations. Host-side preparation may use the reviewed
+`source_annotations` producer (`scripts/symbolize_crash_stack.py`) with
+explicit raw-log, module, debug-binary and source-prefix inputs; the archive
+validator checks only recorded structure, raw-line provenance, address-token
+matching and the pinned symbolization artifact. Never claim a stack-frame to
+source-line mapping unless it was actually resolved and annotated; unresolved
+frames stay raw and are never guessed from addresses, binaries, debug data, or
+report prose.
 
 ## Report output contract
 
@@ -213,36 +222,50 @@ allowlist above). The sole raw-log exception is the optional structured
 dynamic evidence archive (current and valid); history, control observations,
 incomplete rows, and non-`CONFIRMED` verdicts never project it.
 
-The raw archived excerpt and its validation keep the old layout. The field
-contains `sanitizer` (an allowlisted standard sanitizer family), exact
-single-line `error_text` and `summary_text`, `head_frames`, `tail_frames`,
-`total_frames`, `omitted_frames`, `source_log_ref` (also listed in
-`dynamic.log_refs`), and ordered `source_spans` for `error`, `head`, optional
-`tail`, and `summary`. Raw archives have no `layout` key. Through 20 total
-frames all appear in head; 21–30 use
-20 head frames and the remaining tail with `omitted_frames: 0`; more than 30
-use 20 head and the last 10 tail with the rest omitted. Selected text is capped
-at 16 KiB UTF-8. `rtc evidence` verifies every selected string against its
-exact 1-based inclusive source lines, the source artifact, consecutive frame
-numbers, and frame counts; archive reload/validation repeats that check and
-rejects a present-but-invalid excerpt. Archive bytes and this old 20+10 layout
-are never migrated or rewritten.
+The optional structured `crash_stack` field is copied only from the current
+trusted final `CONFIRMED` verdict's bound, resolved primary dynamic evidence
+archive. History, control observations, incomplete rows, and non-`CONFIRMED`
+verdicts never project it. A missing field is legal for old records or runs
+without an accepted sanitizer excerpt and is never a negative verdict.
 
-The public report row is a separate derived `layout: "head20-v1"` view:
-`head_frames` keeps at most the first 20 frames (all when the total is
-smaller), `tail_frames` is `[]`, `omitted_frames` equals
-`total_frames - len(head_frames)` (so former tail frames become omitted), and
-only the `tail` source span is removed; `total_frames` and remaining spans
-stay. Raw 25 frames (20 head + 5 tail + 0 omitted) become public 20 + 0 + 5
-omitted; raw 249 (20 + 10 + 219) become public 20 + 0 + 229. This view is not
-accepted evidence input and must not be fed back to `rtc evidence` or written
-over archives. A missing field is legal for old records or runs without an
-accepted sanitizer excerpt and is never a negative verdict. Report code never
-scans or parses a log to find or derive the field; it only formats the
-validated structured value already in the public row. All other raw report
-text, `original_text`, logs, evidence prose, unknown fields, and imported
-snapshots are never embedded. Evidence is otherwise referenced by archive refs
-and record ids only. Missing/null/empty fields display as `missing`.
+Two archive layouts are recognized and never rewritten across layouts:
+
+- **Legacy (no `layout` key):** original 20-head/10-tail archive rule. Raw
+  spans/fields are validated as before; the public compatibility view is
+  still `layout: "head20-v1"` (first up to 20 head frames, empty tail,
+  remaining frames counted as omitted). Existing archives are not migrated.
+- **New `layout: "head10-tail10-v1"`:** shows at most the first 10 and last 10
+  frames (20 displayed frames). Totals up to 10 keep all in head; 11–20 show
+  the first 10 plus the remaining tail; more than 20 show 10 head and 10 tail
+  with the middle omitted. The required `error_type` names the issue (for
+  example `stack-overflow`) and must occur in `error_text` or `summary_text`.
+  `source_annotations` contains reviewed resolved positions only for visible
+  frames, with `{frame_number, module, offset, function, path, line}`;
+  `symbolization` pins `{tool, tool_version, binary_sha256, source_prefix,
+  output_ref}`. `output_ref` is listed in `dynamic.log_refs` and names a JSON
+  artifact whose frames equal `source_annotations`. Visible raw frames may be
+  annotated only when their exact `(<module>+0x<offset>)` token matches;
+  omitted and unresolved frames are never annotated or guessed. The public
+  row for this layout is marked `layout: "head10-tail10-public-v1"`, keeps
+  both head and tail frames, issue type, source annotations and symbolization
+  metadata, and is not accepted as writable evidence. Reports display the
+  reviewed annotations as an appended `  ->  function (path:line)` suffix on
+  the raw frame and show `<sanitizer>: <error_type>` as the issue type.
+  The legacy layout never gains these fields or annotations.
+
+Selected excerpt text is capped at 16 KiB UTF-8. `rtc evidence`, archive
+reload and validation verify every selected raw string against its exact
+1-based inclusive source lines, the archived source log, consecutive frame
+numbers, counts, annotation address tokens and agreement between
+`source_annotations` and the archived symbolization JSON. A present-but-invalid
+excerpt is rejected and never silently shortened or corrected. Reports never
+scan or parse a log, run `addr2line`, inspect a binary, or derive missing
+positions from prose or addresses. The symbolization artifact records binary
+SHA-256 and tool/version; audit of the actual debug binary remains with the
+build artifacts, not inside the report. All other raw report text,
+`original_text`, logs, evidence prose, unknown fields and imported snapshots
+are never embedded. Evidence is otherwise referenced by archive refs and
+record ids only. Missing/null/empty fields display as `missing`.
 
 Markdown escapes HTML/Markdown/block markers/autolinks and neutralizes newlines
 so untrusted text stays inline/data. HTML is one offline template-rendered

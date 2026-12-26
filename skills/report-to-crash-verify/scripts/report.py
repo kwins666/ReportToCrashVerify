@@ -947,8 +947,10 @@ def _md_table_cell(value):
 
 def _markdown_crash_stack(value, heading_level):
     """Render one validated structured crash-stack excerpt as Markdown."""
-    excerpt = crash_stack.format_excerpt(
-        value, omitted_label='... {count} frames omitted ...')
+    # Fenced Markdown displays escaped HTML entities literally.
+    excerpt = crash_stack.format_excerpt(value, annotation_arrow='→')
+    issue = (crash_stack.issue_label(value)
+             if isinstance(value.get('error_type'), str) else None)
     span_labels = []
     source_spans = value.get('source_spans')
     if isinstance(source_spans, (list, tuple)):
@@ -967,13 +969,19 @@ def _markdown_crash_stack(value, heading_level):
     caption = 'Source: ' + _display(value.get('source_log_ref'))
     if span_labels:
         caption += ' (' + '; '.join(span_labels) + ')'
-    return '\n'.join([
-        '#' * heading_level + ' Sanitizer crash stack',
-        '',
-        _md_fenced_text(excerpt),
-        '',
-        _md_text(caption),
-    ])
+    symbolization = value.get('symbolization')
+    annotations = value.get('source_annotations')
+    if isinstance(symbolization, Mapping) and isinstance(annotations, list):
+        shown = len(value.get('head_frames', [])) + len(value.get('tail_frames', []))
+        caption += (
+            f'; Symbolized {len(annotations)}/{shown} frames '
+            f'({_display(symbolization.get("tool"))} '
+            f'{_display(symbolization.get("tool_version"))})')
+    lines = ['#' * heading_level + ' Sanitizer crash stack', '']
+    if issue:
+        lines.extend(['Issue type: ' + _md_text(issue), ''])
+    lines.extend([_md_fenced_text(excerpt), '', _md_text(caption)])
+    return '\n'.join(lines)
 
 
 def _row_markdown_crash_stack(row, heading_level):

@@ -1,6 +1,8 @@
 import html
 import json
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from copy import deepcopy
@@ -12,6 +14,7 @@ from observations import assess
 from records import register
 from report import render
 from test_crash_stack import valid_case as crash_stack_valid_case
+from test_crash_stack import valid_v2_case as crash_stack_v2_case
 from verdict import decide, resolve_assessment
 
 
@@ -1115,6 +1118,25 @@ class ReportCrashStackMarkdownTests(unittest.TestCase):
                     self.assertIn(frame, markdown)
                 self.assert_crash_stack_block(markdown, crash_stack)
 
+    def test_v2_stack_shows_issue_type_and_symbolized_file_lines(self):
+        crash_stack, _, _ = crash_stack_v2_case(40)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        markdown = render([row])['md']
+        finding = report_module.render_finding(row)
+        for text in (markdown, finding):
+            self.assertIn(
+                'Issue type: AddressSanitizer: stack-overflow', text)
+            self.assertIn('... 20 frames omitted ...', text)
+            self.assertIn('Symbolized 20/20 frames (addr2line 1.0)', text)
+            for frame in (crash_stack['head_frames']
+                          + crash_stack['tail_frames']):
+                index = int(frame.split('#', 1)[1].split(' ', 1)[0])
+                self.assertIn(
+                    f'  →  frame_{index} '
+                    f'(src/frame_{index:03d}.c:{index + 10})',
+                    text)
+            self.assertNotIn('#10 ', text)
+
     def test_frames_are_html_escaped_in_a_longer_dynamic_fence(self):
         crash_stack, _, _ = crash_stack_valid_case(10)
         hostile = (
@@ -1227,6 +1249,47 @@ class ReportCrashStackHtmlTests(unittest.TestCase):
         self.assertEqual(document.count('<script'), 2)
         self.assertIn('\\u003cscript\\u003ealert', document)
         self.assertIn('function crashStackText(stack)', js_script(document))
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js required for template execution')
+    def test_html_frame_text_and_caption_with_partial_annotations(self):
+        stack, _, _ = crash_stack_v2_case(40)
+        stack['source_annotations'] = stack['source_annotations'][1:][::-1]
+        script = js_script(render([self.confirmed_row(stack)])['html'])
+        names = ('isObject', 'displayText', 'hasOwnKey', 'crashStackText',
+                 'crashStackSourceText')
+        functions = [re.search(r'function ' + name + r'\(.*?\n  \}', script,
+                               re.DOTALL).group() for name in names]
+        program = '\n'.join(functions) + '''
+const stack = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+console.log(JSON.stringify([crashStackText(stack), crashStackSourceText(stack)]));
+'''
+        text, caption = json.loads(subprocess.check_output(
+            ['node', '-e', program], input=json.dumps(stack), text=True, timeout=10))
+        lines = text.splitlines()
+        self.assertEqual(lines[1], stack['head_frames'][0])
+        self.assertEqual(lines[11], '... 20 frames omitted ...')
+        frames = lines[1:11] + lines[12:-1]
+        self.assertEqual(len(frames), 20)
+        for line, number in zip(frames[1:], [*range(1, 10), *range(30, 40)]):
+            self.assertIn(f'#{number} ', line)
+            self.assertTrue(line.endswith(
+                f'  ->  frame_{number} (src/frame_{number:03d}.c:{number + 10})'))
+        self.assertIn('Symbolized 19/20 frames', caption)
+
+    def test_interactive_html_supports_issue_type_and_symbolized_frames(self):
+        crash_stack, _, _ = crash_stack_v2_case(40)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        script = js_script(render([row])['html'])
+        for token in (
+                'Array.isArray(stack.source_annotations)',
+                'function displayFrame(frame)',
+                'lines.push(displayFrame(head[i]))',
+                'lines.push(displayFrame(tail[i]))',
+                "section.appendChild(element('p', 'muted',",
+                "'Issue type: '",
+                "'; Symbolized ' + annotations.length + '/' + shown + ' frames ('"):
+            with self.subTest(token=token):
+                self.assertIn(token, script)
 
 
 def attribution_status(review_state, **overrides):

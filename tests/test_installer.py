@@ -30,7 +30,6 @@ REPO = Path(__file__).resolve().parents[1]
 REAL_PYTHON = Path(os.path.abspath(sys.executable))
 INSTALL = REPO / 'install.sh'
 UNINSTALL = REPO / 'uninstall.sh'
-SKILL_SOURCE = REPO / 'skills/report-to-crash-verify'
 SKILL_NAME = 'report-to-crash-verify'
 STATE_NAME = '.report-to-crash-verify'
 
@@ -113,6 +112,9 @@ def _copy_repo(destination: Path) -> Path:
     for name in ('install.sh', 'uninstall.sh', 'requirements.txt'):
         shutil.copy2(REPO / name, destination / name)
     shutil.copytree(REPO / 'skills', destination / 'skills', ignore=ignore)
+    # Synthetic legacy source fixture, not a release or the live checkout.
+    from version_fixture import set_fixture_version
+    set_fixture_version(destination / 'skills/report-to-crash-verify', '0.4.0')
     shutil.copytree(REPO / 'tools', destination / 'tools', ignore=ignore)
     return destination
 
@@ -146,6 +148,8 @@ class InstallerSandbox(unittest.TestCase):
         self._temp = tempfile.TemporaryDirectory(prefix='rtc-installer-')
         self.addCleanup(self._temp.cleanup)
         self.tmp = Path(self._temp.name)
+        self.repo = _copy_repo(self.tmp / 'legacy-source').resolve()
+        self.source = self.repo / 'skills/report-to-crash-verify'
         self.home = self.tmp / 'home'
         self.home.mkdir()
         self.tools = self.tmp / 'fakebin'
@@ -190,7 +194,7 @@ class InstallerSandbox(unittest.TestCase):
         return values
 
     def run_script(self, name='install.sh', *args, env=None, cwd=None):
-        script = REPO / name
+        script = self.repo / name
         return subprocess.run(
             [str(script), *[str(arg) for arg in args]],
             cwd=str(cwd or self.tmp),
@@ -314,15 +318,19 @@ class ScriptContractTests(InstallerSandbox):
         self.assertFalse((self.tmp / 'untouched-home').exists())
 
     def test_dev_install_from_other_cwd_links_repo_and_records_manifest(self):
+        subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        subprocess.run(['git', '-C', str(self.repo), '-c', 'user.name=Fixture', '-c',
+                        'user.email=fixture@example.invalid', 'commit', '--allow-empty',
+                        '--no-gpg-sign', '-qm', 'legacy fixture'], check=True)
         unrelated_cwd = self.tmp / 'somewhere else'
         unrelated_cwd.mkdir()
         result = self.install('--platform', 'dsh', '--dev', cwd=unrelated_cwd)
         self.assert_ok(result)
         self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(SKILL_SOURCE.resolve()))
+        self.assertEqual(os.readlink(self.target), str(self.source))
         self.assertEqual(
             (self.target / 'SKILL.md').read_text(encoding='utf-8'),
-            (SKILL_SOURCE / 'SKILL.md').read_text(encoding='utf-8'))
+            (self.source / 'SKILL.md').read_text(encoding='utf-8'))
         self.assertTrue(self.config.is_dir())
         self.assertTrue(self.runtime.is_dir())
         manifest = self.manifest()
@@ -331,7 +339,7 @@ class ScriptContractTests(InstallerSandbox):
         self.assertEqual(manifest['mode'], 'dev')
         self.assertEqual(manifest['source_version'], '0.4.0')
         head = subprocess.run(
-            ['git', '-C', str(REPO), 'rev-parse', 'HEAD'],
+            ['git', '-C', str(self.repo), 'rev-parse', 'HEAD'],
             text=True, capture_output=True, timeout=15)
         if head.returncode == 0:
             self.assertEqual(manifest['source_commit'], head.stdout.strip())
@@ -342,7 +350,7 @@ class ScriptContractTests(InstallerSandbox):
         self.assertTrue(manifest['runtime']['owned'])
         self.assertEqual(manifest['skill_path'], str(self.target))
         self.assertEqual(manifest['skill_kind'], 'symlink')
-        self.assertEqual(manifest['skill_target'], str(SKILL_SOURCE.resolve()))
+        self.assertEqual(manifest['skill_target'], str(self.source))
         self.assertEqual(
             manifest['owned_paths'], [str(self.target), str(self.runtime)])
         for field in ('installed_at', 'updated_at'):
@@ -351,7 +359,7 @@ class ScriptContractTests(InstallerSandbox):
         self.assertTrue(any(line.startswith('uv venv ') for line in lines), lines)
         pip_lines = [line for line in lines if line.startswith('uv pip install ')]
         self.assertEqual(len(pip_lines), 1, lines)
-        self.assertIn(str(REPO / 'requirements.txt'), pip_lines[0])
+        self.assertIn(str(self.repo / 'requirements.txt'), pip_lines[0])
         self.assertTrue(any(str(self.runtime) in line or '.venv.stage-' in line
                             for line in lines if line.startswith('uv venv ')))
         self.assertEqual(self.leftover_temp_names(), [])
@@ -370,7 +378,7 @@ class ScriptContractTests(InstallerSandbox):
         bindir.mkdir()
         for name in ('install.sh', 'uninstall.sh'):
             hop = links / f'{name}-hop'
-            hop.symlink_to(os.path.relpath(REPO / name, links.resolve()))
+            hop.symlink_to(os.path.relpath(self.repo / name, links.resolve()))
             (bindir / name).symlink_to(os.path.relpath(hop, bindir))
         elsewhere = self.tmp / 'unrelated-cwd'
         elsewhere.mkdir()
@@ -380,7 +388,7 @@ class ScriptContractTests(InstallerSandbox):
             cwd=str(elsewhere), env=env, text=True, capture_output=True, timeout=60)
         self.assert_ok(installed)
         self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(SKILL_SOURCE.resolve()))
+        self.assertEqual(os.readlink(self.target), str(self.source))
         checked = subprocess.run(
             [str(bindir / 'install.sh'), '--platform', 'dsh', '--doctor', '--json'],
             cwd=str(elsewhere), env=env, text=True, capture_output=True, timeout=60)
@@ -462,7 +470,7 @@ class ScriptContractTests(InstallerSandbox):
         back = self.install('--platform', 'dsh', '--dev')
         self.assert_ok(back)
         self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(SKILL_SOURCE.resolve()))
+        self.assertEqual(os.readlink(self.target), str(self.source))
         dev_manifest = self.manifest()
         self.assertEqual(dev_manifest['mode'], 'dev')
         self.assertEqual(dev_manifest['installation_id'], first['installation_id'])
@@ -1007,6 +1015,23 @@ class UninstallAndOwnershipTests(InstallerSandbox):
 
 
 class SourceIntegrityTests(InstallerSandbox):
+    def test_legacy_fixture_survives_checkout_version_change(self):
+        path = self.source / 'scripts/run_store.py'
+        path.write_text('RTC_VERSION = "0.6.0-rc.2"\n')
+        with mock.patch.dict(globals(), REPO=self.repo):
+            simulated = _copy_repo(self.tmp / 'new-checkout')
+        store = simulated / 'skills/report-to-crash-verify/scripts/run_store.py'
+        self.assertEqual(store.read_text(), "RTC_VERSION = '0.4.0'\n")
+
+    def test_legacy_installer_rejects_portable_checkout_before_writes(self):
+        for extra in ([], ['--dev']):
+            process = subprocess.run([str(INSTALL), '--platform', 'dsh', *extra],
+                                     cwd=self.tmp, env=self.env(), text=True, capture_output=True, timeout=60)
+            self.assertEqual(process.returncode, 2, process.stdout)
+            self.assertIn('RTC_VERSION', process.stderr)
+            self.assertFalse(self.target.exists())
+            self.assertFalse(self.runtime.exists())
+
     def test_formal_copy_rejects_symlinks_in_skill_source(self):
         outside_file = self.tmp / 'outside-skill-secret.txt'
         outside_file.write_text('not part of the skill\n', encoding='utf-8')
@@ -1052,7 +1077,7 @@ class BackendTests(InstallerSandbox):
         self.assertTrue(any(' -m venv ' in line for line in lines), lines)
         self.assertTrue(any(line.startswith('pip -m pip install ') for line in lines), lines)
         pip_line = next(line for line in lines if line.startswith('pip -m pip install '))
-        self.assertIn(str(REPO / 'requirements.txt'), pip_line)
+        self.assertIn(str(self.repo / 'requirements.txt'), pip_line)
         self.assertFalse(any(line.startswith('uv ') for line in lines), lines)
         self.assertTrue(self.target.is_dir())
         self.assertFalse(self.target.is_symlink())
@@ -1139,7 +1164,7 @@ class TransactionRollbackTests(InstallerSandbox):
                 side_effect=module.InstallerError('injected source digest failure')):
             with self.assertRaises(module.InstallerError) as caught:
                 module.install(
-                    home=str(self.home), repo=str(REPO), dev=False,
+                    home=str(self.home), repo=str(self.repo), dev=False,
                     platform='dsh', env=env)
         self.assertIn('injected source digest failure', str(caught.exception))
         self.assertEqual(self.tool_log(), before_log)
@@ -1155,7 +1180,7 @@ class TransactionRollbackTests(InstallerSandbox):
                 side_effect=OSError('injected manifest write failure')):
             with self.assertRaises(module.InstallerError) as caught:
                 module.install(
-                    home=str(self.home), repo=str(REPO), dev=False,
+                    home=str(self.home), repo=str(self.repo), dev=False,
                     platform='dsh', env=env)
         self.assertIn('injected manifest write failure', str(caught.exception))
         self.assertFalse(os.path.lexists(self.target))
@@ -1440,7 +1465,7 @@ class DshAdapterTests(InstallerSandbox):
         env = self.env(DSH_HOME=str(custom_home))
         self.assert_ok(self.install('--platform', 'dsh', '--dev', env=env))
         self.assertEqual(
-            os.readlink(custom_home / 'skills' / SKILL_NAME), str(SKILL_SOURCE.resolve()))
+            os.readlink(custom_home / 'skills' / SKILL_NAME), str(self.source))
         manifest = self.manifest()
         self.assertEqual(manifest['platform_root'], str(custom_home / 'skills'))
         self.assertEqual(manifest['skill_path'], str(custom_home / 'skills' / SKILL_NAME))

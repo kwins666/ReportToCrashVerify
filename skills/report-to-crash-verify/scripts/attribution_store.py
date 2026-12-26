@@ -294,8 +294,15 @@ _COVERAGE_FIELDS = ('level', 'refs')
 _CRASH_STACK_FIELDS = (
     'sanitizer', 'error_text', 'summary_text', 'head_frames', 'tail_frames',
     'total_frames', 'omitted_frames', 'source_log_ref', 'source_spans',
+    'layout', 'error_type', 'source_annotations', 'symbolization',
 )
 _CRASH_SPAN_FIELDS = ('part', 'start_line', 'end_line')
+_CRASH_ANNOTATION_FIELDS = (
+    'frame_number', 'module', 'offset', 'function', 'path', 'line',
+)
+_CRASH_SYMBOLIZATION_FIELDS = (
+    'tool', 'tool_version', 'binary_sha256', 'source_prefix', 'output_ref',
+)
 _REFERENCE_KEYS = frozenset(('path', 'refs', 'log_refs', 'source_log_ref'))
 
 _SCHEMA = None
@@ -807,6 +814,18 @@ def _blind_crash_stack(value):
         stack['source_spans'] = [
             _pick(item, _CRASH_SPAN_FIELDS) for item in spans
         ]
+    if 'source_annotations' in stack:
+        annotations = value['source_annotations']
+        if not isinstance(annotations, list):
+            _conflict('crash stack annotations have an unexpected shape')
+        stack['source_annotations'] = [
+            _pick(item, _CRASH_ANNOTATION_FIELDS) for item in annotations
+        ]
+    if 'symbolization' in stack:
+        if not isinstance(value['symbolization'], Mapping):
+            _conflict('crash stack symbolization has an unexpected shape')
+        stack['symbolization'] = _pick(
+            value['symbolization'], _CRASH_SYMBOLIZATION_FIELDS)
     return stack
 
 

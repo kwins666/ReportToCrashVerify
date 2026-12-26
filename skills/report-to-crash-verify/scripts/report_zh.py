@@ -10,7 +10,7 @@ import json
 from collections.abc import Mapping
 
 import attribution as attribution_module
-from crash_stack import format_excerpt
+from crash_stack import format_excerpt, issue_label
 
 LABELS = {
     'CONFIRMED': '已确认', 'LIKELY_TRUE': '可能成立', 'INCONCLUSIVE': '证据不足',
@@ -207,6 +207,8 @@ def _crash_stack_section(row):
             value, omitted_label='…… 省略 {count} 帧 ……')
     except (KeyError, TypeError, AttributeError):
         return ''
+    issue = (issue_label(value)
+             if isinstance(value.get('error_type'), str) else None)
     caption = '来源：' + str(value.get('source_log_ref'))
     labels = []
     spans = value.get('source_spans')
@@ -225,9 +227,22 @@ def _crash_stack_section(row):
             labels.append(label)
     if labels:
         caption += '（' + '；'.join(labels) + '）'
+    symbolization = value.get('symbolization')
+    annotations = value.get('source_annotations')
+    if isinstance(symbolization, Mapping) and isinstance(annotations, list):
+        shown = len(value.get('head_frames', [])) + len(value.get('tail_frames', []))
+        tool = symbolization.get('tool')
+        version = symbolization.get('tool_version')
+        caption += (
+            f'；符号化 {len(annotations)}/{shown} 帧'
+            f'（{tool} {version}）')
+    issue_html = (
+        f'<p class="crash-stack-kind">问题类型：{_esc(issue)}</p>'
+        if issue else '')
     return (
         '<section class="crash-stack-section">'
         '<h4>Sanitizer 崩溃栈</h4>'
+        f'{issue_html}'
         f'<pre>{_esc(excerpt)}</pre>'
         f'<p class="muted">{_esc(caption)}</p>'
         '</section>')
@@ -323,7 +338,9 @@ def render_finding(row, dimension):
     body = ['<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
             '<meta name="viewport" content="width=device-width, initial-scale=1">',
             f'<title>{_esc(row.get("id"))} · {_esc(title)}</title><style>body{{font-family:system-ui,sans-serif;margin:2rem auto;max-width:70rem;line-height:1.7;padding:0 1rem}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ccd5e0;padding:.5rem;text-align:left}}pre{{white-space:pre-wrap;overflow-wrap:anywhere}}@media print{{body{{margin:0}}}}</style></head><body><main>',
-            f'<p><a href="../summary.html">返回总览</a></p><h1>{_esc(row.get("id"))} · {_esc(title)}</h1>',
+            '<nav><a href="../summary.zh-CN.html">返回总览</a> · '
+            '<a href="../summary.html">英文总览</a></nav>',
+            f'<h1>{_esc(row.get("id"))} · {_esc(title)}</h1>',
             '<h2>结论摘要</h2><p>综合裁决：' + _esc(display(row.get('final_verdict'))) + ' / ' + _esc(row.get('final_verdict') or '未完成') + '。确认依据：' + _esc(display(row.get('confirmation_type'))) + '。</p>',
             '<p>版本适用性：' + _esc(display((d.get('version_applicability') or {}).get('status'))) + '。静态审查：' + _esc(display((d.get('static_review') or {}).get('status'))) + '。动态执行：' + _esc(display((d.get('dynamic_execution') or {}).get('status'))) + '。</p>',
             '<h2>七维度</h2><table><thead><tr><th>维度</th><th>状态</th></tr></thead><tbody>']

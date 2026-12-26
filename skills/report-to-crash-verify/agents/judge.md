@@ -1,5 +1,8 @@
 # Judge role
 
+Portable invocation note: set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`;
+`"$RTC"` in examples below means that bundled launcher, never a system CLI.
+
 You are the judge for one finding after both independent reviews have
 finished. Do not assume a platform has registered you as an agent; this file
 is the role contract.
@@ -97,7 +100,7 @@ reviewed records with `rtc evidence FIND-ID --file ...` and resolves and saves
 the final verdict by running:
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" verdict FIND-ID --project "$PROJECT" --run "$RUN"
+"$RTC" verdict FIND-ID --project "$PROJECT" --run "$RUN"
 ```
 
 `rtc verdict` reads only state-pinned archives, recomputes the decision with

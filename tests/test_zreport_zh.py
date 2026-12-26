@@ -2,6 +2,7 @@
 import json
 import hashlib
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ import cli_support
 import dimensions
 import report_zh
 from test_crash_stack import valid_case as crash_stack_valid_case
+from test_crash_stack import valid_v2_case as crash_stack_v2_case
 from test_cli_resume import ResumeCliTestCase
 
 
@@ -41,16 +43,53 @@ class LocalizedReportTests(unittest.TestCase):
         status = cli_support.call(self.p, 'status', '--run', self.run_id, env=self.env)
         run = Path(status['data']['run_dir'])
         versions = json.loads((run / 'metadata.json').read_text())['versions']
-        self.assertEqual(versions['rtc'], '0.4.0')
+        self.assertEqual(versions['rtc'], '0.5.0-rc.1')
         self.assertEqual(versions['skill'], versions['rtc'])
         self.assertEqual(json.loads((run / 'environment.json').read_text())['rtc'],
                          versions['rtc'])
+
+    def test_candidate_to_stable_rehearsal_and_rollback_preserve_run_bytes(self):
+        # Exercise actual CLI processes; the stable code is a temporary version fixture.
+        from version_fixture import set_fixture_version
+
+        def entry(version):
+            skill = self.root / f'skill-{version}'
+            shutil.copytree(cli_support.SCRIPTS.parent, skill,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            set_fixture_version(skill, version)
+            return skill / 'scripts/rtc.py'
+
+        candidate = entry('0.5.0-rc.1')
+        future = entry('0.5.0')
+        env = self.env | {'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONPATH': ''}
+
+        def snapshot(out):
+            return {f.relative_to(out): f.read_bytes() for f in out.rglob('*') if f.is_file()}
+
+        for writer, reader, version in ((candidate, future, '0.5.0-rc.1'), (future, candidate, '0.5.0')):
+            with self.subTest(version=version):
+                out = self.root / version
+                base = ['--project', str(self.p), '--output', str(out)]
+                init = cli_support.call_script(self.p, writer, 'init', *base, env=env)
+                self.assertEqual(init['data']['versions']['rtc'], version)
+                self.assertEqual(init['data']['versions']['skill'], version)
+                base.extend(['--run', init['run_id']])
+                report = ['report', *base, '--locale', 'zh-CN']
+                cli_support.call_script(self.p, writer, *report, env=env)
+                html = out / 'runs' / init['run_id'] / 'reports/summary.zh-CN.html'
+                self.assertIn(f'证据裁决库 v{version}</p>', html.read_text())
+                before = snapshot(out)
+                cli_support.call_script(self.p, reader, 'status', *base, env=env)
+                self.assertTrue(cli_support.call_script(self.p, reader, 'validate', *base, env=env)['data']['valid'])
+                self.assertFalse(cli_support.call_script(self.p, reader, *report, env=env)['data']['changed'])
+                self.assertEqual(snapshot(out), before)
 
     def test_legacy_header_and_escaped_recorded_version(self):
         for version, expected in (
                 ('0.2.0', 'v0.3'),
                 ('0.4.0-rc.1', 'v0.4.0-rc.1'),
-                ('0.4.0', 'v0.4.0')):
+                ('0.4.0', 'v0.4.0'),
+                ('0.5.0-rc.1', 'v0.5.0-rc.1')):
             with self.subTest(version=version):
                 html = report_zh.render_summary(
                     [], {}, metadata={'rtc_version': version})
@@ -59,6 +98,11 @@ class LocalizedReportTests(unittest.TestCase):
         self.assertIn('1.0.0&lt;x&gt;', other)
         self.assertNotIn('<x>', other)
 
+    def test_localized_detail_returns_to_chinese_summary(self):
+        detail = report_zh.render_finding({'id': 'FIND-001'}, {})
+        self.assertIn('href="../summary.zh-CN.html">返回总览</a>', detail)
+        self.assertIn('href="../summary.html">英文总览</a>', detail)
+
     def test_zh_report_writes_localized_summary_and_is_valid(self):
         reply = cli_support.call(self.p, 'report', '--locale', 'zh-CN', '--run', self.run_id, env=self.env)
         self.assertEqual(reply['data']['locale'], 'zh-CN')
@@ -66,7 +110,7 @@ class LocalizedReportTests(unittest.TestCase):
         zh = (run / 'reports/summary.zh-CN.html').read_text()
         self.assertIn('离线验证报告', zh)
         self.assertIn('lang="zh-CN"', zh)
-        self.assertIn('证据裁决库 v0.4.0', zh)
+        self.assertIn('证据裁决库 v0.5.0-rc.1', zh)
         validate = cli_support.call(self.p, 'validate', '--run', self.run_id, env=self.env)
         self.assertTrue(validate['data']['valid'], validate['data'].get('errors'))
 
@@ -150,6 +194,30 @@ class LocalizedCrashStackReportTests(unittest.TestCase):
             self.assertIn(
                 '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;', page)
             self.assertIn('&amp; `tick`', page)
+
+    def test_symbolized_stack_shows_issue_type_and_file_lines_in_both_views(self):
+        crash_stack, _, _ = crash_stack_v2_case(40)
+        row = self.confirmed_row(deepcopy(crash_stack))
+        pages = {
+            'summary': report_zh.render_summary(
+                [row], {'total_records': 1},
+                metadata={'run_id': 'RUN-001'}),
+            'finding': report_zh.render_finding(row, {'dimensions': {}}),
+        }
+        for name, page in pages.items():
+            with self.subTest(page=name):
+                self.assertIn('Sanitizer 崩溃栈', page)
+                self.assertIn(
+                    '问题类型：AddressSanitizer: stack-overflow', page)
+                self.assertIn('…… 省略 20 帧 ……', page)
+                self.assertIn('符号化 20/20 帧', page)
+                for frame in (crash_stack['head_frames']
+                              + crash_stack['tail_frames']):
+                    index = int(frame.split('#', 1)[1].split(' ', 1)[0])
+                    self.assertIn(
+                        f'frame_{index} '
+                        f'(src/frame_{index:03d}.c:{index + 10})', page)
+                self.assertNotIn('#10 ', page)
 
     def test_rows_without_a_crash_stack_mapping_have_no_section(self):
         for value in (None, 'text', [], 7, {}, {'error_text': 'x'}):

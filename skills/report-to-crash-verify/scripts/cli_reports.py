@@ -99,6 +99,7 @@ import attribution_store
 import cli_intake
 import cli_fingerprints
 import cli_review
+import crash_stack
 import intake
 import policy
 import report as report_module
@@ -289,11 +290,16 @@ def _stage_statuses(finding_state):
 def public_stack(stack):
     """Return the bounded public crash-stack view without touching archives.
 
-    Only the first 20 head frames are public.  Every other frame is counted
-    as omitted and tail references/spans are removed.  The source object and
-    all raw evidence archives remain unchanged.
+    Legacy records keep the old public ``head20-v1`` shape (first 20 head
+    frames only).  New ``head10-tail10-v1`` records keep their first ten and
+    last ten frames plus the reviewed source annotations, under a distinct
+    public layout name that is not accepted as evidence input.  The source
+    object and all raw evidence archives remain unchanged.
     """
     out = copy.deepcopy(stack)
+    if stack.get('layout') == crash_stack.HEAD10_TAIL10_LAYOUT:
+        out['layout'] = 'head10-tail10-public-v1'
+        return out
     out['head_frames'] = out['head_frames'][:20]
     out['tail_frames'] = []
     out['omitted_frames'] = out['total_frames'] - len(out['head_frames'])

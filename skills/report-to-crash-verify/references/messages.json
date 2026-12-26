@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "machine_contract": "Human-readable interpretation only. The CLI protocol remains one JSON object with fields success, run_id, data, warnings, and errors; each error has code and message. Keep the literal keys, error codes (for example BAD_ARGUMENTS and IO_ERROR), status names, ids, and numerical exit codes unchanged. Do not parse or replace them with translated prose.",
+  "scope": "Fixed explanations for the portable Skill host: every code in rtc.ERROR_EXIT_CODES plus an unknown-code fallback and adaptive first-use guidance. This catalog does not authorize execution, network access, or changes to a run.",
+  "errors": {
+    "en": {
+      "BAD_ARGUMENTS": {
+        "exit_code": 2,
+        "summary": "The command line or an argument is not valid for this rtc command.",
+        "next_step": "Read the single JSON error and check the command spelling, required options, and values against references/commands.md. Ask the user for missing inputs; do not retry with guessed flags."
+      },
+      "STATE_CONFLICT": {
+        "exit_code": 3,
+        "summary": "The requested action conflicts with existing run state or protected content.",
+        "next_step": "Stop. Do not overwrite archives, state, verdicts, or reports. Show the conflict and ask for an explicit recovery or new-run decision; preserve the existing workspace."
+      },
+      "MISSING_MATERIAL": {
+        "exit_code": 3,
+        "summary": "Required material is missing or does not match what the run needs.",
+        "next_step": "Ask the user for the report, source root, source version, evidence, or trusted configuration that is missing. Missing material stays unknown; never infer it or fabricate a pass."
+      },
+      "IO_ERROR": {
+        "exit_code": 4,
+        "summary": "A filesystem read or write failed, possibly because a path is unwritable, invalid, or only partly available.",
+        "next_step": "Check that the workspace or explicit --output directory is writable and separate from the read-only package. Do not claim a partial write succeeded; preserve any error detail and retry only after fixing the path with the user."
+      },
+      "INTERNAL_ERROR": {
+        "exit_code": 1,
+        "summary": "An unexpected internal failure occurred; the CLI exposes only a fixed short message.",
+        "next_step": "Stop and report the failure without exposing raw private data or guessing at hidden details. Do not retry blindly, edit state by hand, or present a simulated success."
+      },
+      "CONTROLLER_UNAVAILABLE": {
+        "exit_code": 3,
+        "summary": "The requested controller endpoint is absent or unreachable.",
+        "next_step": "Treat the request as unavailable, not executed. Do not fall back to local execution or invent a job result; explain the controller boundary and ask the user how to proceed."
+      },
+      "CONTROLLER_PROTOCOL_ERROR": {
+        "exit_code": 3,
+        "summary": "The controller response could not be understood as the expected protocol result.",
+        "next_step": "Stop without claiming execution succeeded or failed. Keep the structured error, inspect the endpoint configuration with the user, and do not fabricate status or retry implicitly."
+      },
+      "EXECUTION_BLOCKED": {
+        "exit_code": 3,
+        "summary": "The authorization or policy gate blocks the requested execution.",
+        "next_step": "Respect the block. Do not bypass the gate, run the target locally, or re-request execution without explicit user authorization; explain what was blocked."
+      },
+      "EXECUTION_STATUS_UNKNOWN": {
+        "exit_code": 3,
+        "summary": "The execution status is unknown, for example after a timeout or lost controller response.",
+        "next_step": "Do not report success or failure as established. Inspect durable results or reconcile with the user before any retry; preserve the reasons and missing information."
+      }
+    },
+    "zh-CN": {
+      "BAD_ARGUMENTS": {
+        "exit_code": 2,
+        "summary": "命令行或参数对该 rtc 命令无效。",
+        "next_step": "读取单个 JSON 错误并对照 references/commands.md 检查命令写法、必填选项和参数值；缺少必要输入时询问用户，不要猜参数后重试。"
+      },
+      "STATE_CONFLICT": {
+        "exit_code": 3,
+        "summary": "请求的操作与已有运行状态或受保护内容冲突。",
+        "next_step": "停止操作。不要覆盖归档、状态、裁决或报告；向用户说明冲突并请求明确的恢复或新运行决定，保留现有工作区。"
+      },
+      "MISSING_MATERIAL": {
+        "exit_code": 3,
+        "summary": "缺少必需材料，或材料与当前运行所需内容不匹配。",
+        "next_step": "询问用户缺少的报告、源码根目录、源码版本、证据或可信配置；缺失材料保持未知，绝不能推断或以伪造结果代替。"
+      },
+      "IO_ERROR": {
+        "exit_code": 4,
+        "summary": "文件系统读取或写入失败，常见原因是路径不可写、无效或仅部分可用。",
+        "next_step": "检查工作区或显式 --output 目录可写且与只读程序包分离；不要声称部分写入成功，保留错误信息并只在用户确认修复路径后重试。"
+      },
+      "INTERNAL_ERROR": {
+        "exit_code": 1,
+        "summary": "发生未预期的内部错误；CLI 只返回固定的简短说明。",
+        "next_step": "停止并报告失败，不回显原始私有数据、不猜测隐藏细节；不要盲目重试、手工修改状态或把模拟成功当作结果。"
+      },
+      "CONTROLLER_UNAVAILABLE": {
+        "exit_code": 3,
+        "summary": "请求的 controller 端点不存在或不可达。",
+        "next_step": "把请求视为不可用，而非已经执行。不得回退到本地执行或编造任务结果；说明 controller 边界并询问用户如何处理。"
+      },
+      "CONTROLLER_PROTOCOL_ERROR": {
+        "exit_code": 3,
+        "summary": "无法把 controller 响应理解为预期的协议结果。",
+        "next_step": "停止，不声称执行成功或失败。保留结构化错误，与用户检查端点配置，不伪造状态也不隐式重试。"
+      },
+      "EXECUTION_BLOCKED": {
+        "exit_code": 3,
+        "summary": "授权或策略门禁阻止了所请求的执行。",
+        "next_step": "遵守阻止结果。不要绕过门禁、不本地运行目标、不在未获明确授权时再次请求执行；向用户说明被阻止的内容。"
+      },
+      "EXECUTION_STATUS_UNKNOWN": {
+        "exit_code": 3,
+        "summary": "执行状态未知，例如超时或 controller 响应丢失之后。",
+        "next_step": "不要声称成功或失败已经确定。先检查持久化结果或与用户核对再决定是否重试，并保留原因与缺失信息。"
+      }
+    }
+  },
+  "fallback": {
+    "en": {
+      "exit_code": null,
+      "summary": "An error code outside the published catalog was returned.",
+      "next_step": "Trust the literal code and exit code in the JSON envelope; do not invent a meaning, retry blindly, or translate machine fields. Show the structured result to the user and stop the affected action."
+    },
+    "zh-CN": {
+      "exit_code": null,
+      "summary": "返回了当前目录之外、尚未收录的错误码。",
+      "next_step": "以 JSON 信封中的字面错误码和退出码为准；不要编造含义、盲目重试或翻译机器字段。向用户展示结构化结果并停止受影响的操作。"
+    }
+  },
+  "onboarding": {
+    "en": {
+      "language_policy": "Reply in the language the user is using unless they ask for another language. Keep the Skill instructions, JSON fields, identifiers, status names, error codes, and exit codes unchanged.",
+      "name_only": "If the user only names the Skill or asks what it can do, give a short adaptive guide and ask which existing report they want to review; do not dump a long menu.",
+      "explicit_request": "If the user has a clear request, proceed directly without showing a menu. Ask only for missing report, source root, required source version, or authorization."
+    },
+    "zh-CN": {
+      "language_policy": "默认跟随用户当前使用的语言回复，除非用户要求其他语言。Skill 指令、JSON 字段、标识符、状态名、错误码和退出码保持原文不变。",
+      "name_only": "如果用户只提到 Skill 名称或询问它能做什么，给出简短的自适应引导，并询问要复核哪份已有报告；不要一次展示冗长菜单。",
+      "explicit_request": "如果用户意图明确，直接开始可用步骤，不展示菜单；只在缺少报告、源码根目录、必要源码版本或授权时提问。"
+    }
+  }
+}

@@ -1,0 +1,224 @@
+name: Portable release build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Candidate version (0.5.0-rc.N or 0.5.0)'
+        required: true
+        type: string
+  push:
+    branches: ['feature/v0.5.0-portable']
+    tags:
+      - 'v0.5.0-rc.*'
+      - 'v0.5.0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-release-build-${{ github.ref }}-${{ github.event.inputs.version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') || contains(github.event.head_commit.message, '[portable-rc.1]')
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    name: Portable build / ${{ matrix.target }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+          - target: linux-x64
+            os: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Validate version and clean source
+        id: version
+        env:
+          RTC_VERSION_INPUT: ${{ github.event.inputs.version || (github.ref_type == 'tag' && github.ref_name) || '0.5.0-rc.1' }}
+        run: |
+          set -euo pipefail
+          VERSION="${RTC_VERSION_INPUT#v}"
+          [[ "$VERSION" =~ ^0\.5\.0(-rc\.[1-9][0-9]*)?$ ]]
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "v$VERSION" = "$GITHUB_REF_NAME"
+          fi
+          test -z "$(git status --porcelain)"
+          echo "RTC_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Check repository requirements and Linux locks before fetching
+        run: python3 -B tools/check_portable_inputs.py --contract-only
+      - name: Fetch and verify pinned Linux inputs
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          python3 tools/fetch_portable_inputs.py --target "$TARGET" --dest build-inputs
+      - name: Build and independently check portable archive
+        env:
+          TARGET: ${{ matrix.target }}
+          TRIPLE: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          RUNTIME_ARCHIVE="build-inputs/runtime/cpython-3.14.11+20261215-${TRIPLE}-install_only.tar.gz"
+          test -f "$RUNTIME_ARCHIVE"
+          python3 tools/build_portable.py \
+            --target "$TARGET" \
+            --runtime-archive "$RUNTIME_ARCHIVE" \
+            --wheels-dir build-inputs/wheels \
+            --out-dir dist \
+            --version "$RTC_VERSION" \
+            --source-commit "$GITHUB_SHA" \
+            --source-clean
+          ARCHIVE="dist/rtc-${RTC_VERSION}-${TARGET}.tar.gz"
+          test -f "$ARCHIVE"
+          test "$(wc -l < "${ARCHIVE}.sha256")" -eq 1
+          python3 tools/check_portable_archive.py \
+            --archive "$ARCHIVE" \
+            --target "$TARGET" \
+            --version "$RTC_VERSION" \
+            --sha256 "$(cut -d' ' -f1 "${ARCHIVE}.sha256")"
+          python3 tools/portable_smoke.py "$ARCHIVE" "$TARGET" "$RTC_VERSION" "$GITHUB_SHA"
+      - name: Upload candidate archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rtc-candidate-${{ matrix.target }}
+          path: dist/rtc-*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  source-kit:
+    name: Source backup kit
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify pinned source backup inputs
+        run: python3 -B tools/fetch_portable_inputs.py --sources-dest source-build-inputs
+      - name: Build and independently check source backup kit
+        env:
+          RTC_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p source-dist
+          python3 -B tools/source_kit.py build \
+            --inputs-dir source-build-inputs \
+            --out-dir source-dist \
+            --version "$RTC_VERSION" \
+            --source-commit "$GITHUB_SHA"
+          KIT="source-dist/rtc-${RTC_VERSION}-source-kit.tar.gz"
+          test -f "$KIT"
+          test "$(wc -l < "${KIT}.sha256")" -eq 1
+          python3 -B tools/source_kit.py check "$KIT" \
+            --version "$RTC_VERSION" \
+            --source-commit "$GITHUB_SHA" \
+            --sha256 "$(cut -d' ' -f1 "${KIT}.sha256")"
+      - name: Upload source backup kit
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rtc-source-kit
+          path: |
+            source-dist/rtc-*-source-kit.tar.gz
+            source-dist/rtc-*-source-kit.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  finalize:
+    name: Checksums and build provenance
+    needs: [build, source-kit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rtc-*
+          path: dist
+          merge-multiple: true
+      - name: Create and verify final SHA256SUMS
+        env:
+          RTC_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain -- . ':!dist')"
+          test "$(find dist -mindepth 1 | wc -l)" -eq 4
+          for target in linux-arm64 linux-x64; do
+            archive="dist/rtc-${RTC_VERSION}-${target}.tar.gz"
+            test -f "$archive" && ! test -L "$archive" || exit 1
+            python3 tools/check_portable_archive.py \
+              --archive "$archive" --target "$target" --version "$RTC_VERSION"
+          done
+          KIT="dist/rtc-${RTC_VERSION}-source-kit.tar.gz"
+          test -f "$KIT" && ! test -L "$KIT"
+          test -f "${KIT}.sha256" && ! test -L "${KIT}.sha256"
+          test "$(wc -l < "${KIT}.sha256")" -eq 1
+          (cd dist && sha256sum -c "$(basename "${KIT}.sha256")")
+          python3 -B tools/source_kit.py check "$KIT" \
+            --version "$RTC_VERSION" \
+            --source-commit "$GITHUB_SHA" \
+            --sha256 "$(cut -d' ' -f1 "${KIT}.sha256")"
+          (cd dist && LC_ALL=C sha256sum \
+            "rtc-${RTC_VERSION}-linux-arm64.tar.gz" \
+            "rtc-${RTC_VERSION}-linux-x64.tar.gz" > SHA256SUMS)
+          (cd dist && sha256sum -c SHA256SUMS)
+      - name: Generate SLSA provenance for final assets
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Verify repository, workflow, commit, and hosted-runner binding
+        env:
+          GH_TOKEN: ${{ github.token }}
+          XDG_CACHE_HOME: ${{ runner.temp }}/gh-cache
+          RTC_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          KIT="dist/rtc-${RTC_VERSION}-source-kit.tar.gz"
+          for asset in \
+            dist/rtc-${RTC_VERSION}-linux-arm64.tar.gz \
+            dist/rtc-${RTC_VERSION}-linux-x64.tar.gz \
+            "$KIT" "${KIT}.sha256" dist/SHA256SUMS; do
+            gh attestation verify "$asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-build.yml" \
+              --source-digest "$GITHUB_SHA" \
+              --predicate-type https://slsa.dev/provenance/v1 \
+              --deny-self-hosted-runners
+          done
+      - name: Upload final candidate assets and attestation record
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rtc-release-bundle-${{ github.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30

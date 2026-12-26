@@ -6,7 +6,8 @@ category in prose.
 
 ## Through the rtc CLI
 
-Locate the installed CLI from the manifest as in `SKILL.md`. Archive
+Operate through this package's portable `bin/rtc` launcher as described in
+`SKILL.md`; legacy installed-manifest details are in `upgrade.md`. Archive
 state-pinned evidence first with `rtc evidence FIND-### --file RECORD.json`
 and then call `rtc verdict FIND-### --project DIR --run RUN`.
 The CLI collects each branch from its state-pinned archive (never from a

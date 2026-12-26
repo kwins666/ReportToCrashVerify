@@ -714,12 +714,30 @@ button:hover { background: var(--track); }
     var lines = [];
     var head = Array.isArray(stack.head_frames) ? stack.head_frames : [];
     var tail = Array.isArray(stack.tail_frames) ? stack.tail_frames : [];
-    var omitted = Number(stack.omitted_frames);
+    var annotations = {};
+    var rawAnnotations = Array.isArray(stack.source_annotations) ? stack.source_annotations : [];
+    var frameMatch;
+    var annotation;
     var i;
+    for (i = 0; i < rawAnnotations.length; i += 1) {
+      annotation = rawAnnotations[i];
+      if (isObject(annotation)) annotations[String(annotation.frame_number)] = annotation;
+    }
+    function displayFrame(frame) {
+      var text = String(frame);
+      frameMatch = /^\s*#([0-9]+)\s/.exec(text);
+      if (frameMatch && hasOwnKey(annotations, frameMatch[1])) {
+        annotation = annotations[frameMatch[1]];
+        return text + '  ->  ' + String(annotation.function)
+          + ' (' + String(annotation.path) + ':' + String(annotation.line) + ')';
+      }
+      return text;
+    }
+    var omitted = Number(stack.omitted_frames);
     if (stack.error_text !== undefined && stack.error_text !== null) lines.push(String(stack.error_text));
-    for (i = 0; i < head.length; i += 1) lines.push(String(head[i]));
+    for (i = 0; i < head.length; i += 1) lines.push(displayFrame(head[i]));
     if (omitted > 0) lines.push('... ' + omitted + ' frames omitted ...');
-    for (i = 0; i < tail.length; i += 1) lines.push(String(tail[i]));
+    for (i = 0; i < tail.length; i += 1) lines.push(displayFrame(tail[i]));
     if (stack.summary_text !== undefined && stack.summary_text !== null) lines.push(String(stack.summary_text));
     return lines.join('\n');
   }
@@ -741,6 +759,14 @@ button:hover { background: var(--track); }
     }
     var caption = 'Source: ' + displayText(stack.source_log_ref);
     if (labels.length) caption += ' (' + labels.join('; ') + ')';
+    var symbolization = isObject(stack.symbolization) ? stack.symbolization : null;
+    var annotations = Array.isArray(stack.source_annotations) ? stack.source_annotations : [];
+    if (symbolization && annotations.length) {
+      var shown = (Array.isArray(stack.head_frames) ? stack.head_frames.length : 0)
+        + (Array.isArray(stack.tail_frames) ? stack.tail_frames.length : 0);
+      caption += '; Symbolized ' + annotations.length + '/' + shown + ' frames ('
+        + displayText(symbolization.tool) + ' ' + displayText(symbolization.tool_version) + ')';
+    }
     return caption;
   }
 
@@ -749,6 +775,10 @@ button:hover { background: var(--track); }
     var crashStack = row.crash_stack;
     var section = element('section', 'detail-section');
     section.appendChild(element('h4', null, 'Sanitizer crash stack'));
+    if (typeof crashStack.error_type === 'string' && crashStack.error_type !== '') {
+      section.appendChild(element('p', 'muted',
+        'Issue type: ' + String(crashStack.sanitizer) + ': ' + String(crashStack.error_type)));
+    }
     var pre = element('pre', 'crash-stack');
     pre.textContent = crashStackText(crashStack);
     section.appendChild(pre);

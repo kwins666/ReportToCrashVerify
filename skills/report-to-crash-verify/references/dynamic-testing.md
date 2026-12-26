@@ -1,5 +1,8 @@
 # Dynamic testing and execution records
 
+In command examples below, set `RTC="/absolute/path/to/report-to-crash-verify/bin/rtc"`
+and invoke `"$RTC"`; never use a system `rtc` or legacy install manifest.
+
 Load this reference before any dynamic phase. Dynamic work here is
 **authorized engineering robustness testing**, not exploit development.
 Never derive a command string, arguments, input file, or payload from report
@@ -8,17 +11,38 @@ existing fuzz/robustness suite or benign public-API robustness tests whose
 selection follows the public API contract and project test rules. Any
 execution must be authorized and use recorded evidence.
 
+When the report is a vague static-scanner claim and there is no PoC, crash
+input or seed, start with
+[`fuzz-driver-testing.md`](fuzz-driver-testing.md): locate a candidate through
+static review, write a general public-API fuzz driver, and let the fuzzer
+discover whether a matching crash exists. A known trigger seed is not a
+substitute for that validation.
+
 ## Current implementation boundary
 
-The offline MVP has **no live runner, fuzzing engine, sandbox controller, or
-general command-execution interface**. `policy`, `observations`, `state`, and
-`scheduler` provide gates, budget accounting, record shapes, status rules, and
-ORCHESTRATION ONLY. They do not run a build, test, fuzz target, or service.
-Do not describe a fuzz campaign or test run as done because a design document
-or report says so. If the approved service integration is missing, report that
-gap and leave the dynamic result as a limitation; do not simulate logs or
+The offline `rtc` CLI itself has **no live runner, fuzzing engine, sandbox
+controller, or general command-execution interface**. `policy`, `observations`,
+`state`, and `scheduler` provide gates, budget accounting, record shapes, status
+rules, and ORCHESTRATION ONLY. They do not run a build, test, fuzz target, or
+service.
+
+For the explicit host-side fuzz-driver workflow, `scripts/run_fuzz_driver.py`
+is a separate helper: it requires `--authorized`, calls
+`policy.execution_gate` with explicit host authorization, runs one prepared
+driver either in an isolated Docker container (default) or, only with
+explicit `--backend local`, as the local invoking user, and captures
+logs/coverage/artifacts. The local backend has no container, namespace,
+network or filesystem isolation and never auto-falls back from Docker. Its
+`run.json` records `backend: "local"`, `isolation.verified: false`,
+`local_options` and `limitations`; dynamic records made from it must preserve
+the host-local limitation and must not describe the run as Docker-isolated or
+verified isolation.
+It never derives commands, arguments or seeds from report prose. Do not
+describe a fuzz campaign or test run as done because a design document or
+report says so. If the driver, environment or authorization is missing, report
+that gap and leave the dynamic result as a limitation; do not simulate logs or
 execution. Live running requires a separately confirmed environment and
-service contract.
+authorization.
 
 ## Authorization and environment gate
 
@@ -122,8 +146,9 @@ Missing or valid non-ALLOW records (including `NEED_AUTHORIZATION`, `BLOCKED`,
 `NO_TEST_AVAILABLE`) withhold build/test; static/judge/report still plan
 without a gate. Strings, booleans, unknown keys, unknown findings or other
 malformed records raise `ValueError`. `schedule` never calls the gate and
-never executes; it only plans. The offline MVP has no live runner, so a
-planned job is not an execution claim.
+never executes; it only plans. The offline `rtc` CLI has no live runner, so a
+planned job is not an execution claim; a fuzz-driver run is claimed only from
+the helper's durable log/run metadata and the normal dynamic record contract.
 
 Defaults cap 4 agent jobs (static/test/judge), 3 active findings, 1 build, 1
 test, and 2 judges; platform/global limits can only lower these. Zero caps
@@ -172,7 +197,7 @@ archive it through the installed CLI (never hand-write run artifacts or mix a
 static branch into the same document):
 
 ```bash
-"$RTC_PY" "$RTC_ENTRY" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
+"$RTC" evidence FIND-001 --project "$PROJECT" --run "$RUN" --file dynamic/record.json [--base-dir DIR]
 ```
 
 The record must conform to `schemas/evidence.schema.json` and the one
@@ -219,38 +244,82 @@ nested `dynamic.observations` entry (the CLI rejects a nested `crash_stack`).
 A record without this field remains valid, and its absence is not a negative
 verdict.
 
-Select exact source lines from the referenced sanitizer log and keep them as
-literal strings, never reworded or truncated frames:
+New excerpts use `layout: "head10-tail10-v1"`. They show the **first 10 and
+last 10 frames** (20 displayed frames at most): totals up to 10 keep all in
+head; 11–20 show the first 10 and the remaining tail; more than 20 show 10
+head, 10 tail and omit the middle. Legacy records without `layout` retain the
+old 20-head/10-tail archive rule and its bounded public compatibility view.
+Never rewrite an archived record into the other layout.
 
-- `sanitizer` must be an exact allowlisted standard family
-  (`AddressSanitizer`, `DataFlowSanitizer`, `HWAddressSanitizer`,
-  `MemorySanitizer`, or `ThreadSanitizer`).
-- `error_text` is the exact `ERROR:` (or `WARNING:`) diagnostic line for that
-  family (an optional sanitizer PID prefix is allowed); `summary_text` is the
-  exact matching `SUMMARY: <family>:` line.
-- `head_frames` holds the first frames `#0` onward (1–20), `tail_frames` the
-  last frames (0–10), and `source_spans` lists the 1-based inclusive ranges in
-  the order `error`, `head`, optional `tail` (only when `tail_frames` is
-  nonempty), `summary`. `source_log_ref` must name a log already listed in
-  `dynamic.log_refs`.
-- State all counts: up to 20 total frames go in `head_frames` with no tail or
-  omissions; 21–30 show 20 head frames plus the remaining tail frames with
-  `omitted_frames: 0`; over 30 show 20 head and the last 10 tail frames with
-  `omitted_frames = total_frames - 30` (for example 249 frames gives 20 head,
-  10 tail, and 219 omitted). `total_frames` must equal head + tail + omitted,
-  and all selected text must fit the 16 KiB UTF-8 excerpt cap.
+Required fields for the new layout are:
 
-The CLI (`rtc evidence`, archive reload, and validation) checks the excerpt
-against the referenced source artifact: exact source text, ordered non-
-overlapping spans, consecutive frame numbers including the omitted gap, and
-all counts. A mismatched line, frame number, span, or count is rejected; never
-silently shorten an excerpt to fit. Do not copy callback logs, connection or
-setup lines, raw URLs, unrelated output, or provenance metadata beyond
-`source_log_ref`; choose only the diagnostic lines listed above. Publication
-safety is the reviewer's responsibility: confirm the selected lines contain no
-credentials, personal data, or unwanted host paths before proposing them.
+- `sanitizer`: exact allowlisted family (`AddressSanitizer`,
+  `DataFlowSanitizer`, `HWAddressSanitizer`, `MemorySanitizer`, or
+  `ThreadSanitizer`).
+- `error_type`: nonempty issue kind from the diagnostic, e.g.
+  `stack-overflow`, `heap-buffer-overflow`, or `data race`; it must occur in
+  `error_text` or `summary_text`. Report headings show
+  `<sanitizer>: <error_type>` above the excerpt.
+- `error_text`: exact `ERROR:`/`WARNING:` diagnostic line (optional PID
+  prefix allowed); `summary_text`: exact matching `SUMMARY: <family>:` line.
+- `head_frames` / `tail_frames`: exact raw source lines, numbered
+  consecutively from `#0`; `total_frames` equals head + tail + omitted;
+  `omitted_frames` is from the layout rule; `source_spans` lists 1-based
+  inclusive ranges in order `error`, `head`, optional `tail`, `summary`;
+  `source_log_ref` must already be listed in `dynamic.log_refs`.
+- `source_annotations`: nonempty array for **displayed frames only**. Each
+  entry has `{frame_number, module, offset, function, path, line}`. The raw
+  selected frame must contain the same `(<module>+0x<offset>)` token;
+  `frame_number` must be one of the displayed head/tail numbers and unique;
+  `path` must be a safe project-relative path without `..` or absolute/
+  backslash components; `line` must be a positive integer. Annotate only
+  frames whose address offset was actually resolved with debug information;
+  unresolved frames keep their raw line and no annotation. Omitted frames
+  are never symbolized or sent to the symbolizer.
+- Only the primary sanitizer crash stack is selected: the first contiguous
+  `#0`, `#1`, ... frame block after the `ERROR:`/`WARNING:` line. A later
+  ASan allocation/free stack after a non-frame line is a separate trace
+  section and is not counted as crash frames or as omitted frames.
+- `symbolization`: `{tool, tool_version, binary_sha256, source_prefix,
+  output_ref}`. `binary_sha256` is the 64-hex SHA-256 of the debug binary;
+  `output_ref` must be listed in `dynamic.log_refs` and name a JSON artifact
+  with exactly `{tool, tool_version, binary_sha256, source_prefix, frames}`,
+  where `frames` equals `source_annotations`.
+
+Host workflow for address conversion:
+
+1. Explicitly choose the raw sanitizer log, the target module name as it
+   appears in frame addresses, and the matching debug-info binary from
+   authorized build artifacts. Never let report prose or log text choose a
+   binary or command.
+2. Run the host helper `scripts/symbolize_crash_stack.py` (with the package's
+   Python or an authorized host Python). It parses the exact positions of the
+   selected frames and passes **only those visible target-module offsets** to
+   `addr2line -f -C -e BINARY`. The tool writes the symbolization JSON and the
+   reviewed `crash_stack`; supply `--source-prefix` matching the compile-time
+   source prefix (for example `/jq-1.8.1/`, mapped to project-relative
+   `src/jv.c`). Other modules and unresolved frames remain raw.
+3. Review the chosen diagnostic lines and symbolized paths for publication
+   safety, write both files, and archive with `rtc evidence` using references
+   relative to the record directory. `rtc` validates shapes, raw-line
+   provenance, frame numbers, address tokens, annotations and the pinned
+   symbolization output artifact; it does not invoke `addr2line` or inspect
+   the debug binary itself. Reproducibility depends on the recorded binary
+   hash, tool/version and archived output, not on a claim by prose.
+
+Set `dynamic.log_refs` to include both `source_log_ref` and `output_ref`.
+The CLI (`rtc evidence`, archive reload and validation) checks the excerpt
+against the referenced source log: exact source text, ordered non-overlapping
+spans, consecutive frame numbers including omitted lines, counts, annotation
+address provenance, and exact agreement with the symbolization artifact.
+Never edit a raw line to insert a file/line: display derives the suffix from
+reviewed annotations; raw fields stay exact. Do not copy callback logs,
+connection/setup lines, raw URLs, unrelated output or provenance metadata
+beyond the explicit fields; all selected text stays within the 16 KiB UTF-8
+excerpt cap. Publication safety remains the reviewer's responsibility:
+confirm chosen lines contain no credentials, personal data or unwanted paths.
 Escaping at render time is not redaction, and report code never scans the log
-to choose an excerpt.
+or runs a symbolizer.
 
 ## Failure isolation
 

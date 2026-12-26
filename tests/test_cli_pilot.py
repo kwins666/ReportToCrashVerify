@@ -1379,25 +1379,50 @@ class EvaluatorTests(unittest.TestCase):
 
 
 class SkillDocumentationTests(unittest.TestCase):
-    """Progressive Skill/usage docs describe the actual v0.2 CLI contract."""
+    """Portable Skill entry/routes describe the actual CLI and safety contract."""
 
     def read(self, relative: str) -> str:
         return (REPO / relative).read_text(encoding='utf-8')
 
-    def test_skill_and_references_operate_through_installed_cli(self):
-        skill = self.read('skills/report-to-crash-verify/SKILL.md')
-        for token in (
-                'install.json', 'runtime.python', 'skill_path', 'scripts/rtc.py',
-                '--include-description', 'fingerprint bind', 'REVIEW_REQUIRED',
-                'one record per branch', 'HOST_CONFIRMED', 'independent_review',
-                'limitation', '0.3.0-rc.4', 'not_verified', 'venv + pip',
-                'uninstall.sh', '--platform-dir', 'validate', 'resume', 'report',
-                'PARTIAL', 'version: null', 'log_refs', 'coverage',
-                'rtc evidence', 'rtc verdict', 'Orchestrator'):
-            self.assertIn(token, skill, token)
-        self.assertNotIn('There is no CLI', skill)
-        self.assertNotIn('no general CLI', skill)
-        self.assertNotIn('export PYTHONPATH="$PWD/skills', skill)
+    def assert_tokens(self, relative: str, tokens: tuple[str, ...]) -> None:
+        text = " ".join(self.read(relative).split())
+        missing = [token for token in tokens
+                   if " ".join(token.split()) not in text]
+        self.assertFalse(missing, (relative, missing))
+
+    def test_skill_and_references_operate_through_portable_cli(self):
+        """Every old SKILL token remains covered after routing to references."""
+        skill = 'skills/report-to-crash-verify/SKILL.md'
+        self.assert_tokens(skill, (
+            'bin/rtc', 'runtime/python', 'Orchestrator', 'experimental',
+            'opt-in', 'DQM v1', 'INCONCLUSIVE', 'UNRESOLVED',
+            'explicit user authorization', 'Never claim'))
+        for obsolete in ('There is no CLI', 'no general CLI',
+                         'export PYTHONPATH="$PWD/skills', 'install.json',
+                         'runtime.python', 'skill_path', 'venv + pip'):
+            self.assertNotIn(obsolete, self.read(skill), obsolete)
+
+        prefix = 'skills/report-to-crash-verify/references/'
+        # Exact old SKILL tokens were moved to the page that owns their contract.
+        self.assert_tokens(prefix + 'commands.md', (
+            'scripts/rtc.py', '--include-description', 'REVIEW_REQUIRED',
+            'one record per branch', 'HOST_CONFIRMED', 'independent_review',
+            'limitation', 'validate', 'resume', 'report', 'PARTIAL',
+            'version: null', 'log_refs', 'coverage', 'rtc evidence',
+            'rtc verdict'))
+        self.assert_tokens(prefix + 'upgrade.md', (
+            'install.json', 'runtime.python', 'skill_path', 'scripts/rtc.py',
+            '0.3.0-rc.4', 'not_verified', 'venv + pip', 'uninstall.sh',
+            '--platform-dir'))
+        self.assert_tokens(prefix + 'reports.md', (
+            '--include-description', 'report', 'localized_artifacts', 'NOT_RUN'))
+        self.assert_tokens(prefix + 'configuration.md', (
+            'fingerprint bind', 'dqm-v1', 'experimental', 'opt-in',
+            'policy.execution_gate(request)', 'ALLOW'))
+        self.assert_tokens(prefix + 'troubleshooting.md', (
+            'REVIEW_REQUIRED', 'STATE_BASELINE_STALE', 'IO_ERROR',
+            'INCONCLUSIVE', 'UNRESOLVED'))
+
         parsing = self.read(
             'skills/report-to-crash-verify/references/report-parsing.md')
         for token in (
@@ -1484,20 +1509,31 @@ class SkillDocumentationTests(unittest.TestCase):
         self.assertIn('NOT_RUN', pilot_readme)
         self.assertIn('not real execution', pilot_readme.lower())
 
-    def test_readme_and_usage_record_v02_status_and_acceptance_gaps(self):
+    def test_readme_and_usage_record_rc_scope_and_preserved_legacy_gaps(self):
         readme = self.read('README.md')
         usage = self.read('docs/usage.md')
-        for text, label in ((readme, 'README'), (usage, 'usage')):
+        usage_zh = self.read('docs/usage.zh-CN.md')
+        for text, label in ((readme, 'README'), (usage, 'usage'),
+                            (usage_zh, 'usage.zh-CN')):
             for token in (
-                    '0.3.0-rc.4', '--include-description', 'fingerprint bind',
-                    'NOT_RUN', 'uv', 'venv + pip', '8/8', '4/4',
-                    '--platform-dir', '--doctor', 'uninstall.sh',
-                    'no live', 'SARIF', 'blind', 'manual browser'):
+                    '0.5.0-rc.1', '--include-description', 'fingerprint bind',
+                    'NOT_RUN', 'no live', 'SARIF', 'blind', 'manual browser',
+                    'log blob', 'messages.json', 'SHA256SUMS', 'attestation',
+                    'immutable release', 'THIRD_PARTY_NOTICES',
+                    'licenses/INDEX.json', '54'):
                 self.assertIn(token, text, (label, token))
             for stale in (
                     'There is no CLI', 'no general CLI',
                     'There is **no CLI'):
                 self.assertNotIn(stale, text, (label, stale))
+        # Legacy compatibility remains documented, but only as a separate
+        # path from the portable package's primary workflow.
+        for label, text in (('usage', usage), ('usage.zh-CN', usage_zh)):
+            for legacy_token in (
+                    '0.3.0-rc.4', 'uv', 'venv + pip', '8/8', '4/4',
+                    '--platform-dir', '--doctor', 'uninstall.sh',
+                    'install.json', 'not_verified'):
+                self.assertIn(legacy_token, text, (label, legacy_token))
         pilot_readme = self.read('tests/pilot/README.md')
         for token in ('8/8', '4/4', 'NOT_RUN', 'independent blind-agent',
                       'do not copy', 'SARIF'):

@@ -1,0 +1,159 @@
+{
+  "commit": "e71e6429170678ded6b7c5033cb9a71254df6260",
+  "tree": "e0dea4068ab5bab4bb4c00a6976b36a59cfaac93",
+  "release_tag": "20261215",
+  "repository": "astral-sh/python-build-standalone",
+  "scope": "fixed upstream component license and attribution texts only; no source code or binaries",
+  "files": [
+    {
+      "path": "LICENSE",
+      "size": 16725,
+      "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5",
+      "git_blob_sha1": "a612ad9813b006ce81d1ee438dd784da99a54007"
+    },
+    {
+      "path": "LICENSE.bdb.txt",
+      "size": 7293,
+      "sha256": "3bdff06e69991c94664f2ef5c5f8096f60b7dbec071756ea6cc26b445e06ec5b",
+      "git_blob_sha1": "0601b45e01c6bda505d9d6697c77a28edf378722"
+    },
+    {
+      "path": "LICENSE.bzip2.txt",
+      "size": 1743,
+      "sha256": "1f38bbc7caacafd65169276d759c0d88c991b753b643ce35d0e45ea1971dd441",
+      "git_blob_sha1": "a5c4cdbc3f5e894f765d903f3c5939d7aa009615"
+    },
+    {
+      "path": "LICENSE.cpython.txt",
+      "size": 36164,
+      "sha256": "86e61415828a8b5b06ec8d024e6f086ce155a8b85fd0c419c0ba4dc004e74fdd",
+      "git_blob_sha1": "1007a80520a7ff53a8dd5d8847bd4c0a34d46442"
+    },
+    {
+      "path": "LICENSE.expat.txt",
+      "size": 1144,
+      "sha256": "122f2c27000472a201d337b9b31f7eb2b52d091b02857061a8880371612d9534",
+      "git_blob_sha1": "ce9e5939291e45f9633f540efc6ae58a26c041ef"
+    },
+    {
+      "path": "LICENSE.fontconfig.txt",
+      "size": 8616,
+      "sha256": "51a51aa9823704fd90bccc616cdd17ebabb5b2b3e9cbde886ca02c7002288067",
+      "git_blob_sha1": "cd5fca1a03b03a815bfb8c4e8ea40a022b38507d"
+    },
+    {
+      "path": "LICENSE.freetype.txt",
+      "size": 6743,
+      "sha256": "5a5ee54c5001bbad1cdc1a57cc3dd4c42199b2da09d39c7ee41fab002d02967f",
+      "git_blob_sha1": "b9e8cbd66ffff526113350953f4a2f4252a92f49"
+    },
+    {
+      "path": "LICENSE.libX11.txt",
+      "size": 47018,
+      "sha256": "2daec087a88e7c9b8082557cdeebad5bbb8155a4137472f0b22e269cd99d0c1e",
+      "git_blob_sha1": "b065516e4437c493f9cbf32cc7d15db60f68bc74"
+    },
+    {
+      "path": "LICENSE.libXau.txt",
+      "size": 1148,
+      "sha256": "56abe29bb1d9806a9e04fa9f80fed2c0f18027594df3f098148d814aef6bddfa",
+      "git_blob_sha1": "64492ad8091f917787b14f12ba236e56de7addd2"
+    },
+    {
+      "path": "LICENSE.libXft.txt",
+      "size": 1105,
+      "sha256": "7cda22286b1379b9b73df695f72cbad36595e65b039a5fbc5c89b69ecc44438c",
+      "git_blob_sha1": "e506314ae848bec9da14fd7cd461ba27ac1f6a53"
+    },
+    {
+      "path": "LICENSE.libXrender.txt",
+      "size": 2164,
+      "sha256": "bbe1db89c48816c48248796adac91defd8fbde1141b145f01511781ab87f29a1",
+      "git_blob_sha1": "7316ea6cb7618512e9bf6fac5b0d592f352e1c6e"
+    },
+    {
+      "path": "LICENSE.libedit.txt",
+      "size": 1614,
+      "sha256": "29cea33c32bbc9785142386377915612a2fa786482c46843383384aded2e09b1",
+      "git_blob_sha1": "52c8707dc590da3ef3b8a487475e4fe0b191f976"
+    },
+    {
+      "path": "LICENSE.libffi.txt",
+      "size": 1132,
+      "sha256": "deaf3a42effb551a5b140fa9afefed183a27f1341c6d1bf430d106a5e6931fc0",
+      "git_blob_sha1": "acb2f7a07d7c5093f258ce7f6e8711fa63e68747"
+    },
+    {
+      "path": "LICENSE.liblzma.txt",
+      "size": 660,
+      "sha256": "9a4062de0a2c388a98cf35a35d348b62fa97c838a71c3c28ee1a2d7d0a565b02",
+      "git_blob_sha1": "2d7885199716b722b52832f73fa75285459b08ae"
+    },
+    {
+      "path": "LICENSE.libuuid.txt",
+      "size": 1432,
+      "sha256": "122ee1f7e258f2c3c0e538a75c037684f420454bf3850ddc74ce750bbf5fe86b",
+      "git_blob_sha1": "ec87a77f17f3f9415bd05ae1fb21c6009765f8b1"
+    },
+    {
+      "path": "LICENSE.libxcb.txt",
+      "size": 1337,
+      "sha256": "c5ffbfeaa501071ceeb97b7de2c0d703fdaa35de01c0fb6cbac1c28453a3e9fd",
+      "git_blob_sha1": "54bfbe5b02074d0c276959c9140072ccba0dc670"
+    },
+    {
+      "path": "LICENSE.mpdecimal.txt",
+      "size": 1284,
+      "sha256": "669512af7219f58be03a398766d7c9da11a3b3df9d3f05cb74c5ceca25c8da3b",
+      "git_blob_sha1": "c7688a928cd5292e5c2a729431fab7b30fd44a05"
+    },
+    {
+      "path": "LICENSE.ncurses.txt",
+      "size": 1447,
+      "sha256": "87a4c4442337b8968ef956031c406b74f9cb7149b7ba87311bdaba534816201c",
+      "git_blob_sha1": "3a229753681327c4089d8fdaf9293658c7befe4a"
+    },
+    {
+      "path": "LICENSE.openssl-3.txt",
+      "size": 10175,
+      "sha256": "7d5450cb2d142651b8afa315b5f238efc805dad827d91ba367d8516bc9d49e7a",
+      "git_blob_sha1": "49cc83d2ee29d13453188217f0e4edd70c7f842f"
+    },
+    {
+      "path": "LICENSE.sqlite.txt",
+      "size": 1481,
+      "sha256": "38bef3d28b24f145ea293bd3b6eb4b20396982abc8303128fb493986ea5bc719",
+      "git_blob_sha1": "68b36ebd1990e92998ca64a30af0a726357ebdea"
+    },
+    {
+      "path": "LICENSE.tcl.txt",
+      "size": 2255,
+      "sha256": "c0a69a2bfd757361ec7e6143973b103c90409316b49e9c88db26ad6388e79f16",
+      "git_blob_sha1": "d8049cd9e7ca055f7e584a76f88861a294b30c9c"
+    },
+    {
+      "path": "LICENSE.tix.txt",
+      "size": 2826,
+      "sha256": "3ac5cdd0bef6c43ce34c6a7ced452081d9e5a0bf94082b9f9147d23ec9e214f5",
+      "git_blob_sha1": "5323a3fc39f6c196065fc49803b6777410b02c92"
+    },
+    {
+      "path": "LICENSE.zlib-ng.txt",
+      "size": 867,
+      "sha256": "6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee",
+      "git_blob_sha1": "e866d7ac18620a2229727e3a0512ab688176cbd8"
+    },
+    {
+      "path": "LICENSE.zlib.txt",
+      "size": 1002,
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+      "git_blob_sha1": "b7a69d058e616651eae27b3f90c0b7fd36c099b2"
+    },
+    {
+      "path": "LICENSE.zstd.txt",
+      "size": 1549,
+      "sha256": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8",
+      "git_blob_sha1": "75800288cc243f164b9d130f125e2ffae28f8e39"
+    }
+  ]
+}

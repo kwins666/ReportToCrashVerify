@@ -67,6 +67,20 @@ testing can confirm, fail to reproduce, or leave it inconclusive.
      --max-total-time 60 --max-len 512
    ```
 
+   In a portable Skill installation, use the bundled interpreter instead of
+   the source-checkout `PYTHONPATH=... python` prefix; no system Python or pip
+   is needed:
+
+   ```bash
+   "$SKILL/runtime/python/bin/python3.14" -I -B \
+     "$SKILL/scripts/run_fuzz_driver.py" \
+     --authorized --backend local \
+     --driver /abs/path/to/locally-built-fuzz-driver \
+     --corpus /abs/path/to/benign-corpus \
+     --output /abs/path/to/new-run-dir \
+     --max-total-time 60 --max-len 512
+   ```
+
    Docker is the default backend. It requires `--authorized`, calls
    `policy.execution_gate` with explicit host authorization, uses fixed Docker
    flags (`--network none`, CPU/memory/PID limits, read-only root, dropped

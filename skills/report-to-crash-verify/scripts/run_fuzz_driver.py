@@ -36,6 +36,10 @@ import time
 import uuid
 from pathlib import Path
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 import policy
 
 BACKEND_DOCKER = 'docker'

@@ -2,6 +2,9 @@
 
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -269,6 +272,24 @@ class FuzzDriverRunnerTests(unittest.TestCase):
             self.assertIs(run['timed_out'], True)
             self.assertIsNone(run['exit_code'])
             self.assertEqual(run['backend'], 'local')
+
+    def test_script_bootstraps_its_import_path_under_isolated_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'out'
+            script = Path(runner.__file__).resolve()
+            true_driver = shutil.which('true')
+            self.assertIsNotNone(true_driver)
+            completed = subprocess.run(
+                [sys.executable, '-I', '-B', str(script),
+                 '--authorized', '--backend', 'local',
+                 '--driver', true_driver, '--output', str(out),
+                 '--max-total-time', '1'],
+                capture_output=True, text=True, timeout=30,
+                cwd=tmp, env={'PATH': os.environ.get('PATH', '')})
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            run = json.loads((out / 'run.json').read_text())
+            self.assertEqual(run['backend'], 'local')
+            self.assertEqual(run['exit_code'], 0)
 
 
 if __name__ == '__main__':
